@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "name": "standard issuer and account",
+      "uri": "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+      "valid": true,
+      "account": {
+        "issuer": "Example",
+        "account_name": "alice@example.com",
+        "algorithm": "SHA1",
+        "digits": 6,
+        "period_seconds": 30
+      }
+    },
+    {
+      "name": "explicit sha256 eight digits",
+      "uri": "otpauth://totp/Example:bob?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA256&digits=8&period=60",
+      "valid": true,
+      "account": {
+        "issuer": "Example",
+        "account_name": "bob",
+        "algorithm": "SHA256",
+        "digits": 8,
+        "period_seconds": 60
+      }
+    },
+    {
+      "name": "url encoded label",
+      "uri": "otpauth://totp/Example%20Inc%3Aalice%2Bwork%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example%20Inc",
+      "valid": true,
+      "account": {
+        "issuer": "Example Inc",
+        "account_name": "alice+work@example.com",
+        "algorithm": "SHA1",
+        "digits": 6,
+        "period_seconds": 30
+      }
+    },
+    {
+      "name": "missing secret",
+      "uri": "otpauth://totp/Example:alice@example.com?issuer=Example",
+      "valid": false,
+      "error": "missing_secret"
+    },
+    {
+      "name": "unsupported algorithm",
+      "uri": "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=MD5",
+      "valid": false,
+      "error": "unsupported_algorithm"
+    },
+    {
+      "name": "unsupported type",
+      "uri": "otpauth://hotp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&counter=1",
+      "valid": false,
+      "error": "unsupported_type"
+    }
+  ]
+}
