@@ -1,0 +1,13 @@
+.DS_Store
+.idea/
+.gradle/
+.kotlin/
+build/
+local.properties
+
+apps/android/.gradle/
+apps/android/.kotlin/
+apps/android/build/
+apps/android/gradle/gradle-daemon-jvm.properties
+apps/android/local.properties
+apps/android/**/build/
