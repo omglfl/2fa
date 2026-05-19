@@ -1,10 +1,5 @@
 package com.liaofl.twofa.core.totp
 
-import java.nio.ByteBuffer
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
-import kotlin.math.pow
-
 object TotpGenerator {
     fun generate(
         secret: ByteArray,
@@ -19,18 +14,11 @@ object TotpGenerator {
         require(unixTimeSeconds >= 0) { "Unix time must not be negative." }
 
         val counter = unixTimeSeconds / periodSeconds
-        val counterBytes = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(counter).array()
-        val mac = Mac.getInstance(algorithm.macName)
-        mac.init(SecretKeySpec(secret, algorithm.macName))
-
-        val digest = mac.doFinal(counterBytes)
-        val offset = digest.last().toInt() and 0x0f
-        val binary = ((digest[offset].toInt() and 0x7f) shl 24) or
-            ((digest[offset + 1].toInt() and 0xff) shl 16) or
-            ((digest[offset + 2].toInt() and 0xff) shl 8) or
-            (digest[offset + 3].toInt() and 0xff)
-
-        val modulus = 10.0.pow(digits).toInt()
-        return (binary % modulus).toString().padStart(digits, '0')
+        return HotpGenerator.generate(
+            secret = secret,
+            counter = counter,
+            digits = digits,
+            algorithm = algorithm,
+        )
     }
 }

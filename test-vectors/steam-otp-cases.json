@@ -1,0 +1,13 @@
+{
+  "format": "steam-otp-v1",
+  "period_seconds": 30,
+  "digits": 5,
+  "alphabet": "23456789BCDFGHJKMNPQRTVWXY",
+  "cases": [
+    {
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "unix_time": 1700000000,
+      "code": "2KM2P"
+    }
+  ]
+}

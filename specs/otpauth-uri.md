@@ -2,13 +2,25 @@
 
 ## 支持的 URI
 
-MVP 只要求支持 TOTP：
+账号二维码必须编码为标准 `otpauth://` URI。二维码只是一种展示方式，解析后仍按本规范校验。
+
+TOTP：
 
 ```text
 otpauth://totp/{label}?secret={secret}&issuer={issuer}&algorithm={algorithm}&digits={digits}&period={period}
 ```
 
-HOTP 可以后续增加。
+HOTP：
+
+```text
+otpauth://hotp/{label}?secret={secret}&issuer={issuer}&algorithm={algorithm}&digits={digits}&counter={counter}
+```
+
+Steam：
+
+```text
+otpauth://steam/{label}?secret={secret}&issuer={issuer}
+```
 
 ## Label 解析
 
@@ -32,22 +44,24 @@ account
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `secret` | 是 | 无 | Base32 编码的 secret。 |
-| `issuer` | 否 | label issuer | 服务或提供方名称。 |
+| `issuer` | 否 | label issuer；没有 label issuer 时使用单段 label | 服务或提供方名称。 |
 | `algorithm` | 否 | `SHA1` | 大小写不敏感。 |
-| `digits` | 否 | `6` | 允许 `6`、`7`、`8`。 |
-| `period` | 否 | `30` | 秒。 |
+| `digits` | 否 | `6`，Steam 为 `5` | TOTP/HOTP 允许 `6`、`7`、`8`；Steam 只允许 `5`。 |
+| `period` | 否 | `30` | TOTP/Steam 周期秒数。 |
+| `counter` | HOTP 必填 | 无 | HOTP 非负整数计数器。 |
 
 ## 校验规则
 
 以下情况必须拒绝：
 
 - scheme 不是 `otpauth`。
-- host 不是 `totp`。
+- host 不是 `totp`、`hotp` 或 `steam`。
 - 缺少 `secret` 或 `secret` 非法。
-- query issuer 和 label issuer 都缺失。
+- query issuer、label issuer 和单段 label 都缺失。
 - 缺少 account label。
 - `algorithm` 不支持。
 - `digits` 或 `period` 超出支持范围。
+- HOTP 缺少 `counter` 或 `counter` 非法。
 
 ## 必须通过的测试
 

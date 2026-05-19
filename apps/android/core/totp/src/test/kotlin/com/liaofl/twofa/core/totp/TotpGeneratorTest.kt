@@ -5,6 +5,35 @@ import org.junit.Test
 
 class TotpGeneratorTest {
     @Test
+    fun hotpMatchesRfc4226AppendixD() {
+        val secret = "12345678901234567890".toByteArray(Charsets.US_ASCII)
+        val expected = listOf(
+            "755224",
+            "287082",
+            "359152",
+            "969429",
+            "338314",
+            "254676",
+            "287922",
+            "162583",
+            "399871",
+            "520489",
+        )
+
+        expected.forEachIndexed { counter, code ->
+            assertEquals(
+                code,
+                HotpGenerator.generate(
+                    secret = secret,
+                    counter = counter.toLong(),
+                    digits = 6,
+                    algorithm = TotpAlgorithm.SHA1,
+                ),
+            )
+        }
+    }
+
+    @Test
     fun matchesRfc6238AppendixB() {
         val sha1Secret = "12345678901234567890".toByteArray(Charsets.US_ASCII)
         val sha256Secret = "12345678901234567890123456789012".toByteArray(Charsets.US_ASCII)

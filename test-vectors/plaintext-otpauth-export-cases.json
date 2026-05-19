@@ -1,0 +1,93 @@
+{
+  "format": "com.liaofl.2fa.plaintext-backup-import.test-cases",
+  "version": 1,
+  "plaintext_json_cases": [
+    {
+      "name": "single plaintext json account",
+      "input": {
+        "format": "com.liaofl.2fa.backup.plaintext",
+        "version": 1,
+        "created_at": "2026-01-01T00:00:00Z",
+        "payload": {
+          "accounts": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "issuer": "Example",
+              "account_name": "alice@example.com",
+              "secret_base32": "JBSWY3DPEHPK3PXP",
+              "token_type": "TOTP",
+              "algorithm": "SHA1",
+              "digits": 6,
+              "period_seconds": 30,
+              "counter": 0,
+              "favorite": false,
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "exported_by": {
+            "platform": "android",
+            "app_version": "0.1.0"
+          }
+        }
+      },
+      "expected_account_count": 1
+    }
+  ],
+  "legacy_otpauth_text_cases": [
+    {
+      "name": "single default totp account",
+      "input": "otpauth://totp/Example:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&period=30",
+      "expected_account_count": 1
+    },
+    {
+      "name": "encoded issuer and non-default parameters",
+      "input": "otpauth://totp/Example%20Inc:bob%2Bwork%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example%20Inc&algorithm=SHA256&digits=8&period=60",
+      "expected_account_count": 1
+    },
+    {
+      "name": "steam guard uri",
+      "input": "otpauth://steam/Steam:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Steam",
+      "expected_account_count": 1
+    },
+    {
+      "name": "google authenticator migration uri",
+      "input": "otpauth-migration://offline?data=CjYKCkhlbGxvId6tvu8SGUV4YW1wbGU6YWxpY2VAZXhhbXBsZS5jb20aB0V4YW1wbGUgASgBMAIKNgoKSGVsbG8h3q2%2B7xIXRXhhbXBsZTpib2JAZXhhbXBsZS5jb20aB0V4YW1wbGUgASgBMAE4Bw",
+      "expected_account_count": 2
+    }
+  ],
+  "twofas_json_cases": [
+    {
+      "name": "2fas service with otpauth link",
+      "input": {
+        "services": [
+          {
+            "name": "OpenAI",
+            "secret": "56T2F664GXSL5RITE6ZAQXR3PUFNEJZA",
+            "otp": {
+              "link": "otpauth://totp/OpenAI%3Aliaofl14101%40163.com?secret=56T2F664GXSL5RITE6ZAQXR3PUFNEJZA&issuer=OpenAI",
+              "label": "liaofl14101@163.com",
+              "account": "liaofl14101@163.com",
+              "issuer": "OpenAI",
+              "tokenType": "TOTP",
+              "source": "Link"
+            }
+          }
+        ],
+        "groups": [],
+        "schemaVersion": 4,
+        "appVersionName": "5.5.3",
+        "appOrigin": "android"
+      },
+      "expected_account_count": 1
+    }
+  ],
+  "invalid_cases": [
+    {
+      "name": "reject arbitrary plaintext",
+      "input": "issuer,account,secret\nExample,alice,JBSWY3DPEHPK3PXP",
+      "expected_error": "unsupported_plaintext_format"
+    }
+  ]
+}

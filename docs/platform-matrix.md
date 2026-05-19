@@ -24,8 +24,9 @@
 - CameraX: 1.5.3。
 - ML Kit Barcode Scanning: 17.3.0 bundled model。
 - Lifecycle Runtime Compose: 2.10.0。
+- OkHttp: 4.12.0，用于 WebDAV 自定义 HTTP 方法。
 
-Android 当前实现使用 Room 保存账号元数据，使用 Android Keystore 生成 AES-GCM key 加密 TOTP secret。数据库只保存 `encrypted_secret` 和 `secret_iv`，不保存明文 secret。
+Android 当前实现使用 Room 保存账号元数据，使用 Android Keystore 生成 AES-GCM key 加密 OTP secret。数据库只保存 `encrypted_secret` 和 `secret_iv`，不保存明文 secret。
 
 ## 共享资产
 

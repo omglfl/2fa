@@ -15,9 +15,7 @@ object OtpAuthUriParser {
             throw OtpAuthUriParseException(OtpAuthUriError.INVALID_SCHEME)
         }
 
-        if (uri.host?.equals("totp", ignoreCase = true) != true) {
-            throw OtpAuthUriParseException(OtpAuthUriError.UNSUPPORTED_TYPE)
-        }
+        val type = parseType(uri.host)
 
         val label = decode(uri.rawPath.orEmpty().removePrefix("/")).trim()
         if (label.isEmpty()) {
@@ -37,7 +35,9 @@ object OtpAuthUriParser {
         }
 
         val (labelIssuer, labelAccount) = splitLabel(label)
-        val issuer = query["issuer"]?.trim()?.takeIf { it.isNotEmpty() } ?: labelIssuer
+        val issuer = query["issuer"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: labelIssuer
+            ?: labelAccount.trim().takeIf { it.isNotEmpty() }
         val accountName = labelAccount.trim()
 
         if (issuer.isNullOrEmpty()) {
@@ -51,11 +51,21 @@ object OtpAuthUriParser {
             issuer = issuer,
             accountName = accountName,
             secret = secret,
+            type = type,
             algorithm = parseAlgorithm(query["algorithm"]),
-            digits = parseDigits(query["digits"]),
+            digits = parseDigits(type = type, value = query["digits"]),
             periodSeconds = parsePeriod(query["period"]),
+            counter = if (type == OtpType.HOTP) parseCounter(query["counter"]) else 0,
         )
     }
+
+    private fun parseType(value: String?): OtpType =
+        when {
+            value.equals("totp", ignoreCase = true) -> OtpType.TOTP
+            value.equals("hotp", ignoreCase = true) -> OtpType.HOTP
+            value.equals("steam", ignoreCase = true) -> OtpType.STEAM
+            else -> throw OtpAuthUriParseException(OtpAuthUriError.UNSUPPORTED_TYPE)
+        }
 
     private fun splitLabel(label: String): Pair<String?, String> {
         val separatorIndex = label.indexOf(':')
@@ -75,7 +85,18 @@ object OtpAuthUriParser {
             ?: throw OtpAuthUriParseException(OtpAuthUriError.UNSUPPORTED_ALGORITHM)
     }
 
-    private fun parseDigits(value: String?): Int {
+    private fun parseDigits(type: OtpType, value: String?): Int {
+        if (type == OtpType.STEAM) {
+            if (value.isNullOrBlank()) {
+                return 5
+            }
+            val digits = value.toIntOrNull() ?: throw OtpAuthUriParseException(OtpAuthUriError.INVALID_DIGITS)
+            if (digits != 5) {
+                throw OtpAuthUriParseException(OtpAuthUriError.INVALID_DIGITS)
+            }
+            return digits
+        }
+
         if (value.isNullOrBlank()) {
             return 6
         }
@@ -97,6 +118,18 @@ object OtpAuthUriParser {
             throw OtpAuthUriParseException(OtpAuthUriError.INVALID_PERIOD)
         }
         return period
+    }
+
+    private fun parseCounter(value: String?): Long {
+        if (value.isNullOrBlank()) {
+            throw OtpAuthUriParseException(OtpAuthUriError.MISSING_COUNTER)
+        }
+
+        val counter = value.toLongOrNull() ?: throw OtpAuthUriParseException(OtpAuthUriError.INVALID_COUNTER)
+        if (counter < 0) {
+            throw OtpAuthUriParseException(OtpAuthUriError.INVALID_COUNTER)
+        }
+        return counter
     }
 
     private fun parseQuery(rawQuery: String?): Map<String, String> {
@@ -140,4 +173,6 @@ enum class OtpAuthUriError(val code: String) {
     UNSUPPORTED_ALGORITHM("unsupported_algorithm"),
     INVALID_DIGITS("invalid_digits"),
     INVALID_PERIOD("invalid_period"),
+    MISSING_COUNTER("missing_counter"),
+    INVALID_COUNTER("invalid_counter"),
 }

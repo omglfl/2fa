@@ -8,18 +8,65 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface TotpAccountDao {
-    @Query("SELECT * FROM totp_accounts ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC")
+    @Query(
+        """
+        SELECT * FROM totp_accounts
+        WHERE deleted_at_epoch_seconds IS NULL
+        ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC
+        """,
+    )
     fun observeAll(): Flow<List<TotpAccountEntity>>
 
-    @Query("SELECT * FROM totp_accounts ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC")
+    @Query(
+        """
+        SELECT * FROM totp_accounts
+        WHERE deleted_at_epoch_seconds IS NULL
+        ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC
+        """,
+    )
     suspend fun getAll(): List<TotpAccountEntity>
 
-    @Query("SELECT COUNT(*) FROM totp_accounts")
+    @Query(
+        """
+        SELECT * FROM totp_accounts
+        WHERE deleted_at_epoch_seconds IS NOT NULL
+        ORDER BY deleted_at_epoch_seconds DESC, issuer ASC, account_name ASC
+        """,
+    )
+    fun observeDeleted(): Flow<List<TotpAccountEntity>>
+
+    @Query("SELECT * FROM totp_accounts ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC")
+    suspend fun getAllIncludingDeleted(): List<TotpAccountEntity>
+
+    @Query("SELECT COUNT(*) FROM totp_accounts WHERE deleted_at_epoch_seconds IS NULL")
     suspend fun count(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(account: TotpAccountEntity)
 
+    @Query(
+        """
+        UPDATE totp_accounts
+        SET deleted_at_epoch_seconds = :deletedAtEpochSeconds,
+            updated_at_epoch_seconds = :deletedAtEpochSeconds
+        WHERE id = :id
+        """,
+    )
+    suspend fun moveToTrash(id: String, deletedAtEpochSeconds: Long)
+
+    @Query(
+        """
+        UPDATE totp_accounts
+        SET deleted_at_epoch_seconds = NULL,
+            updated_at_epoch_seconds = :updatedAtEpochSeconds
+        WHERE id = :id
+        """,
+    )
+    suspend fun restoreById(id: String, updatedAtEpochSeconds: Long)
+
     @Query("DELETE FROM totp_accounts WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM totp_accounts WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds")
+    suspend fun deleteDeletedBefore(cutoffEpochSeconds: Long)
 }

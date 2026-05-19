@@ -1,6 +1,7 @@
 package com.liaofl.twofa.data
 
 import com.liaofl.twofa.core.totp.Base32
+import com.liaofl.twofa.core.totp.OtpType
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
 import java.security.SecureRandom
@@ -114,28 +115,34 @@ object EncryptedBackupCodec {
             .put("issuer", issuer)
             .put("account_name", accountName)
             .put("secret_base32", Base32.encode(secret))
+            .put("token_type", type.name)
             .put("algorithm", algorithm.name)
             .put("digits", digits)
             .put("period_seconds", periodSeconds)
+            .put("counter", counter)
             .put("favorite", favorite)
             .put("sort_index", sortIndex)
             .put("created_at", Instant.ofEpochSecond(createdAtEpochSeconds).toString())
             .put("updated_at", Instant.ofEpochSecond(updatedAtEpochSeconds).toString())
 
-    private fun JSONObject.toAccount(): TotpAccount =
-        TotpAccount(
+    private fun JSONObject.toAccount(): TotpAccount {
+        val type = OtpType.valueOf(optString("token_type", OtpType.TOTP.name).uppercase())
+        return TotpAccount(
             id = getString("id"),
             issuer = getString("issuer"),
             accountName = getString("account_name"),
             secret = Base32.decode(getString("secret_base32")),
-            algorithm = TotpAlgorithm.valueOf(getString("algorithm")),
-            digits = getInt("digits"),
-            periodSeconds = getInt("period_seconds"),
+            type = type,
+            algorithm = TotpAlgorithm.valueOf(optString("algorithm", TotpAlgorithm.SHA1.name).uppercase()),
+            digits = optInt("digits", if (type == OtpType.STEAM) 5 else 6),
+            periodSeconds = optInt("period_seconds", 30),
+            counter = optLong("counter", 0),
             favorite = optBoolean("favorite", false),
             sortIndex = optInt("sort_index", 0),
             createdAtEpochSeconds = optInstantEpochSeconds("created_at"),
             updatedAtEpochSeconds = optInstantEpochSeconds("updated_at"),
         )
+    }
 
     private fun JSONObject.optInstantEpochSeconds(name: String): Long =
         optString(name)

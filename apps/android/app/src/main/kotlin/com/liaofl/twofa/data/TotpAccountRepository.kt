@@ -2,6 +2,7 @@ package com.liaofl.twofa.data
 
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
+import com.liaofl.twofa.core.totp.OtpType
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -13,13 +14,24 @@ import kotlinx.coroutines.withContext
 class TotpAccountRepository(
     private val dao: TotpAccountDao,
     private val secretCipher: SecretCipher,
+    private val syncDao: WebDavSyncDao? = null,
 ) {
     fun observeAccounts(): Flow<List<TotpAccount>> =
         dao.observeAll().map { entities ->
             entities.map { entity -> entity.toDomain() }
         }.flowOn(Dispatchers.IO)
 
+    fun observeDeletedAccounts(): Flow<List<TotpAccount>> =
+        dao.observeDeleted().map { entities ->
+            entities.map { entity -> entity.toDomain() }
+        }.flowOn(Dispatchers.IO)
+
     suspend fun add(account: TotpAccount) = withContext(Dispatchers.IO) {
+        addInternal(account)
+        enqueueSyncChange("OTP_UPSERT")
+    }
+
+    private suspend fun addInternal(account: TotpAccount) {
         val encrypted = secretCipher.encrypt(account.secret)
         dao.upsert(
             account.toEntity(
@@ -31,6 +43,11 @@ class TotpAccountRepository(
     }
 
     suspend fun update(account: TotpAccount) = withContext(Dispatchers.IO) {
+        updateInternal(account)
+        enqueueSyncChange("OTP_UPSERT")
+    }
+
+    private suspend fun updateInternal(account: TotpAccount) {
         val encrypted = secretCipher.encrypt(account.secret)
         dao.upsert(
             account.toEntity(
@@ -42,7 +59,49 @@ class TotpAccountRepository(
     }
 
     suspend fun delete(account: TotpAccount) = withContext(Dispatchers.IO) {
+        val deletedAt = currentEpochSeconds()
+        dao.moveToTrash(
+            id = account.id,
+            deletedAtEpochSeconds = deletedAt,
+        )
+        syncDao?.upsertDeletedOtpTombstone(
+            DeletedOtpTombstoneEntity(
+                accountId = account.id,
+                secretHash = account.secretHashKey(),
+                deletedAtEpochSeconds = deletedAt,
+            ),
+        )
+        enqueueSyncChange("OTP_DELETE")
+    }
+
+    suspend fun restore(account: TotpAccount) = withContext(Dispatchers.IO) {
+        dao.restoreById(
+            id = account.id,
+            updatedAtEpochSeconds = currentEpochSeconds(),
+        )
+        syncDao?.deleteDeletedOtpTombstone(account.id)
+        enqueueSyncChange("OTP_RESTORE")
+    }
+
+    suspend fun permanentlyDelete(account: TotpAccount) = withContext(Dispatchers.IO) {
         dao.deleteById(account.id)
+        enqueueSyncChange("OTP_PERMANENT_DELETE")
+    }
+
+    suspend fun purgeExpiredDeletedAccounts() = withContext(Dispatchers.IO) {
+        dao.deleteDeletedBefore(currentEpochSeconds() - TRASH_RETENTION_SECONDS)
+        syncDao?.deleteTombstonesBefore(currentEpochSeconds() - TOMBSTONE_RETENTION_SECONDS)
+    }
+
+    suspend fun incrementHotpCounter(account: TotpAccount) = withContext(Dispatchers.IO) {
+        require(account.type == OtpType.HOTP) { "只有 HOTP 账号可以递增计数器。" }
+        updateInternal(
+            account.copy(
+                counter = account.counter + 1,
+                updatedAtEpochSeconds = currentEpochSeconds(),
+            ),
+        )
+        enqueueSyncChange("HOTP_COUNTER")
     }
 
     suspend fun exportEncryptedBackup(password: String, appVersion: String): String = withContext(Dispatchers.IO) {
@@ -53,14 +112,165 @@ class TotpAccountRepository(
         )
     }
 
-    suspend fun importEncryptedBackup(json: String, password: String): Int = withContext(Dispatchers.IO) {
-        val existingAccounts = dao.getAll().map { entity -> entity.toDomain() }
+    suspend fun exportPlaintextBackup(appVersion: String): String = withContext(Dispatchers.IO) {
+        PlaintextBackupCodec.exportJson(
+            accounts = dao.getAll().map { entity -> entity.toDomain() },
+            appVersion = appVersion,
+        )
+    }
+
+    fun detectBackupFormat(text: String): BackupImportFormat =
+        PlaintextBackupCodec.detect(text)
+
+    suspend fun importDetectedBackup(
+        text: String,
+        password: String? = null,
+        overwriteExisting: Boolean = false,
+    ): Int = withContext(Dispatchers.IO) {
+        val importedAccounts = when (PlaintextBackupCodec.detect(text)) {
+            BackupImportFormat.EncryptedJson -> {
+                val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
+                EncryptedBackupCodec.decrypt(json = text, password = backupPassword)
+            }
+
+            BackupImportFormat.PlaintextJson -> PlaintextBackupCodec.decodePlaintextJson(text)
+            BackupImportFormat.OtpAuthText -> PlaintextBackupCodec.decodeOtpAuthText(text)
+            BackupImportFormat.TwoFasJson -> PlaintextBackupCodec.decodeTwoFasJson(text)
+        }
+        importAccountsInternal(
+            importedAccounts = importedAccounts,
+            overwriteExisting = overwriteExisting,
+            enqueueSync = true,
+        )
+    }
+
+    suspend fun importAccounts(
+        importedAccounts: List<TotpAccount>,
+        overwriteExisting: Boolean = false,
+        enqueueSync: Boolean = true,
+    ): Int = withContext(Dispatchers.IO) {
+        importAccountsInternal(
+            importedAccounts = importedAccounts,
+            overwriteExisting = overwriteExisting,
+            enqueueSync = enqueueSync,
+        )
+    }
+
+    suspend fun findActiveAccountBySecret(secret: ByteArray): TotpAccount? = withContext(Dispatchers.IO) {
+        dao.getAll()
+            .map { entity -> entity.toDomain() }
+            .firstOrNull { account -> account.secret.contentEquals(secret) }
+    }
+
+    suspend fun exportSyncAccounts(): List<TotpAccount> = withContext(Dispatchers.IO) {
+        dao.getAll().map { entity -> entity.toDomain() }
+    }
+
+    suspend fun exportSyncTombstones(): List<DeletedOtpTombstone> = withContext(Dispatchers.IO) {
+        syncDao?.getDeletedOtpTombstones()
+            ?.map { entity -> entity.toDomain() }
+            .orEmpty()
+    }
+
+    suspend fun importSyncSnapshot(
+        importedAccounts: List<TotpAccount>,
+        remoteTombstones: List<DeletedOtpTombstone>,
+    ): Int = withContext(Dispatchers.IO) {
+        remoteTombstones.forEach { tombstone ->
+            syncDao?.upsertDeletedOtpTombstone(tombstone.toEntity())
+        }
+
+        val allTombstones = buildList {
+            addAll(remoteTombstones)
+            addAll(syncDao?.getDeletedOtpTombstones()?.map { entity -> entity.toDomain() }.orEmpty())
+        }
+        val tombstoneByAccountId = allTombstones
+            .groupBy { tombstone -> tombstone.accountId }
+            .mapValues { entry -> entry.value.maxBy { tombstone -> tombstone.deletedAtEpochSeconds } }
+        val tombstoneBySecret = allTombstones
+            .groupBy { tombstone -> tombstone.secretHash }
+            .mapValues { entry -> entry.value.maxBy { tombstone -> tombstone.deletedAtEpochSeconds } }
+
+        val existingAccounts = dao.getAllIncludingDeleted().map { entity -> entity.toDomain() }
+        val existingById = existingAccounts.associateBy { account -> account.id }
+        val existingBySecret = existingAccounts.associateBy { account -> account.secretHashKey() }
+        existingAccounts.forEach { account ->
+            val tombstone = tombstoneByAccountId[account.id] ?: tombstoneBySecret[account.secretHashKey()]
+            if (tombstone != null && tombstone.deletedAtEpochSeconds >= account.updatedAtEpochSeconds) {
+                dao.moveToTrash(
+                    id = account.id,
+                    deletedAtEpochSeconds = tombstone.deletedAtEpochSeconds,
+                )
+            }
+        }
+
+        val accountsToImport = importedAccounts.filter { account ->
+            val tombstone = tombstoneByAccountId[account.id] ?: tombstoneBySecret[account.secretHashKey()]
+            if (tombstone != null && account.updatedAtEpochSeconds <= tombstone.deletedAtEpochSeconds) {
+                return@filter false
+            }
+
+            val existing = existingById[account.id] ?: existingBySecret[account.secretHashKey()]
+            existing == null ||
+                account.updatedAtEpochSeconds >= existing.updatedAtEpochSeconds ||
+                shouldAdvanceHotpCounter(existing = existing, imported = account)
+        }
+
+        importAccountsInternal(
+            importedAccounts = accountsToImport,
+            overwriteExisting = true,
+            enqueueSync = false,
+        )
+    }
+
+    private suspend fun importAccountsInternal(
+        importedAccounts: List<TotpAccount>,
+        overwriteExisting: Boolean,
+        enqueueSync: Boolean,
+    ): Int {
+        val existingAccounts = dao.getAllIncludingDeleted().map { entity -> entity.toDomain() }
+        val existingBySecret = existingAccounts.associateBy { account -> account.secretHashKey() }
+        val duplicateSecrets = importedAccounts
+            .map { account -> account.secretHashKey() }
+            .filter { secretHash -> secretHash in existingBySecret }
+            .toSet()
+        if (duplicateSecrets.isNotEmpty() && !overwriteExisting) {
+            throw DuplicateOtpSecretException(
+                importedAccounts = importedAccounts,
+                duplicateCount = duplicateSecrets.size,
+            )
+        }
+
         val existingKeys = existingAccounts.map { account -> account.deduplicationKey() }.toMutableSet()
         val existingIds = existingAccounts.map { account -> account.id }.toMutableSet()
-        val importedAccounts = EncryptedBackupCodec.decrypt(json = json, password = password)
+        val processedSecretHashes = mutableSetOf<String>()
         var importedCount = 0
 
         importedAccounts.forEach { imported ->
+            val secretHash = imported.secretHashKey()
+            if (!processedSecretHashes.add(secretHash)) {
+                return@forEach
+            }
+            existingBySecret[secretHash]?.let { existing ->
+                val replacement = imported.copy(
+                    id = existing.id,
+                    counter = if (shouldAdvanceHotpCounter(existing, imported)) {
+                        imported.counter
+                    } else if (existing.type == OtpType.HOTP && imported.type == OtpType.HOTP) {
+                        existing.counter
+                    } else {
+                        imported.counter
+                    },
+                    favorite = existing.favorite,
+                    sortIndex = existing.sortIndex,
+                    createdAtEpochSeconds = existing.createdAtEpochSeconds,
+                    updatedAtEpochSeconds = currentEpochSeconds(),
+                )
+                updateInternal(replacement)
+                importedCount += 1
+                return@forEach
+            }
+
             val key = imported.deduplicationKey()
             if (existingKeys.add(key)) {
                 val account = if (existingIds.add(imported.id)) {
@@ -68,12 +278,15 @@ class TotpAccountRepository(
                 } else {
                     imported.copy(id = UUID.randomUUID().toString())
                 }
-                add(account)
+                addInternal(account)
                 importedCount += 1
             }
         }
 
-        importedCount
+        if (importedCount > 0 && enqueueSync) {
+            enqueueSyncChange("OTP_IMPORT")
+        }
+        return importedCount
     }
 
     private fun TotpAccountEntity.toDomain(): TotpAccount =
@@ -87,9 +300,11 @@ class TotpAccountRepository(
                     iv = secretIv,
                 ),
             ),
-            algorithm = TotpAlgorithm.valueOf(algorithm),
+            type = OtpType.valueOf(tokenType.uppercase()),
+            algorithm = TotpAlgorithm.valueOf(algorithm.uppercase()),
             digits = digits,
             periodSeconds = periodSeconds,
+            counter = counter,
             favorite = favorite,
             sortIndex = sortIndex,
             createdAtEpochSeconds = createdAtEpochSeconds,
@@ -107,9 +322,11 @@ class TotpAccountRepository(
             accountName = accountName,
             encryptedSecret = encryptedSecret,
             secretIv = secretIv,
+            tokenType = type.name,
             algorithm = algorithm.name,
             digits = digits,
             periodSeconds = periodSeconds,
+            counter = counter,
             favorite = favorite,
             sortIndex = sortIndex,
             createdAtEpochSeconds = createdAtEpochSeconds,
@@ -120,11 +337,61 @@ class TotpAccountRepository(
         listOf(
             issuer.trim().lowercase(),
             accountName.trim().lowercase(),
-            secret.sha256Hex(),
+            type.name,
+            secretHashKey(),
         ).joinToString(separator = "\u001f")
+
+    private fun TotpAccount.secretHashKey(): String =
+        secret.sha256Hex()
+
+    private fun shouldAdvanceHotpCounter(existing: TotpAccount, imported: TotpAccount): Boolean =
+        existing.type == OtpType.HOTP &&
+            imported.type == OtpType.HOTP &&
+            imported.counter > existing.counter
+
+    private fun DeletedOtpTombstoneEntity.toDomain(): DeletedOtpTombstone =
+        DeletedOtpTombstone(
+            accountId = accountId,
+            secretHash = secretHash,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private fun DeletedOtpTombstone.toEntity(): DeletedOtpTombstoneEntity =
+        DeletedOtpTombstoneEntity(
+            accountId = accountId,
+            secretHash = secretHash,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private suspend fun enqueueSyncChange(operation: String) {
+        val now = currentEpochSeconds()
+        syncDao?.insertOutbox(
+            SyncOutboxEntity(
+                id = UUID.randomUUID().toString(),
+                operation = operation,
+                status = SyncOutboxStatus.PENDING.name,
+                createdAtEpochSeconds = now,
+                updatedAtEpochSeconds = now,
+                attempts = 0,
+                lastError = null,
+            ),
+        )
+    }
 
     private fun ByteArray.sha256Hex(): String =
         MessageDigest.getInstance("SHA-256")
             .digest(this)
             .joinToString(separator = "") { byte -> "%02x".format(byte) }
+
+    private fun currentEpochSeconds(): Long = System.currentTimeMillis() / 1000
+
+    private companion object {
+        const val TRASH_RETENTION_SECONDS = 30L * 24L * 60L * 60L
+        const val TOMBSTONE_RETENTION_SECONDS = 90L * 24L * 60L * 60L
+    }
 }
+
+class DuplicateOtpSecretException(
+    val importedAccounts: List<TotpAccount>,
+    val duplicateCount: Int,
+) : IllegalArgumentException("此密钥已存在，是否覆盖？")

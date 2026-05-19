@@ -18,12 +18,21 @@
 - `docs/platform-matrix.md`：平台技术栈、最低系统版本、本地存储和安全 API 映射。
 - `specs/data-model.md`：平台无关的账号和备份数据模型语义。
 - `specs/totp.md`：`RFC 6238` 的 TOTP 行为规范。
+- `specs/hotp.md`：`RFC 4226` 的 HOTP 行为规范和计数器规则。
+- `specs/steam-otp.md`：Steam Guard 5 位字符验证码生成规则。
 - `specs/otpauth-uri.md`：`otpauth://` 解析、默认值和校验规则。
+- `specs/google-authenticator-migration.md`：`otpauth-migration://` 批量迁移二维码解析规则。
 - `specs/encrypted-backup-format.md`：跨平台加密备份容器、KDF、加密算法和导入规则。
+- `specs/plaintext-otpauth-export.md`：明文 JSON 备份、`otpauth://` 文本和 2FAS JSON 导入规则。
+- `specs/webdav-sync.md`：WebDAV 双地址、加密快照、删除 tombstone、7 天重试和内网明文备份规则。
 - `specs/security-model.md`：敏感数据边界、解锁、剪贴板、备份和威胁模型。
 - `test-vectors/rfc6238.json`：所有平台必须通过的 TOTP 用例。
+- `test-vectors/rfc4226.json`：所有平台必须通过的 HOTP 用例。
+- `test-vectors/steam-otp-cases.json`：所有平台必须通过的 Steam Guard 用例。
 - `test-vectors/otpauth-uri-cases.json`：所有平台必须通过的 URI 解析用例。
+- `test-vectors/google-authenticator-migration-cases.json`：Google Authenticator 迁移二维码解析用例。
 - `test-vectors/backup-format-cases.json`：备份兼容性用例。
+- `test-vectors/plaintext-otpauth-export-cases.json`：明文 JSON、`otpauth://` 文本和 2FAS JSON 导入兼容性用例。
 
 权威顺序：`specs/` -> `test-vectors/` -> `docs/platform-matrix.md` -> `docs/product-plan.md` -> `README.md`。
 
@@ -50,6 +59,7 @@
 - CameraX 1.5.3
 - ML Kit Barcode Scanning 17.3.0 bundled model
 - Lifecycle Runtime Compose 2.10.0
+- OkHttp 4.12.0，用于 WebDAV 自定义 HTTP 方法。
 
 如果 SDK 版本变化，同时更新 `docs/platform-matrix.md` 和构建文件。
 
@@ -59,7 +69,7 @@ Android 持久化规则：
 
 - Room entity 可以属于 Android 实现细节，不能覆盖 `specs/data-model.md`。
 - Room schema 输出在 `apps/android/app/schemas/`，数据库结构变化时必须提交新 schema。
-- TOTP secret 必须经 Android Keystore 保护的 AES-GCM key 加密后再写入 Room。
+- OTP secret 必须经 Android Keystore 保护的 AES-GCM key 加密后再写入 Room。
 - Room 表不得新增明文 secret 字段。
 - 扫码只作为输入方式；扫到 `otpauth://` 后必须走 `OtpAuthUriParser`。
 

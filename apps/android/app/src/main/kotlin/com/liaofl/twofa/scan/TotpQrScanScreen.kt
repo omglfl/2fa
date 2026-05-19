@@ -2,6 +2,8 @@ package com.liaofl.twofa.scan
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.ImageAnalysis
@@ -53,11 +55,10 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.barcode.common.Barcode.FORMAT_QR_CODE
 import com.google.mlkit.vision.common.InputImage
+import com.liaofl.twofa.core.totp.OtpAuthImportParser
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-
-private const val OTPAUTH_PREFIX = "otpauth://"
 
 @Composable
 fun TotpQrScanScreen(
@@ -66,6 +67,28 @@ fun TotpQrScanScreen(
     onClose: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    BackHandler(onBack = onClose)
+    var galleryMessage by remember { mutableStateOf<String?>(null) }
+    val galleryScanner = remember {
+        BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(FORMAT_QR_CODE)
+                .build(),
+        )
+    }
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            galleryMessage = "正在识别图片..."
+            galleryScanner.scanImageUri(
+                context = context,
+                uri = uri,
+                onOtpAuthUriScanned = onOtpAuthUriScanned,
+                onMessage = { message -> galleryMessage = message },
+            )
+        }
+    }
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -78,10 +101,18 @@ fun TotpQrScanScreen(
         hasCameraPermission = granted
     }
 
+    DisposableEffect(galleryScanner) {
+        onDispose {
+            galleryScanner.close()
+        }
+    }
+
     Surface(modifier = modifier.fillMaxSize(), color = Color.Black) {
         if (hasCameraPermission) {
             TotpQrCameraScanner(
                 onOtpAuthUriScanned = onOtpAuthUriScanned,
+                onPickImage = { galleryLauncher.launch("image/*") },
+                galleryMessage = galleryMessage,
                 onClose = onClose,
             )
         } else {
@@ -89,6 +120,8 @@ fun TotpQrScanScreen(
                 onRequestPermission = {
                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 },
+                onPickImage = { galleryLauncher.launch("image/*") },
+                galleryMessage = galleryMessage,
                 onClose = onClose,
             )
         }
@@ -98,6 +131,8 @@ fun TotpQrScanScreen(
 @Composable
 private fun TotpQrCameraScanner(
     onOtpAuthUriScanned: (String) -> Unit,
+    onPickImage: () -> Unit,
+    galleryMessage: String?,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -153,12 +188,18 @@ private fun TotpQrCameraScanner(
             modifier = Modifier.fillMaxSize(),
         )
 
-        ScanOverlay(onClose = onClose)
+        ScanOverlay(
+            galleryMessage = galleryMessage,
+            onPickImage = onPickImage,
+            onClose = onClose,
+        )
     }
 }
 
 @Composable
 private fun ScanOverlay(
+    galleryMessage: String?,
+    onPickImage: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -179,7 +220,7 @@ private fun ScanOverlay(
                 )
             }
             Text(
-                text = "扫描 TOTP 二维码",
+                text = "扫描 2FA 二维码",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
@@ -194,23 +235,33 @@ private fun ScanOverlay(
                 .background(Color.White.copy(alpha = 0.16f)),
         )
 
-        Text(
-            text = "将 otpauth:// 二维码放入取景框",
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(24.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(Color.Black.copy(alpha = 0.56f))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
-            color = Color.White,
-            style = MaterialTheme.typography.bodyMedium,
-        )
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = galleryMessage ?: "将 otpauth:// 或迁移二维码放入取景框",
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Button(onClick = onPickImage) {
+                Text(text = "从相册选择")
+            }
+        }
     }
 }
 
 @Composable
 private fun CameraPermissionPrompt(
     onRequestPermission: () -> Unit,
+    onPickImage: () -> Unit,
+    galleryMessage: String?,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -236,7 +287,7 @@ private fun CameraPermissionPrompt(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "授权后即可扫描 otpauth:// 二维码添加 TOTP 账号。",
+            text = galleryMessage ?: "授权后即可扫描 otpauth:// 或迁移二维码，也可以从本地图库选择二维码图片。",
             style = MaterialTheme.typography.bodyMedium,
             color = Color.White.copy(alpha = 0.76f),
         )
@@ -245,11 +296,41 @@ private fun CameraPermissionPrompt(
             Button(onClick = onRequestPermission) {
                 Text(text = "授权相机")
             }
+            Button(onClick = onPickImage) {
+                Text(text = "选择图片")
+            }
             Button(onClick = onClose) {
                 Text(text = "返回")
             }
         }
     }
+}
+
+private fun BarcodeScanner.scanImageUri(
+    context: android.content.Context,
+    uri: Uri,
+    onOtpAuthUriScanned: (String) -> Unit,
+    onMessage: (String) -> Unit,
+) {
+    val image = try {
+        InputImage.fromFilePath(context, uri)
+    } catch (error: Exception) {
+        onMessage("无法读取这张图片。")
+        return
+    }
+
+    process(image)
+        .addOnSuccessListener { barcodes ->
+            val otpAuthUri = barcodes.firstOtpAuthUri()
+            if (otpAuthUri == null) {
+                onMessage("图片中未识别到支持的 2FA 二维码。")
+            } else {
+                onOtpAuthUriScanned(otpAuthUri)
+            }
+        }
+        .addOnFailureListener {
+            onMessage("图片二维码识别失败。")
+        }
 }
 
 private class OtpAuthQrAnalyzer(
@@ -295,5 +376,5 @@ private fun List<Barcode>.firstOtpAuthUri(): String? =
     firstNotNullOfOrNull { barcode ->
         barcode.rawValue
             ?.trim()
-            ?.takeIf { value -> value.startsWith(OTPAUTH_PREFIX, ignoreCase = true) }
+            ?.takeIf { value -> OtpAuthImportParser.isSupported(value) }
     }
