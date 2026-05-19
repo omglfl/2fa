@@ -33,13 +33,15 @@ Android 是第一个实现目标；后续可扩展到 HarmonyOS、iOS、macOS �
 - 复制验证码。
 - 编辑账号。
 - 删除账号前确认。
+- 加密备份导出。
+- 加密备份导入。
 - Room 本地持久化账号元数据。
 - Android Keystore AES-GCM 加密保存 secret。
 - `core:totp` 覆盖 Base32、TOTP、`otpauth://` 解析测试。
 
 未实现：
 
-- 导入、导出、应用解锁。
+- 应用解锁。
 
 ## Android 构建
 

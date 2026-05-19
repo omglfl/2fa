@@ -2,6 +2,8 @@ package com.liaofl.twofa.data
 
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
+import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -43,6 +45,37 @@ class TotpAccountRepository(
         dao.deleteById(account.id)
     }
 
+    suspend fun exportEncryptedBackup(password: String, appVersion: String): String = withContext(Dispatchers.IO) {
+        EncryptedBackupCodec.encrypt(
+            accounts = dao.getAll().map { entity -> entity.toDomain() },
+            password = password,
+            appVersion = appVersion,
+        )
+    }
+
+    suspend fun importEncryptedBackup(json: String, password: String): Int = withContext(Dispatchers.IO) {
+        val existingAccounts = dao.getAll().map { entity -> entity.toDomain() }
+        val existingKeys = existingAccounts.map { account -> account.deduplicationKey() }.toMutableSet()
+        val existingIds = existingAccounts.map { account -> account.id }.toMutableSet()
+        val importedAccounts = EncryptedBackupCodec.decrypt(json = json, password = password)
+        var importedCount = 0
+
+        importedAccounts.forEach { imported ->
+            val key = imported.deduplicationKey()
+            if (existingKeys.add(key)) {
+                val account = if (existingIds.add(imported.id)) {
+                    imported
+                } else {
+                    imported.copy(id = UUID.randomUUID().toString())
+                }
+                add(account)
+                importedCount += 1
+            }
+        }
+
+        importedCount
+    }
+
     private fun TotpAccountEntity.toDomain(): TotpAccount =
         TotpAccount(
             id = id,
@@ -82,4 +115,16 @@ class TotpAccountRepository(
             createdAtEpochSeconds = createdAtEpochSeconds,
             updatedAtEpochSeconds = updatedAtEpochSeconds,
         )
+
+    private fun TotpAccount.deduplicationKey(): String =
+        listOf(
+            issuer.trim().lowercase(),
+            accountName.trim().lowercase(),
+            secret.sha256Hex(),
+        ).joinToString(separator = "\u001f")
+
+    private fun ByteArray.sha256Hex(): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(this)
+            .joinToString(separator = "") { byte -> "%02x".format(byte) }
 }

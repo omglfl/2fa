@@ -45,6 +45,24 @@
 
 账号字段遵循 `specs/data-model.md`。
 
+账号内的 `secret` 字节在 JSON payload 中使用 `secret_base32` 表示；时间戳字段使用 UTC ISO-8601 字符串：
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "issuer": "Example",
+  "account_name": "alice@example.com",
+  "secret_base32": "JBSWY3DPEHPK3PXP",
+  "algorithm": "SHA1",
+  "digits": 6,
+  "period_seconds": 30,
+  "favorite": false,
+  "sort_index": 0,
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:00Z"
+}
+```
+
 ## 基于密码的加密
 
 MVP 使用用户提供的备份密码进行加密。

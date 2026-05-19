@@ -3,7 +3,10 @@ package com.liaofl.twofa
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -69,6 +72,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.OtpAuthUriError
@@ -80,8 +84,12 @@ import com.liaofl.twofa.data.SecretCipher
 import com.liaofl.twofa.data.TotpAccountRepository
 import com.liaofl.twofa.data.TwoFaDatabase
 import com.liaofl.twofa.scan.TotpQrScanScreen
+import java.io.IOException
+import java.time.LocalDate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,12 +119,49 @@ private fun TwoFaApp() {
     var showScanner by rememberSaveable { mutableStateOf(false) }
     var editingAccount by remember { mutableStateOf<TotpAccount?>(null) }
     var deletingAccount by remember { mutableStateOf<TotpAccount?>(null) }
+    var backupAction by rememberSaveable { mutableStateOf<BackupAction?>(null) }
+    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var nowSeconds by remember { mutableLongStateOf(currentEpochSeconds()) }
+    val appVersion = remember(context) { context.appVersionName() }
     val visibleAccounts = accounts.filter { account ->
         val query = searchQuery.trim()
         query.isEmpty() ||
             account.issuer.contains(query, ignoreCase = true) ||
             account.accountName.contains(query, ignoreCase = true)
+    }
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val password = pendingExportPassword
+        if (uri == null || password == null) {
+            pendingExportPassword = null
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            try {
+                val backup = repository.exportEncryptedBackup(
+                    password = password,
+                    appVersion = appVersion,
+                )
+                context.writeText(uri = uri, text = backup)
+                snackbarHostState.showSnackbar("已导出加密备份。")
+            } catch (error: IllegalArgumentException) {
+                snackbarHostState.showSnackbar(error.message ?: "导出失败。")
+            } catch (error: IOException) {
+                snackbarHostState.showSnackbar("写入备份文件失败。")
+            } finally {
+                pendingExportPassword = null
+            }
+        }
+    }
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            pendingImportUri = uri
+            backupAction = BackupAction.Import
+        }
     }
 
     LaunchedEffect(repository) {
@@ -189,6 +234,8 @@ private fun TwoFaApp() {
                     onSearchQueryChange = { searchQuery = it },
                     nowSeconds = nowSeconds,
                     onScan = { showScanner = true },
+                    onExportBackup = { backupAction = BackupAction.Export },
+                    onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
                     onEdit = { account -> editingAccount = account },
                     onDelete = { account ->
                         deletingAccount = account
@@ -247,6 +294,51 @@ private fun TwoFaApp() {
                     },
                 )
             }
+
+            backupAction?.let { action ->
+                BackupPasswordDialog(
+                    action = action,
+                    onDismiss = {
+                        backupAction = null
+                        if (action == BackupAction.Import) {
+                            pendingImportUri = null
+                        }
+                    },
+                    onConfirm = { password ->
+                        when (action) {
+                            BackupAction.Export -> {
+                                pendingExportPassword = password
+                                backupAction = null
+                                exportBackupLauncher.launch("twofa-backup-${LocalDate.now()}.json")
+                            }
+
+                            BackupAction.Import -> {
+                                val uri = pendingImportUri
+                                backupAction = null
+                                pendingImportUri = null
+                                if (uri == null) {
+                                    scope.launch { snackbarHostState.showSnackbar("未选择备份文件。") }
+                                } else {
+                                    scope.launch {
+                                        try {
+                                            val backupJson = context.readText(uri)
+                                            val importedCount = repository.importEncryptedBackup(
+                                                json = backupJson,
+                                                password = password,
+                                            )
+                                            snackbarHostState.showSnackbar("已导入 $importedCount 个账号。")
+                                        } catch (error: IllegalArgumentException) {
+                                            snackbarHostState.showSnackbar(error.message ?: "导入失败。")
+                                        } catch (error: IOException) {
+                                            snackbarHostState.showSnackbar("读取备份文件失败。")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -259,6 +351,8 @@ private fun HomeContent(
     onSearchQueryChange: (String) -> Unit,
     nowSeconds: Long,
     onScan: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onEdit: (TotpAccount) -> Unit,
     onDelete: (TotpAccount) -> Unit,
     modifier: Modifier = Modifier,
@@ -270,6 +364,8 @@ private fun HomeContent(
             searchQuery = searchQuery,
             onSearchQueryChange = onSearchQueryChange,
             onScan = onScan,
+            onExportBackup = onExportBackup,
+            onImportBackup = onImportBackup,
         )
 
         if (accounts.isEmpty()) {
@@ -299,6 +395,8 @@ private fun HomeHeader(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onScan: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -321,6 +419,20 @@ private fun HomeHeader(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(text = "扫码添加")
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TextButton(
+                onClick = onExportBackup,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(text = "导出备份")
+            }
+            TextButton(
+                onClick = onImportBackup,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(text = "导入备份")
+            }
         }
     }
 }
@@ -681,6 +793,79 @@ private fun DeleteAccountDialog(
 }
 
 @Composable
+private fun BackupPasswordDialog(
+    action: BackupAction,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var password by rememberSaveable(action.name) { mutableStateOf("") }
+    var error by rememberSaveable(action.name) { mutableStateOf<String?>(null) }
+    val title = when (action) {
+        BackupAction.Export -> "导出加密备份"
+        BackupAction.Import -> "导入加密备份"
+    }
+    val message = when (action) {
+        BackupAction.Export -> "设置一个至少 8 位的备份密码。换机恢复时必须使用它。"
+        BackupAction.Import -> "输入创建备份时设置的密码。"
+    }
+    val confirmText = when (action) {
+        BackupAction.Export -> "选择保存位置"
+        BackupAction.Import -> "导入"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        error = null
+                    },
+                    label = { Text(text = "备份密码") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                error?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (password.length < 8) {
+                        error = "备份密码至少需要 8 个字符。"
+                    } else {
+                        onConfirm(password)
+                    }
+                },
+            ) {
+                Text(text = confirmText)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
 private fun AddAccountDialog(
     onDismiss: () -> Unit,
     onScan: () -> Unit,
@@ -907,5 +1092,28 @@ private fun copyCode(context: Context, account: TotpAccount, code: String) {
     )
 }
 
+private suspend fun Context.writeText(uri: Uri, text: String) = withContext(Dispatchers.IO) {
+    contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8).use { writer ->
+        requireNotNull(writer) { "Cannot open backup output." }
+        writer.write(text)
+    }
+}
+
+private suspend fun Context.readText(uri: Uri): String = withContext(Dispatchers.IO) {
+    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8).use { reader ->
+        requireNotNull(reader) { "Cannot open backup input." }
+        reader.readText()
+    }
+}
+
+@Suppress("DEPRECATION")
+private fun Context.appVersionName(): String =
+    packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+
 private fun currentEpochSeconds(): Long =
     System.currentTimeMillis() / 1000
+
+private enum class BackupAction {
+    Export,
+    Import,
+}
