@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.view.CameraController
@@ -77,7 +78,7 @@ fun TotpQrScanScreen(
         )
     }
     val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent(),
+        contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
         if (uri != null) {
             galleryMessage = "正在识别图片..."
@@ -111,7 +112,11 @@ fun TotpQrScanScreen(
         if (hasCameraPermission) {
             TotpQrCameraScanner(
                 onOtpAuthUriScanned = onOtpAuthUriScanned,
-                onPickImage = { galleryLauncher.launch("image/*") },
+                onPickImage = {
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                },
                 galleryMessage = galleryMessage,
                 onClose = onClose,
             )
@@ -120,7 +125,11 @@ fun TotpQrScanScreen(
                 onRequestPermission = {
                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 },
-                onPickImage = { galleryLauncher.launch("image/*") },
+                onPickImage = {
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                },
                 galleryMessage = galleryMessage,
                 onClose = onClose,
             )
