@@ -2,6 +2,7 @@
 .idea/
 .gradle/
 .kotlin/
+.hvigor/
 build/
 local.properties
 
@@ -13,3 +14,12 @@ apps/android/keystore.properties
 apps/android/local.properties
 apps/android/*.jks
 apps/android/**/build/
+
+apps/harmony/.hvigor/
+apps/harmony/build/
+apps/harmony/local.properties
+apps/harmony/node_modules/
+apps/harmony/oh_modules/
+apps/harmony/entry/build/
+apps/harmony/entry/.preview/
+apps/harmony/entry/oh_modules/

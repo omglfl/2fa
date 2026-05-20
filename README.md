@@ -2,11 +2,12 @@
 
 原生多端 2FA 验证器。
 
-Android 是第一个实现目标；后续可扩展到 HarmonyOS、iOS、macOS 和 Windows。
+Android 是第一个实现目标；HarmonyOS 已开始原生工程初始化，后续可扩展到 iOS、macOS 和 Windows。
 
 ## 仓库结构
 
 - `apps/android/`：Android 原生工程。
+- `apps/harmony/`：HarmonyOS 原生工程。
 - `docs/`：产品和平台规划。
 - `docs/design/`：生成式视觉稿和图标概念留档。
 - `specs/`：跨平台技术契约。
@@ -106,6 +107,28 @@ apps/android/app/build/outputs/apk/release/app-release.apk
 ```
 
 如果没有创建 `keystore.properties`，Gradle 只会生成未签名的 `app-release-unsigned.apk`，用于检查 release 构建是否可通过。
+
+## HarmonyOS 构建
+
+HarmonyOS 工程位于 `apps/harmony/`，当前基线是 DevEco Studio 6.1.0、HarmonyOS/OpenHarmony API 23、hvigor 6.23.6。
+
+命令行构建需要使用 DevEco 自带 Node 和 SDK：
+
+```bash
+cd apps/harmony
+mkdir -p node_modules/@ohos
+ln -sfn /Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor node_modules/@ohos/hvigor
+ln -sfn /Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor-ohos-plugin node_modules/@ohos/hvigor-ohos-plugin
+PATH=/Applications/DevEco-Studio.app/Contents/tools/node/bin:$PATH \
+DEVECO_SDK_HOME=/Applications/DevEco-Studio.app/Contents/sdk \
+/Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor/bin/hvigor.js assembleHap --mode module -p module=entry@default --no-daemon
+```
+
+输出位置：
+
+```text
+apps/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap
+```
 
 ## 设计留档
 

@@ -1,0 +1,17 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "TwoFa HarmonyOS entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "TwoFa"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "TwoFa"
+    }
+  ]
+}
+

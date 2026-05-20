@@ -28,6 +28,20 @@
 
 Android 当前实现使用 Room 保存账号元数据，使用 Android Keystore 生成 AES-GCM key 加密 OTP secret。数据库只保存 `encrypted_secret` 和 `secret_iv`，不保存明文 secret。
 
+## HarmonyOS 基线
+
+- DevEco Studio: 6.1.0。
+- SDK: HarmonyOS / OpenHarmony API 23。
+- hvigor: 6.23.6。
+- ohpm: 6.1.1.830。
+- Node: DevEco Studio bundled Node 18.20.1。
+- 命令行 SDK 根目录: `/Applications/DevEco-Studio.app/Contents/sdk`。
+- UI: ArkUI。
+- 语言: ArkTS。
+- 工程模型: Stage 模型。
+
+HarmonyOS 当前是工程初始化阶段。后续必须使用 HUKS 或平台密钥服务保护 secret，不能明文持久化。
+
 ## 共享资产
 
 - 产品需求放在 `docs/`。
