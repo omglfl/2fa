@@ -41,12 +41,14 @@ Android 是第一个实现目标；后续可扩展到 HarmonyOS、iOS、macOS �
 - 验证系统生物识别或锁屏密码后显示账号二维码。
 - 编辑账号。
 - 删除账号前确认，并移入回收站。
+- 删除密码库分组进入回收站；空分组直接确认，含账号分组需要系统验证，回收站内可恢复或彻底删除。
 - 设置页回收站恢复和彻底删除。
 - 加密 JSON 备份导出。
 - 明文 JSON 备份导出。
 - 自动识别加密 JSON、明文 JSON、`otpauth://` txt 和 2FAS JSON 导入。
 - WebDAV 外网/内网地址配置。
 - WebDAV 加密快照上传、从远端恢复和待同步失败重试。
+- WebDAV 从远端恢复时展示冲突对比，并逐条选择本地或远端版本。
 - WebDAV 内网手动明文备份到 `2fa/日期_bak/`。
 - HOTP 计数器展示和手动递增。
 - Steam Guard 5 位字符验证码。
@@ -57,7 +59,7 @@ Android 是第一个实现目标；后续可扩展到 HarmonyOS、iOS、macOS �
 
 未实现：
 
-- 禁止截屏、剪贴板自动清理、WebDAV 冲突详情页。
+- 禁止截屏、剪贴板自动清理。
 
 ## Android 构建
 
@@ -80,6 +82,30 @@ debug APK 输出位置：
 ```text
 apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```
+
+release APK 签名使用本机私有配置，不提交 keystore 和密码。创建 `apps/android/keystore.properties`：
+
+```properties
+storeFile=/Users/liaofulin/git-rep/2fa-app/apps/android/twofa-release.jks
+storePassword=你的密码
+keyAlias=twofa
+keyPassword=你的密码
+```
+
+生成 release APK：
+
+```bash
+cd apps/android
+./gradlew :app:assembleRelease
+```
+
+release APK 输出位置：
+
+```text
+apps/android/app/build/outputs/apk/release/app-release.apk
+```
+
+如果没有创建 `keystore.properties`，Gradle 只会生成未签名的 `app-release-unsigned.apk`，用于检查 release 构建是否可通过。
 
 ## 设计留档
 

@@ -28,6 +28,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -81,6 +82,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -139,12 +141,16 @@ import com.liaofl.twofa.core.totp.TotpAlgorithm
 import com.liaofl.twofa.data.BackupImportFormat
 import com.liaofl.twofa.data.DuplicateOtpSecretException
 import com.liaofl.twofa.data.SecretCipher
+import com.liaofl.twofa.data.SyncOutboxItem
 import com.liaofl.twofa.data.TotpAccountRepository
 import com.liaofl.twofa.data.TwoFaDatabase
 import com.liaofl.twofa.data.VaultGroup
 import com.liaofl.twofa.data.VaultGroupUrl
 import com.liaofl.twofa.data.VaultLogin
 import com.liaofl.twofa.data.VaultRepository
+import com.liaofl.twofa.data.WebDavConflictChoice
+import com.liaofl.twofa.data.WebDavConflictItem
+import com.liaofl.twofa.data.WebDavPullPreview
 import com.liaofl.twofa.data.WebDavSyncConfig
 import com.liaofl.twofa.data.WebDavSyncSecrets
 import com.liaofl.twofa.data.WebDavSyncRepository
@@ -209,7 +215,9 @@ private fun TwoFaApp() {
     var vaultUrls by remember { mutableStateOf(emptyList<VaultGroupUrl>()) }
     var vaultLogins by remember { mutableStateOf(emptyList<VaultLogin>()) }
     var allVaultLogins by remember { mutableStateOf(emptyList<VaultLogin>()) }
+    var deletedVaultGroups by remember { mutableStateOf(emptyList<VaultGroup>()) }
     var deletedVaultLogins by remember { mutableStateOf(emptyList<VaultLogin>()) }
+    var webDavOutboxItems by remember { mutableStateOf(emptyList<SyncOutboxItem>()) }
     var webDavConfig by remember { mutableStateOf<WebDavSyncConfig?>(null) }
     var webDavSyncState by remember {
         mutableStateOf(
@@ -241,9 +249,13 @@ private fun TwoFaApp() {
     var editingVaultLogin by remember { mutableStateOf<VaultLogin?>(null) }
     var deletingVaultLogin by remember { mutableStateOf<VaultLogin?>(null) }
     var permanentlyDeletingVaultLogin by remember { mutableStateOf<VaultLogin?>(null) }
+    var deletingVaultGroup by remember { mutableStateOf<VaultGroup?>(null) }
+    var permanentlyDeletingVaultGroup by remember { mutableStateOf<VaultGroup?>(null) }
     var pendingDuplicateVaultLoginAdd by remember { mutableStateOf<PendingVaultLoginAdd?>(null) }
     var showWebDavConfigDialog by rememberSaveable { mutableStateOf(false) }
     var webDavConfigSecrets by remember { mutableStateOf<WebDavSyncSecrets?>(null) }
+    var showWebDavFailureDetails by rememberSaveable { mutableStateOf(false) }
+    var pendingWebDavPullPreview by remember { mutableStateOf<WebDavPullPreview?>(null) }
     var showPlaintextWebDavBackupConfirm by rememberSaveable { mutableStateOf(false) }
     var isWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
     var isAutoWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
@@ -455,6 +467,17 @@ private fun TwoFaApp() {
 
     LaunchedEffect(vaultRepository, isUnlocked) {
         if (!isUnlocked) {
+            deletedVaultGroups = emptyList()
+            return@LaunchedEffect
+        }
+
+        vaultRepository.observeDeletedGroups().collect { storedGroups ->
+            deletedVaultGroups = storedGroups
+        }
+    }
+
+    LaunchedEffect(vaultRepository, isUnlocked) {
+        if (!isUnlocked) {
             deletedVaultLogins = emptyList()
             return@LaunchedEffect
         }
@@ -506,6 +529,17 @@ private fun TwoFaApp() {
 
         webDavSyncRepository.observeStatus().collect { status ->
             webDavSyncState = status
+        }
+    }
+
+    LaunchedEffect(webDavSyncRepository, isUnlocked) {
+        if (!isUnlocked) {
+            webDavOutboxItems = emptyList()
+            return@LaunchedEffect
+        }
+
+        webDavSyncRepository.observeOutboxItems().collect { items ->
+            webDavOutboxItems = items
         }
     }
 
@@ -702,6 +736,7 @@ private fun TwoFaApp() {
                                         ""
                                     }
                                 },
+                                onDeleteGroup = { group -> deletingVaultGroup = group },
                                 modifier = Modifier.padding(contentPadding),
                             )
                         } else {
@@ -720,6 +755,7 @@ private fun TwoFaApp() {
                                 },
                                 onAddUrl = { showAddVaultUrlDialog = true },
                                 onAddLogin = { showAddVaultLoginDialog = true },
+                                onDeleteGroup = { group -> deletingVaultGroup = group },
                                 onOpenUrl = { url ->
                                     try {
                                         openUrlInBrowserChooser(context, url.url)
@@ -813,10 +849,11 @@ private fun TwoFaApp() {
                         when (settingsPage) {
                             SettingsPage.Main -> {
                                 SettingsContent(
-                                    deletedCount = deletedAccounts.size + deletedVaultLogins.size,
+                                    deletedCount = deletedAccounts.size + deletedVaultGroups.size + deletedVaultLogins.size,
                                     webDavConfig = webDavConfig,
                                     webDavSyncState = webDavSyncState,
                                     isWebDavSyncRunning = isWebDavSyncRunning,
+                                    hasWebDavFailureDetails = webDavOutboxItems.isNotEmpty(),
                                     onExportBackup = {
                                         if (accounts.isEmpty()) {
                                             scope.launch { snackbarHostState.showLatestSnackbar("还没有令牌，无法导出备份。") }
@@ -863,8 +900,17 @@ private fun TwoFaApp() {
                                         scope.launch {
                                             isWebDavSyncRunning = true
                                             try {
-                                                val importedCount = webDavSyncRepository.pullNow()
-                                                snackbarHostState.showLatestSnackbar("已从 WebDAV 同步 $importedCount 条数据。")
+                                                val preview = webDavSyncRepository.preparePullPreview()
+                                                if (preview.conflicts.isEmpty()) {
+                                                    val importedCount = webDavSyncRepository.applyPullPreview(
+                                                        preview = preview,
+                                                        choices = emptyMap(),
+                                                    )
+                                                    snackbarHostState.showLatestSnackbar("已从 WebDAV 同步 $importedCount 条数据。")
+                                                } else {
+                                                    pendingWebDavPullPreview = preview
+                                                    snackbarHostState.showLatestSnackbar("发现 ${preview.conflicts.size} 条冲突，请逐条确认。")
+                                                }
                                             } catch (error: IllegalArgumentException) {
                                                 snackbarHostState.showLatestSnackbar(error.message ?: "从 WebDAV 同步失败。")
                                             } catch (error: IOException) {
@@ -877,6 +923,9 @@ private fun TwoFaApp() {
                                     onPlaintextWebDavBackup = {
                                         showPlaintextWebDavBackupConfirm = true
                                     },
+                                    onOpenWebDavFailureDetails = {
+                                        showWebDavFailureDetails = true
+                                    },
                                     onOpenTrash = { settingsPage = SettingsPage.Trash },
                                     modifier = Modifier.padding(contentPadding),
                                 )
@@ -885,6 +934,7 @@ private fun TwoFaApp() {
                             SettingsPage.Trash -> {
                                 TrashContent(
                                     deletedAccounts = deletedAccounts,
+                                    deletedVaultGroups = deletedVaultGroups,
                                     deletedVaultLogins = deletedVaultLogins,
                                     onBack = { settingsPage = SettingsPage.Main },
                                     onRestore = { account ->
@@ -904,6 +954,15 @@ private fun TwoFaApp() {
                                     },
                                     onPermanentlyDeleteVaultLogin = { login ->
                                         permanentlyDeletingVaultLogin = login
+                                    },
+                                    onRestoreVaultGroup = { group ->
+                                        scope.launch {
+                                            vaultRepository.restoreGroup(group)
+                                            snackbarHostState.showLatestSnackbar("已恢复分组 ${group.name}。")
+                                        }
+                                    },
+                                    onPermanentlyDeleteVaultGroup = { group ->
+                                        permanentlyDeletingVaultGroup = group
                                     },
                                     modifier = Modifier.padding(contentPadding),
                                 )
@@ -1130,6 +1189,112 @@ private fun TwoFaApp() {
                 )
             }
 
+            permanentlyDeletingVaultGroup?.let { group ->
+                PermanentlyDeleteVaultGroupDialog(
+                    group = group,
+                    onDismiss = { permanentlyDeletingVaultGroup = null },
+                    onConfirm = {
+                        if (group.loginCount > 0) {
+                            if (isQrAuthPromptVisible) {
+                                scope.launch { snackbarHostState.showLatestSnackbar("正在等待系统验证。") }
+                            } else if (!isDeviceSecure) {
+                                scope.launch { snackbarHostState.showLatestSnackbar("请先设置系统锁屏后再彻底删除含账号的分组。") }
+                            } else if (activity == null) {
+                                scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
+                            } else {
+                                isQrAuthPromptVisible = true
+                                activity.authenticateForSensitiveAction(
+                                    title = "彻底删除账号分组",
+                                    subtitle = "验证身份后彻底删除 ${group.name}",
+                                    description = "该分组包含账号密码，彻底删除后不能恢复。",
+                                    onSuccess = {
+                                        isQrAuthPromptVisible = false
+                                        scope.launch {
+                                            vaultRepository.permanentlyDeleteGroup(group)
+                                            permanentlyDeletingVaultGroup = null
+                                            snackbarHostState.showLatestSnackbar("已彻底删除分组 ${group.name}。")
+                                        }
+                                    },
+                                    onError = { message ->
+                                        isQrAuthPromptVisible = false
+                                        scope.launch {
+                                            snackbarHostState.showLatestSnackbar(message.ifBlank { "彻底删除分组已取消。" })
+                                        }
+                                    },
+                                    onFailure = {
+                                        isQrAuthPromptVisible = false
+                                        scope.launch { snackbarHostState.showLatestSnackbar("未识别，请重试。") }
+                                    },
+                                )
+                            }
+                        } else {
+                            scope.launch {
+                                vaultRepository.permanentlyDeleteGroup(group)
+                                permanentlyDeletingVaultGroup = null
+                                snackbarHostState.showLatestSnackbar("已彻底删除分组 ${group.name}。")
+                            }
+                        }
+                    },
+                )
+            }
+
+            deletingVaultGroup?.let { group ->
+                DeleteVaultGroupDialog(
+                    group = group,
+                    onDismiss = { deletingVaultGroup = null },
+                    onConfirm = {
+                        if (group.loginCount > 0) {
+                            if (isQrAuthPromptVisible) {
+                                scope.launch { snackbarHostState.showLatestSnackbar("正在等待系统验证。") }
+                            } else if (!isDeviceSecure) {
+                                scope.launch { snackbarHostState.showLatestSnackbar("请先设置系统锁屏后再删除含账号的分组。") }
+                            } else if (activity == null) {
+                                scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
+                            } else {
+                                isQrAuthPromptVisible = true
+                                activity.authenticateForSensitiveAction(
+                                    title = "删除账号分组",
+                                    subtitle = "验证身份后将 ${group.name} 移入回收站",
+                                    description = "该分组包含账号密码，移入回收站后会隐藏组内账号。",
+                                    onSuccess = {
+                                        isQrAuthPromptVisible = false
+                                        scope.launch {
+                                            vaultRepository.deleteGroup(group)
+                                            if (selectedVaultGroupId == group.id) {
+                                                selectedVaultGroupId = null
+                                                vaultLoginSearchQuery = ""
+                                            }
+                                            deletingVaultGroup = null
+                                            snackbarHostState.showLatestSnackbar("已将分组 ${group.name} 及组内账号移入回收站。")
+                                        }
+                                    },
+                                    onError = { message ->
+                                        isQrAuthPromptVisible = false
+                                        scope.launch {
+                                            snackbarHostState.showLatestSnackbar(message.ifBlank { "删除分组已取消。" })
+                                        }
+                                    },
+                                    onFailure = {
+                                        isQrAuthPromptVisible = false
+                                        scope.launch { snackbarHostState.showLatestSnackbar("未识别，请重试。") }
+                                    },
+                                )
+                            }
+                        } else {
+                            scope.launch {
+                                vaultRepository.deleteGroup(group)
+                                if (selectedVaultGroupId == group.id) {
+                                    selectedVaultGroupId = null
+                                    vaultLoginSearchQuery = ""
+                                }
+                                deletingVaultGroup = null
+                                snackbarHostState.showLatestSnackbar("已将分组 ${group.name} 移入回收站。")
+                            }
+                        }
+                    },
+                )
+            }
+
             editingAccount?.let { account ->
                 EditAccountDialog(
                     account = account,
@@ -1283,6 +1448,68 @@ private fun TwoFaApp() {
                                 snackbarHostState.showLatestSnackbar("WebDAV 配置已保存。")
                             } catch (error: IllegalArgumentException) {
                                 snackbarHostState.showLatestSnackbar(error.message ?: "WebDAV 配置保存失败。")
+                            }
+                        }
+                    },
+                )
+            }
+
+            if (showWebDavFailureDetails) {
+                WebDavFailureDetailsDialog(
+                    items = webDavOutboxItems,
+                    onDismiss = { showWebDavFailureDetails = false },
+                    onRetry = {
+                        scope.launch {
+                            isWebDavSyncRunning = true
+                            try {
+                                val endpoint = webDavSyncRepository.pushNow(appVersion = appVersion)
+                                snackbarHostState.showLatestSnackbar("已同步到 WebDAV：$endpoint")
+                            } catch (error: IllegalArgumentException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "同步到 WebDAV 失败。")
+                            } catch (error: IOException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "同步到 WebDAV 失败。")
+                            } finally {
+                                isWebDavSyncRunning = false
+                            }
+                        }
+                    },
+                    onClearExpired = {
+                        scope.launch {
+                            webDavSyncRepository.clearExpiredFailures()
+                            snackbarHostState.showLatestSnackbar("已清除已放弃的同步记录。")
+                        }
+                    },
+                    onCopyDetails = {
+                        copyText(
+                            context = context,
+                            label = "WebDAV sync details",
+                            text = webDavOutboxItems.toClipboardText(),
+                        )
+                        scope.launch { snackbarHostState.showLatestSnackbar("已复制同步详情。") }
+                    },
+                )
+            }
+
+            pendingWebDavPullPreview?.let { preview ->
+                WebDavConflictResolutionDialog(
+                    preview = preview,
+                    onDismiss = { pendingWebDavPullPreview = null },
+                    onConfirm = { choices ->
+                        scope.launch {
+                            isWebDavSyncRunning = true
+                            try {
+                                val importedCount = webDavSyncRepository.applyPullPreview(
+                                    preview = preview,
+                                    choices = choices,
+                                )
+                                pendingWebDavPullPreview = null
+                                snackbarHostState.showLatestSnackbar("已按选择同步 $importedCount 条数据。")
+                            } catch (error: IllegalArgumentException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "应用冲突选择失败。")
+                            } catch (error: IOException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "应用冲突选择失败。")
+                            } finally {
+                                isWebDavSyncRunning = false
                             }
                         }
                     },
@@ -1517,6 +1744,7 @@ private fun VaultGroupsContent(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onOpenGroup: (VaultGroup) -> Unit,
+    onDeleteGroup: (VaultGroup) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1585,6 +1813,7 @@ private fun VaultGroupsContent(
                     VaultGroupCard(
                         group = group,
                         onOpen = { onOpenGroup(group) },
+                        onDelete = { onDeleteGroup(group) },
                     )
                 }
             }
@@ -1596,6 +1825,7 @@ private fun VaultGroupsContent(
 private fun VaultGroupCard(
     group: VaultGroup,
     onOpen: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     Card(
         onClick = onOpen,
@@ -1633,6 +1863,13 @@ private fun VaultGroupCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = "删除分组",
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            }
         }
     }
 }
@@ -1650,6 +1887,7 @@ private fun VaultGroupDetailContent(
     onBack: () -> Unit,
     onAddUrl: () -> Unit,
     onAddLogin: () -> Unit,
+    onDeleteGroup: (VaultGroup) -> Unit,
     onOpenUrl: (VaultGroupUrl) -> Unit,
     onCopyPassword: (VaultLogin) -> Unit,
     onScanOtp: (VaultLogin) -> Unit,
@@ -1690,6 +1928,13 @@ private fun VaultGroupDetailContent(
                         text = "${urls.size} 个网站 · $totalLogins 个账号",
                         style = MaterialTheme.typography.bodyMedium,
                         color = AppMuted,
+                    )
+                }
+                IconButton(onClick = { onDeleteGroup(group) }) {
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = "删除分组",
+                        tint = MaterialTheme.colorScheme.error,
                     )
                 }
             }
@@ -2042,6 +2287,7 @@ private fun SettingsContent(
     webDavConfig: WebDavSyncConfig?,
     webDavSyncState: WebDavSyncState,
     isWebDavSyncRunning: Boolean,
+    hasWebDavFailureDetails: Boolean,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onOpenWebDavConfig: () -> Unit,
@@ -2049,6 +2295,7 @@ private fun SettingsContent(
     onPushWebDav: () -> Unit,
     onPullWebDav: () -> Unit,
     onPlaintextWebDavBackup: () -> Unit,
+    onOpenWebDavFailureDetails: () -> Unit,
     onOpenTrash: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2196,6 +2443,17 @@ private fun SettingsContent(
                     }
 
                     OutlinedButton(
+                        onClick = onOpenWebDavFailureDetails,
+                        enabled = hasWebDavFailureDetails,
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, AppBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AppBlue),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(text = "查看同步详情")
+                    }
+
+                    OutlinedButton(
                         onClick = onPlaintextWebDavBackup,
                         enabled = !isWebDavSyncRunning && webDavConfig?.internalUrl?.isNotBlank() == true,
                         shape = RoundedCornerShape(24.dp),
@@ -2256,12 +2514,15 @@ private fun SettingsContent(
 @Composable
 private fun TrashContent(
     deletedAccounts: List<TotpAccount>,
+    deletedVaultGroups: List<VaultGroup>,
     deletedVaultLogins: List<VaultLogin>,
     onBack: () -> Unit,
     onRestore: (TotpAccount) -> Unit,
     onPermanentlyDelete: (TotpAccount) -> Unit,
     onRestoreVaultLogin: (VaultLogin) -> Unit,
     onPermanentlyDeleteVaultLogin: (VaultLogin) -> Unit,
+    onRestoreVaultGroup: (VaultGroup) -> Unit,
+    onPermanentlyDeleteVaultGroup: (VaultGroup) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -2301,7 +2562,7 @@ private fun TrashContent(
             }
         }
 
-        if (deletedAccounts.isEmpty() && deletedVaultLogins.isEmpty()) {
+        if (deletedAccounts.isEmpty() && deletedVaultGroups.isEmpty() && deletedVaultLogins.isEmpty()) {
             item {
                 SettingsSection(title = "暂无内容") {
                     Text(
@@ -2311,6 +2572,25 @@ private fun TrashContent(
                     )
                 }
             }
+        }
+
+        if (deletedVaultGroups.isNotEmpty()) {
+            item {
+                Text(
+                    text = "密码库分组",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AppText,
+                )
+            }
+        }
+
+        items(deletedVaultGroups, key = { group -> "vault-group-${group.id}" }) { group ->
+            DeletedVaultGroupItem(
+                group = group,
+                onRestore = { onRestoreVaultGroup(group) },
+                onPermanentlyDelete = { onPermanentlyDeleteVaultGroup(group) },
+            )
         }
 
         if (deletedVaultLogins.isNotEmpty()) {
@@ -2381,6 +2661,248 @@ private fun SettingsSection(
 }
 
 @Composable
+private fun WebDavFailureDetailsDialog(
+    items: List<SyncOutboxItem>,
+    onDismiss: () -> Unit,
+    onRetry: () -> Unit,
+    onClearExpired: () -> Unit,
+    onCopyDetails: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "同步详情") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (items.isEmpty()) {
+                    Text(
+                        text = "暂无待同步或已放弃记录。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AppMuted,
+                    )
+                } else {
+                    items.forEach { item ->
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = item.operationLabel,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AppText,
+                            )
+                            Text(
+                                text = "${item.status.toSyncStatusText()} · 尝试 ${item.attempts} 次 · ${formatEpochSeconds(item.updatedAtEpochSeconds)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AppMuted,
+                            )
+                            item.lastError?.takeIf { error -> error.isNotBlank() }?.let { error ->
+                                Text(
+                                    text = error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = AppBorder)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onCopyDetails,
+                        enabled = items.isNotEmpty(),
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, AppBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AppBlue),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "复制详情")
+                    }
+                    OutlinedButton(
+                        onClick = onClearExpired,
+                        enabled = items.any { item -> item.status == "EXPIRED" },
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, AppBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AppAmber),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "清除已放弃")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onRetry,
+                enabled = items.any { item -> item.status == "PENDING" },
+            ) {
+                Text(text = "立即重试")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "关闭")
+            }
+        },
+    )
+}
+
+@Composable
+private fun WebDavConflictResolutionDialog(
+    preview: WebDavPullPreview,
+    onDismiss: () -> Unit,
+    onConfirm: (Map<String, WebDavConflictChoice>) -> Unit,
+) {
+    var choices by remember(preview) {
+        mutableStateOf(preview.conflicts.associate { conflict -> conflict.key to conflict.defaultChoice })
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "确认同步冲突") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "发现 ${preview.conflicts.size} 条本地和远端都更新过的数据。请逐条选择保留哪一侧；默认已选更新时间较晚的一侧。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AppMuted,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            choices = preview.conflicts.associate { conflict ->
+                                conflict.key to WebDavConflictChoice.LOCAL
+                            }
+                        },
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, AppBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AppBlue),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "全部选本地")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            choices = preview.conflicts.associate { conflict ->
+                                conflict.key to WebDavConflictChoice.REMOTE
+                            }
+                        },
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, AppBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AppBlue),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = "全部选远端")
+                    }
+                }
+                preview.conflicts.forEachIndexed { index, conflict ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${index + 1}. ${conflict.title}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AppText,
+                        )
+                        Text(
+                            text = conflict.defaultChoiceHint(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppMuted,
+                        )
+                        ConflictChoiceCard(
+                            title = "本地",
+                            summary = conflict.localSummary,
+                            selected = choices[conflict.key] == WebDavConflictChoice.LOCAL,
+                            onClick = {
+                                choices = choices + (conflict.key to WebDavConflictChoice.LOCAL)
+                            },
+                        )
+                        ConflictChoiceCard(
+                            title = "远端",
+                            summary = conflict.remoteSummary,
+                            selected = choices[conflict.key] == WebDavConflictChoice.REMOTE,
+                            onClick = {
+                                choices = choices + (conflict.key to WebDavConflictChoice.REMOTE)
+                            },
+                        )
+                        HorizontalDivider(color = AppBorder)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(choices) }) {
+                Text(text = "按选择同步")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun ConflictChoiceCard(
+    title: String,
+    summary: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = if (selected) Color(0xFFEFF6FF) else Color.White,
+        border = BorderStroke(1.dp, if (selected) AppBlue else AppBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RadioButton(
+                selected = selected,
+                onClick = onClick,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AppText,
+                )
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppMuted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun DeletedAccountItem(
     account: TotpAccount,
     onRestore: () -> Unit,
@@ -2408,6 +2930,67 @@ private fun DeletedAccountItem(
                 )
                 Text(
                     text = account.accountName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AppMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onRestore,
+                    shape = RoundedCornerShape(24.dp),
+                    border = BorderStroke(1.dp, AppBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AppBlue),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(text = "恢复")
+                }
+                OutlinedButton(
+                    onClick = onPermanentlyDelete,
+                    shape = RoundedCornerShape(24.dp),
+                    border = BorderStroke(1.dp, AppBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(text = "彻底删除")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeletedVaultGroupItem(
+    group: VaultGroup,
+    onRestore: () -> Unit,
+    onPermanentlyDelete: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = Color.White,
+        border = BorderStroke(1.dp, AppBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = group.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AppText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${group.urlCount} 个网站 · ${group.loginCount} 个账号 · ${group.otpCount} 个 2FA",
                     style = MaterialTheme.typography.bodyMedium,
                     color = AppMuted,
                     maxLines = 1,
@@ -4322,6 +4905,63 @@ private fun DeleteVaultLoginDialog(
 }
 
 @Composable
+private fun DeleteVaultGroupDialog(
+    group: VaultGroup,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val hasLogins = group.loginCount > 0
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "删除分组") },
+        text = {
+            Text(
+                text = if (hasLogins) {
+                    "“${group.name}”包含 ${group.loginCount} 个账号密码。继续后会将该分组、${group.urlCount} 个网站地址和组内账号移入回收站，并同步到 WebDAV；执行前需要系统验证。30 天内可以恢复。"
+                } else {
+                    "确认将空分组“${group.name}”移入回收站？将同时隐藏 ${group.urlCount} 个网站地址，并同步到 WebDAV。"
+                },
+            )
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text(text = if (hasLogins) "验证并移入回收站" else "移入回收站")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun PermanentlyDeleteVaultGroupDialog(
+    group: VaultGroup,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "彻底删除分组") },
+        text = {
+            Text(text = "确认彻底删除“${group.name}”？将同时删除 ${group.urlCount} 个网站地址和 ${group.loginCount} 个账号密码，此操作不能撤销。")
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text(text = "彻底删除")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
 private fun PermanentlyDeleteVaultLoginDialog(
     login: VaultLogin,
     onDismiss: () -> Unit,
@@ -4783,6 +5423,26 @@ private fun copyPassword(context: Context, login: VaultLogin) {
     Toast.makeText(context, "已复制密码", Toast.LENGTH_SHORT).show()
 }
 
+private fun copyText(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun List<SyncOutboxItem>.toClipboardText(): String =
+    joinToString(separator = "\n\n") { item ->
+        buildString {
+            appendLine("操作：${item.operationLabel}")
+            appendLine("状态：${item.status.toSyncStatusText()}")
+            appendLine("尝试次数：${item.attempts}")
+            appendLine("更新时间：${formatEpochSeconds(item.updatedAtEpochSeconds)}")
+            item.entityType?.let { value -> appendLine("对象类型：$value") }
+            item.entityId?.let { value -> appendLine("对象 ID：$value") }
+            item.lastError?.takeIf { value -> value.isNotBlank() }?.let { error ->
+                appendLine("错误：$error")
+            }
+        }.trimEnd()
+    }
+
 private suspend fun SnackbarHostState.showLatestSnackbar(message: String) {
     currentSnackbarData?.dismiss()
     showSnackbar(message)
@@ -4958,6 +5618,23 @@ private fun currentEpochSeconds(): Long =
 private fun formatEpochSeconds(epochSeconds: Long): String =
     DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
         .format(Instant.ofEpochSecond(epochSeconds).atZone(ZoneId.systemDefault()))
+
+private fun String.toSyncStatusText(): String =
+    when (this) {
+        "PENDING" -> "待同步"
+        "EXPIRED" -> "已放弃"
+        else -> this
+    }
+
+private fun WebDavConflictItem.defaultChoiceHint(): String {
+    val choice = when (defaultChoice) {
+        WebDavConflictChoice.LOCAL -> "本地"
+        WebDavConflictChoice.REMOTE -> "远端"
+    }
+    val localTime = localUpdatedAtEpochSeconds?.let(::formatEpochSeconds) ?: "无"
+    val remoteTime = remoteUpdatedAtEpochSeconds?.let(::formatEpochSeconds) ?: "无"
+    return "默认：$choice · 本地更新时间：$localTime · 远端更新时间：$remoteTime"
+}
 
 private fun accountAccentColor(label: String): Color {
     val palette = listOf(

@@ -14,10 +14,16 @@ class VaultRepository(
 ) {
     private companion object {
         private const val TRASH_RETENTION_SECONDS = 30L * 24 * 60 * 60
+        private const val TOMBSTONE_RETENTION_SECONDS = 90L * 24L * 60L * 60L
     }
 
     fun observeGroups(): Flow<List<VaultGroup>> =
         dao.observeGroups().map { rows ->
+            rows.map { row -> row.toDomain() }
+        }.flowOn(Dispatchers.IO)
+
+    fun observeDeletedGroups(): Flow<List<VaultGroup>> =
+        dao.observeDeletedGroups().map { rows ->
             rows.map { row -> row.toDomain() }
         }.flowOn(Dispatchers.IO)
 
@@ -54,6 +60,7 @@ class VaultRepository(
                 sortIndex = dao.countGroups(),
                 createdAtEpochSeconds = now,
                 updatedAtEpochSeconds = now,
+                deletedAtEpochSeconds = null,
             ),
         )
         firstUrl?.takeIf { value -> value.trim().isNotEmpty() }?.let { url ->
@@ -179,13 +186,84 @@ class VaultRepository(
     }
 
     suspend fun permanentlyDeleteLogin(login: VaultLogin) = withContext(Dispatchers.IO) {
+        val deletedAt = currentEpochSeconds()
         dao.clearOtpLinks(login.id)
         dao.deleteLogin(login.id)
+        upsertVaultTombstone(
+            entityType = VaultTombstoneType.LOGIN,
+            entityId = login.id,
+            deletedAtEpochSeconds = deletedAt,
+        )
         enqueueSyncChange("VAULT_LOGIN_PERMANENT_DELETE")
     }
 
     suspend fun purgeExpiredDeletedLogins() = withContext(Dispatchers.IO) {
         dao.deleteDeletedLoginsBefore(currentEpochSeconds() - TRASH_RETENTION_SECONDS)
+        syncDao?.deleteVaultTombstonesBefore(currentEpochSeconds() - TOMBSTONE_RETENTION_SECONDS)
+    }
+
+    suspend fun deleteGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
+        val deletedAt = currentEpochSeconds()
+        dao.moveGroupToTrash(groupId = group.id, deletedAtEpochSeconds = deletedAt)
+        upsertVaultTombstone(
+            entityType = VaultTombstoneType.GROUP,
+            entityId = group.id,
+            deletedAtEpochSeconds = deletedAt,
+        )
+        enqueueSyncChange(
+            operation = if (group.loginCount == 0) "VAULT_GROUP_DELETE" else "VAULT_GROUP_DELETE_WITH_LOGINS",
+            entityType = VaultTombstoneType.GROUP.name,
+            entityId = group.id,
+        )
+    }
+
+    suspend fun restoreGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
+        dao.restoreGroupById(
+            groupId = group.id,
+            updatedAtEpochSeconds = currentEpochSeconds(),
+        )
+        deleteVaultTombstone(entityType = VaultTombstoneType.GROUP, entityId = group.id)
+        enqueueSyncChange(
+            operation = "VAULT_GROUP_RESTORE",
+            entityType = VaultTombstoneType.GROUP.name,
+            entityId = group.id,
+        )
+    }
+
+    suspend fun permanentlyDeleteGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
+        val deletedAt = currentEpochSeconds()
+        val urls = dao.getUrlsByGroupId(group.id)
+        val logins = dao.getLoginRowsByGroupId(group.id)
+
+        upsertVaultTombstone(
+            entityType = VaultTombstoneType.GROUP,
+            entityId = group.id,
+            deletedAtEpochSeconds = deletedAt,
+        )
+        urls.forEach { url ->
+            upsertVaultTombstone(
+                entityType = VaultTombstoneType.URL,
+                entityId = url.id,
+                deletedAtEpochSeconds = deletedAt,
+            )
+        }
+        logins.forEach { login ->
+            upsertVaultTombstone(
+                entityType = VaultTombstoneType.LOGIN,
+                entityId = login.id,
+                deletedAtEpochSeconds = deletedAt,
+            )
+        }
+
+        dao.clearOtpLinksForGroup(group.id)
+        dao.deleteLoginsByGroupId(group.id)
+        dao.deleteUrlsByGroupId(group.id)
+        dao.deleteGroupById(group.id)
+        enqueueSyncChange(
+            operation = if (logins.isEmpty()) "VAULT_GROUP_PERMANENT_DELETE" else "VAULT_GROUP_PERMANENT_DELETE_WITH_LOGINS",
+            entityType = VaultTombstoneType.GROUP.name,
+            entityId = group.id,
+        )
     }
 
     suspend fun linkOtp(
@@ -221,11 +299,63 @@ class VaultRepository(
             groups = dao.getAllGroupEntities().map { entity -> entity.toDomain() },
             urls = dao.getAllUrlEntities().map { entity -> entity.toDomain() },
             logins = dao.getAllLoginRows().map { row -> row.toDomain() },
+            deletedTombstones = syncDao?.getDeletedVaultTombstones()
+                ?.map { entity -> entity.toDomain() }
+                .orEmpty(),
         )
     }
 
-    suspend fun importSyncSnapshot(snapshot: VaultSyncSnapshot, enqueueSync: Boolean = false) = withContext(Dispatchers.IO) {
-        snapshot.groups.forEach { group ->
+    suspend fun importSyncSnapshot(
+        snapshot: VaultSyncSnapshot,
+        enqueueSync: Boolean = false,
+        skippedRemoteGroupIds: Set<String> = emptySet(),
+        skippedRemoteUrlIds: Set<String> = emptySet(),
+        skippedRemoteLoginIds: Set<String> = emptySet(),
+        forcedRemoteGroupIds: Set<String> = emptySet(),
+        forcedRemoteLoginIds: Set<String> = emptySet(),
+    ) = withContext(Dispatchers.IO) {
+        // 删除墓碑先落库并应用，避免离线删除的分组或账号被旧远端快照复活。
+        snapshot.deletedTombstones.forEach { tombstone ->
+            upsertVaultTombstone(tombstone)
+            when (tombstone.entityType) {
+                VaultTombstoneType.GROUP -> {
+                    dao.moveGroupToTrash(
+                        groupId = tombstone.entityId,
+                        deletedAtEpochSeconds = tombstone.deletedAtEpochSeconds,
+                    )
+                }
+
+                VaultTombstoneType.URL -> {
+                    dao.deleteUrlById(tombstone.entityId)
+                }
+
+                VaultTombstoneType.LOGIN -> {
+                    dao.clearOtpLinks(tombstone.entityId)
+                    dao.deleteLogin(tombstone.entityId)
+                }
+            }
+        }
+
+        val tombstonesByType = syncDao?.getDeletedVaultTombstones()
+            ?.map { entity -> entity.toDomain() }
+            ?.groupBy { tombstone -> tombstone.entityType }
+            .orEmpty()
+        val deletedGroupIds = tombstonesByType[VaultTombstoneType.GROUP]?.map { tombstone -> tombstone.entityId }?.toSet().orEmpty()
+        val deletedUrlIds = tombstonesByType[VaultTombstoneType.URL]?.map { tombstone -> tombstone.entityId }?.toSet().orEmpty()
+        val deletedLoginIds = tombstonesByType[VaultTombstoneType.LOGIN]?.map { tombstone -> tombstone.entityId }?.toSet().orEmpty()
+        val existingGroupsById = dao.getAllGroupEntities().associateBy { group -> group.id }
+        val existingLoginsById = dao.getAllLoginRows().associateBy { login -> login.id }
+
+        snapshot.groups.filter { group ->
+            val existing = existingGroupsById[group.id]
+            group.id !in deletedGroupIds &&
+                group.id !in skippedRemoteGroupIds &&
+                (
+                    group.id in forcedRemoteGroupIds ||
+                        existing == null ||
+                        group.updatedAtEpochSeconds >= existing.updatedAtEpochSeconds
+                )
+        }.forEach { group ->
             dao.upsertGroup(
                 VaultGroupEntity(
                     id = group.id,
@@ -236,7 +366,12 @@ class VaultRepository(
                 ),
             )
         }
-        snapshot.urls.forEach { url ->
+        snapshot.urls.filter { url ->
+            url.id !in deletedUrlIds &&
+                url.id !in skippedRemoteUrlIds &&
+                url.groupId !in deletedGroupIds &&
+                url.groupId !in skippedRemoteGroupIds
+        }.forEach { url ->
             dao.upsertUrl(
                 VaultGroupUrlEntity(
                     id = url.id,
@@ -247,7 +382,18 @@ class VaultRepository(
                 ),
             )
         }
-        snapshot.logins.forEach { login ->
+        snapshot.logins.filter { login ->
+            val existing = existingLoginsById[login.id]
+            login.id !in deletedLoginIds &&
+                login.id !in skippedRemoteLoginIds &&
+                login.groupId !in deletedGroupIds &&
+                login.groupId !in skippedRemoteGroupIds &&
+                (
+                    login.id in forcedRemoteLoginIds ||
+                        existing == null ||
+                        login.updatedAtEpochSeconds >= existing.updatedAtEpochSeconds
+                )
+        }.forEach { login ->
             val encrypted = secretCipher.encrypt(login.password.toByteArray(Charsets.UTF_8))
             dao.upsertLogin(
                 VaultLoginEntity(
@@ -282,6 +428,7 @@ class VaultRepository(
             sortIndex = sortIndex,
             createdAtEpochSeconds = createdAtEpochSeconds,
             updatedAtEpochSeconds = updatedAtEpochSeconds,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
             urlCount = urlCount,
             loginCount = loginCount,
             otpCount = otpCount,
@@ -294,6 +441,7 @@ class VaultRepository(
             sortIndex = sortIndex,
             createdAtEpochSeconds = createdAtEpochSeconds,
             updatedAtEpochSeconds = updatedAtEpochSeconds,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
             urlCount = 0,
             loginCount = 0,
             otpCount = 0,
@@ -331,12 +479,55 @@ class VaultRepository(
                 .orEmpty(),
         )
 
-    private suspend fun enqueueSyncChange(operation: String) {
+    private fun DeletedVaultTombstoneEntity.toDomain(): DeletedVaultTombstone =
+        DeletedVaultTombstone(
+            entityType = VaultTombstoneType.valueOf(entityType),
+            entityId = entityId,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private fun DeletedVaultTombstone.toEntity(): DeletedVaultTombstoneEntity =
+        DeletedVaultTombstoneEntity(
+            entityType = entityType.name,
+            entityId = entityId,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private suspend fun upsertVaultTombstone(
+        entityType: VaultTombstoneType,
+        entityId: String,
+        deletedAtEpochSeconds: Long,
+    ) {
+        upsertVaultTombstone(
+            DeletedVaultTombstone(
+                entityType = entityType,
+                entityId = entityId,
+                deletedAtEpochSeconds = deletedAtEpochSeconds,
+            ),
+        )
+    }
+
+    private suspend fun upsertVaultTombstone(tombstone: DeletedVaultTombstone) {
+        syncDao?.upsertDeletedVaultTombstone(tombstone.toEntity())
+    }
+
+    private suspend fun deleteVaultTombstone(entityType: VaultTombstoneType, entityId: String) {
+        syncDao?.deleteDeletedVaultTombstone(entityType = entityType.name, entityId = entityId)
+    }
+
+    private suspend fun enqueueSyncChange(
+        operation: String,
+        entityType: String? = null,
+        entityId: String? = null,
+    ) {
         val now = currentEpochSeconds()
         syncDao?.insertOutbox(
             SyncOutboxEntity(
                 id = UUID.randomUUID().toString(),
                 operation = operation,
+                entityType = entityType,
+                entityId = entityId,
+                operationLabel = operation.toSyncOperationLabel(),
                 status = SyncOutboxStatus.PENDING.name,
                 createdAtEpochSeconds = now,
                 updatedAtEpochSeconds = now,
@@ -345,6 +536,25 @@ class VaultRepository(
             ),
         )
     }
+
+    private fun String.toSyncOperationLabel(): String =
+        when (this) {
+            "VAULT_GROUP_UPSERT" -> "保存密码库分组"
+            "VAULT_GROUP_DELETE" -> "删除密码库分组"
+            "VAULT_GROUP_DELETE_WITH_LOGINS" -> "删除密码库分组和组内账号"
+            "VAULT_GROUP_RESTORE" -> "恢复密码库分组"
+            "VAULT_GROUP_PERMANENT_DELETE" -> "彻底删除密码库分组"
+            "VAULT_GROUP_PERMANENT_DELETE_WITH_LOGINS" -> "彻底删除密码库分组和组内账号"
+            "VAULT_URL_UPSERT" -> "保存网站地址"
+            "VAULT_LOGIN_UPSERT" -> "保存账号密码"
+            "VAULT_LOGIN_DELETE" -> "删除账号密码"
+            "VAULT_LOGIN_RESTORE" -> "恢复账号密码"
+            "VAULT_LOGIN_PERMANENT_DELETE" -> "彻底删除账号密码"
+            "VAULT_OTP_LINK_UPSERT" -> "关联 2FA"
+            "VAULT_OTP_LINK_DELETE" -> "取消 2FA 关联"
+            "VAULT_SYNC_IMPORT" -> "导入密码库同步数据"
+            else -> this
+        }
 
     private fun currentEpochSeconds(): Long = System.currentTimeMillis() / 1000
 }

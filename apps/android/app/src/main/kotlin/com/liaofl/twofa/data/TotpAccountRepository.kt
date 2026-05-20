@@ -187,6 +187,8 @@ class TotpAccountRepository(
     suspend fun importSyncSnapshot(
         importedAccounts: List<TotpAccount>,
         remoteTombstones: List<DeletedOtpTombstone>,
+        skippedRemoteAccountIds: Set<String> = emptySet(),
+        forcedRemoteAccountIds: Set<String> = emptySet(),
     ): Int = withContext(Dispatchers.IO) {
         remoteTombstones.forEach { tombstone ->
             syncDao?.upsertDeletedOtpTombstone(tombstone.toEntity())
@@ -217,13 +219,18 @@ class TotpAccountRepository(
         }
 
         val accountsToImport = importedAccounts.filter { account ->
+            if (account.id in skippedRemoteAccountIds) {
+                return@filter false
+            }
             val tombstone = tombstoneByAccountId[account.id] ?: tombstoneBySecret[account.secretHashKey()]
             if (tombstone != null && account.updatedAtEpochSeconds <= tombstone.deletedAtEpochSeconds) {
                 return@filter false
             }
 
             val existing = existingById[account.id] ?: existingBySecret[account.secretHashKey()]
+            val forced = account.id in forcedRemoteAccountIds
             existing == null ||
+                forced ||
                 account.updatedAtEpochSeconds >= existing.updatedAtEpochSeconds ||
                 shouldAdvanceHotpCounter(existing = existing, imported = account)
         }
@@ -232,6 +239,7 @@ class TotpAccountRepository(
             importedAccounts = accountsToImport,
             overwriteExisting = true,
             enqueueSync = false,
+            preserveImportedState = true,
         )
     }
 
@@ -239,8 +247,10 @@ class TotpAccountRepository(
         importedAccounts: List<TotpAccount>,
         overwriteExisting: Boolean,
         enqueueSync: Boolean,
+        preserveImportedState: Boolean = false,
     ): Int {
         val existingAccounts = dao.getAllIncludingDeleted().map { entity -> entity.toDomain() }
+        val existingById = existingAccounts.associateBy { account -> account.id }
         val existingBySecret = existingAccounts.associateBy { account -> account.secretHashKey() }
         val duplicateSecrets = importedAccounts
             .map { account -> account.secretHashKey() }
@@ -263,21 +273,25 @@ class TotpAccountRepository(
             if (!processedSecretHashes.add(secretHash)) {
                 return@forEach
             }
-            existingBySecret[secretHash]?.let { existing ->
-                val replacement = imported.copy(
-                    id = existing.id,
-                    counter = if (shouldAdvanceHotpCounter(existing, imported)) {
-                        imported.counter
-                    } else if (existing.type == OtpType.HOTP && imported.type == OtpType.HOTP) {
-                        existing.counter
-                    } else {
-                        imported.counter
-                    },
-                    favorite = existing.favorite,
-                    sortIndex = existing.sortIndex,
-                    createdAtEpochSeconds = existing.createdAtEpochSeconds,
-                    updatedAtEpochSeconds = currentEpochSeconds(),
-                )
+            (existingBySecret[secretHash] ?: existingById[imported.id])?.let { existing ->
+                val replacement = if (preserveImportedState) {
+                    imported.copy(id = existing.id)
+                } else {
+                    imported.copy(
+                        id = existing.id,
+                        counter = if (shouldAdvanceHotpCounter(existing, imported)) {
+                            imported.counter
+                        } else if (existing.type == OtpType.HOTP && imported.type == OtpType.HOTP) {
+                            existing.counter
+                        } else {
+                            imported.counter
+                        },
+                        favorite = existing.favorite,
+                        sortIndex = existing.sortIndex,
+                        createdAtEpochSeconds = existing.createdAtEpochSeconds,
+                        updatedAtEpochSeconds = currentEpochSeconds(),
+                    )
+                }
                 updateInternal(replacement)
                 importedCount += 1
                 return@forEach
@@ -381,6 +395,7 @@ class TotpAccountRepository(
             SyncOutboxEntity(
                 id = UUID.randomUUID().toString(),
                 operation = operation,
+                operationLabel = operation.toSyncOperationLabel(),
                 status = SyncOutboxStatus.PENDING.name,
                 createdAtEpochSeconds = now,
                 updatedAtEpochSeconds = now,
@@ -389,6 +404,17 @@ class TotpAccountRepository(
             ),
         )
     }
+
+    private fun String.toSyncOperationLabel(): String =
+        when (this) {
+            "OTP_UPSERT" -> "保存 2FA 账号"
+            "OTP_DELETE" -> "删除 2FA 账号"
+            "OTP_RESTORE" -> "恢复 2FA 账号"
+            "OTP_PERMANENT_DELETE" -> "彻底删除 2FA 账号"
+            "HOTP_COUNTER" -> "更新 HOTP 计数器"
+            "OTP_IMPORT" -> "导入 2FA 账号"
+            else -> this
+        }
 
     private fun ByteArray.sha256Hex(): String =
         MessageDigest.getInstance("SHA-256")

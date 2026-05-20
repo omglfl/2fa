@@ -35,6 +35,9 @@ interface WebDavSyncDao {
     @Query("SELECT * FROM sync_outbox WHERE status = 'EXPIRED' ORDER BY created_at_epoch_seconds ASC")
     fun observeExpiredOutbox(): Flow<List<SyncOutboxEntity>>
 
+    @Query("SELECT * FROM sync_outbox ORDER BY status ASC, created_at_epoch_seconds ASC")
+    fun observeOutbox(): Flow<List<SyncOutboxEntity>>
+
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE status = 'PENDING'")
     suspend fun countPendingOutbox(): Int
 
@@ -59,6 +62,9 @@ interface WebDavSyncDao {
     @Query("DELETE FROM sync_outbox WHERE status = 'PENDING'")
     suspend fun clearPendingOutbox()
 
+    @Query("DELETE FROM sync_outbox WHERE status = 'EXPIRED'")
+    suspend fun clearExpiredOutbox()
+
     @Query(
         """
         UPDATE sync_outbox
@@ -81,4 +87,16 @@ interface WebDavSyncDao {
 
     @Query("DELETE FROM deleted_otp_tombstones WHERE deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteTombstonesBefore(cutoffEpochSeconds: Long)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDeletedVaultTombstone(tombstone: DeletedVaultTombstoneEntity)
+
+    @Query("DELETE FROM deleted_vault_tombstones WHERE entity_type = :entityType AND entity_id = :entityId")
+    suspend fun deleteDeletedVaultTombstone(entityType: String, entityId: String)
+
+    @Query("SELECT * FROM deleted_vault_tombstones ORDER BY deleted_at_epoch_seconds DESC")
+    suspend fun getDeletedVaultTombstones(): List<DeletedVaultTombstoneEntity>
+
+    @Query("DELETE FROM deleted_vault_tombstones WHERE deleted_at_epoch_seconds < :cutoffEpochSeconds")
+    suspend fun deleteVaultTombstonesBefore(cutoffEpochSeconds: Long)
 }

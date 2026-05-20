@@ -9,5 +9,7 @@ apps/android/.gradle/
 apps/android/.kotlin/
 apps/android/build/
 apps/android/gradle/gradle-daemon-jvm.properties
+apps/android/keystore.properties
 apps/android/local.properties
+apps/android/*.jks
 apps/android/**/build/

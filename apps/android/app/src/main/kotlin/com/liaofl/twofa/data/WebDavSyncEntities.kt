@@ -33,6 +33,9 @@ data class WebDavSyncStateEntity(
 data class SyncOutboxEntity(
     @PrimaryKey val id: String,
     val operation: String,
+    @ColumnInfo(name = "entity_type") val entityType: String? = null,
+    @ColumnInfo(name = "entity_id") val entityId: String? = null,
+    @ColumnInfo(name = "operation_label") val operationLabel: String = "",
     val status: String,
     @ColumnInfo(name = "created_at_epoch_seconds") val createdAtEpochSeconds: Long,
     @ColumnInfo(name = "updated_at_epoch_seconds") val updatedAtEpochSeconds: Long,
@@ -46,6 +49,16 @@ data class DeletedOtpTombstoneEntity(
     @ColumnInfo(name = "account_id")
     val accountId: String,
     @ColumnInfo(name = "secret_hash") val secretHash: String,
+    @ColumnInfo(name = "deleted_at_epoch_seconds") val deletedAtEpochSeconds: Long,
+)
+
+@Entity(
+    tableName = "deleted_vault_tombstones",
+    primaryKeys = ["entity_type", "entity_id"],
+)
+data class DeletedVaultTombstoneEntity(
+    @ColumnInfo(name = "entity_type") val entityType: String,
+    @ColumnInfo(name = "entity_id") val entityId: String,
     @ColumnInfo(name = "deleted_at_epoch_seconds") val deletedAtEpochSeconds: Long,
 )
 
@@ -77,10 +90,23 @@ data class DeletedOtpTombstone(
     val deletedAtEpochSeconds: Long,
 )
 
+data class DeletedVaultTombstone(
+    val entityType: VaultTombstoneType,
+    val entityId: String,
+    val deletedAtEpochSeconds: Long,
+)
+
+enum class VaultTombstoneType {
+    GROUP,
+    URL,
+    LOGIN,
+}
+
 data class VaultSyncSnapshot(
     val groups: List<VaultGroup>,
     val urls: List<VaultGroupUrl>,
     val logins: List<VaultLogin>,
+    val deletedTombstones: List<DeletedVaultTombstone>,
 )
 
 data class WebDavSyncSnapshot(
@@ -93,6 +119,51 @@ data class WebDavPlaintextBackupResult(
     val folderUrl: String,
     val fileCount: Int,
 )
+
+data class SyncOutboxItem(
+    val id: String,
+    val operation: String,
+    val operationLabel: String,
+    val entityType: String?,
+    val entityId: String?,
+    val status: String,
+    val createdAtEpochSeconds: Long,
+    val updatedAtEpochSeconds: Long,
+    val attempts: Int,
+    val lastError: String?,
+)
+
+data class WebDavPullPreview(
+    val endpointUrl: String,
+    val remoteEtag: String?,
+    val snapshot: WebDavSyncSnapshot,
+    val conflicts: List<WebDavConflictItem>,
+)
+
+data class WebDavConflictItem(
+    val key: String,
+    val type: WebDavConflictType,
+    val localId: String,
+    val remoteId: String,
+    val title: String,
+    val localSummary: String,
+    val remoteSummary: String,
+    val localUpdatedAtEpochSeconds: Long?,
+    val remoteUpdatedAtEpochSeconds: Long?,
+    val defaultChoice: WebDavConflictChoice,
+)
+
+enum class WebDavConflictType {
+    OTP,
+    VAULT_GROUP,
+    VAULT_URL,
+    VAULT_LOGIN,
+}
+
+enum class WebDavConflictChoice {
+    LOCAL,
+    REMOTE,
+}
 
 enum class SyncOutboxStatus {
     PENDING,

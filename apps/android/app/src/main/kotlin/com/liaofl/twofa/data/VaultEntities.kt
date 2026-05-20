@@ -11,6 +11,7 @@ data class VaultGroupEntity(
     @ColumnInfo(name = "sort_index") val sortIndex: Int,
     @ColumnInfo(name = "created_at_epoch_seconds") val createdAtEpochSeconds: Long,
     @ColumnInfo(name = "updated_at_epoch_seconds") val updatedAtEpochSeconds: Long,
+    @ColumnInfo(name = "deleted_at_epoch_seconds") val deletedAtEpochSeconds: Long? = null,
 )
 
 @Entity(
@@ -62,6 +63,7 @@ data class VaultGroup(
     val sortIndex: Int,
     val createdAtEpochSeconds: Long,
     val updatedAtEpochSeconds: Long,
+    val deletedAtEpochSeconds: Long? = null,
     val urlCount: Int,
     val loginCount: Int,
     val otpCount: Int,

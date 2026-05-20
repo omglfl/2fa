@@ -150,7 +150,7 @@ object WebDavSyncBackupCodec {
             ?.mapObjects { item -> item.toDeletedOtpTombstone() }
             .orEmpty()
         val vault = payload.optJSONObject("vault")?.toVaultSyncSnapshot()
-            ?: VaultSyncSnapshot(groups = emptyList(), urls = emptyList(), logins = emptyList())
+            ?: VaultSyncSnapshot(groups = emptyList(), urls = emptyList(), logins = emptyList(), deletedTombstones = emptyList())
         return WebDavSyncSnapshot(
             accounts = accounts,
             deletedOtpTombstones = tombstones,
@@ -226,12 +226,34 @@ object WebDavSyncBackupCodec {
                     logins.forEach { login -> put(login.toJson()) }
                 },
             )
+            .put(
+                "deleted_vault_tombstones",
+                JSONArray().apply {
+                    deletedTombstones.forEach { tombstone -> put(tombstone.toJson()) }
+                },
+            )
 
     private fun JSONObject.toVaultSyncSnapshot(): VaultSyncSnapshot =
         VaultSyncSnapshot(
             groups = optJSONArray("groups")?.mapObjects { item -> item.toVaultGroup() }.orEmpty(),
             urls = optJSONArray("urls")?.mapObjects { item -> item.toVaultGroupUrl() }.orEmpty(),
             logins = optJSONArray("logins")?.mapObjects { item -> item.toVaultLogin() }.orEmpty(),
+            deletedTombstones = optJSONArray("deleted_vault_tombstones")
+                ?.mapObjects { item -> item.toDeletedVaultTombstone() }
+                .orEmpty(),
+        )
+
+    private fun DeletedVaultTombstone.toJson(): JSONObject =
+        JSONObject()
+            .put("entity_type", entityType.name)
+            .put("entity_id", entityId)
+            .put("deleted_at", Instant.ofEpochSecond(deletedAtEpochSeconds).toString())
+
+    private fun JSONObject.toDeletedVaultTombstone(): DeletedVaultTombstone =
+        DeletedVaultTombstone(
+            entityType = VaultTombstoneType.valueOf(getString("entity_type")),
+            entityId = getString("entity_id"),
+            deletedAtEpochSeconds = optInstantEpochSeconds("deleted_at"),
         )
 
     private fun VaultGroup.toJson(): JSONObject =

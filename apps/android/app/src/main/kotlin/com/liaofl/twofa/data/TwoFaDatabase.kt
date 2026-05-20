@@ -18,8 +18,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         WebDavSyncStateEntity::class,
         SyncOutboxEntity::class,
         DeletedOtpTombstoneEntity::class,
+        DeletedVaultTombstoneEntity::class,
     ],
-    version = 8,
+    version = 10,
     exportSchema = true,
 )
 abstract class TwoFaDatabase : RoomDatabase() {
@@ -46,6 +47,8 @@ abstract class TwoFaDatabase : RoomDatabase() {
                         MIGRATION_5_6,
                         MIGRATION_6_7,
                         MIGRATION_7_8,
+                        MIGRATION_8_9,
+                        MIGRATION_9_10,
                     )
                     .build()
                     .also { database ->
@@ -215,6 +218,30 @@ abstract class TwoFaDatabase : RoomDatabase() {
                 db.execSQL("DROP INDEX IF EXISTS index_vault_login_otp_links_totp_account_id")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_vault_login_otp_links_login_id ON vault_login_otp_links(login_id)")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_vault_login_otp_links_totp_account_id ON vault_login_otp_links(totp_account_id)")
+            }
+        }
+
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sync_outbox ADD COLUMN entity_type TEXT")
+                db.execSQL("ALTER TABLE sync_outbox ADD COLUMN entity_id TEXT")
+                db.execSQL("ALTER TABLE sync_outbox ADD COLUMN operation_label TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS deleted_vault_tombstones (
+                        entity_type TEXT NOT NULL,
+                        entity_id TEXT NOT NULL,
+                        deleted_at_epoch_seconds INTEGER NOT NULL,
+                        PRIMARY KEY(entity_type, entity_id)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE vault_groups ADD COLUMN deleted_at_epoch_seconds INTEGER")
             }
         }
     }
