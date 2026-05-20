@@ -104,6 +104,18 @@ class TotpAccountRepository(
         enqueueSyncChange("HOTP_COUNTER")
     }
 
+    suspend fun updateOrder(accounts: List<TotpAccount>) = withContext(Dispatchers.IO) {
+        val now = currentEpochSeconds()
+        accounts.forEachIndexed { index, account ->
+            dao.updateSortIndex(
+                id = account.id,
+                sortIndex = index,
+                updatedAtEpochSeconds = now,
+            )
+        }
+        enqueueSyncChange("OTP_REORDER")
+    }
+
     suspend fun exportEncryptedBackup(password: String, appVersion: String): String = withContext(Dispatchers.IO) {
         EncryptedBackupCodec.encrypt(
             accounts = dao.getAll().map { entity -> entity.toDomain() },

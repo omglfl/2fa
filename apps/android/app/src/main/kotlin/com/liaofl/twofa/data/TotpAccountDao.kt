@@ -12,7 +12,7 @@ interface TotpAccountDao {
         """
         SELECT * FROM totp_accounts
         WHERE deleted_at_epoch_seconds IS NULL
-        ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC
+        ORDER BY sort_index ASC, issuer ASC, account_name ASC
         """,
     )
     fun observeAll(): Flow<List<TotpAccountEntity>>
@@ -21,7 +21,7 @@ interface TotpAccountDao {
         """
         SELECT * FROM totp_accounts
         WHERE deleted_at_epoch_seconds IS NULL
-        ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC
+        ORDER BY sort_index ASC, issuer ASC, account_name ASC
         """,
     )
     suspend fun getAll(): List<TotpAccountEntity>
@@ -35,7 +35,7 @@ interface TotpAccountDao {
     )
     fun observeDeleted(): Flow<List<TotpAccountEntity>>
 
-    @Query("SELECT * FROM totp_accounts ORDER BY favorite DESC, sort_index ASC, issuer ASC, account_name ASC")
+    @Query("SELECT * FROM totp_accounts ORDER BY sort_index ASC, issuer ASC, account_name ASC")
     suspend fun getAllIncludingDeleted(): List<TotpAccountEntity>
 
     @Query("SELECT COUNT(*) FROM totp_accounts WHERE deleted_at_epoch_seconds IS NULL")
@@ -69,4 +69,14 @@ interface TotpAccountDao {
 
     @Query("DELETE FROM totp_accounts WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteDeletedBefore(cutoffEpochSeconds: Long)
+
+    @Query(
+        """
+        UPDATE totp_accounts
+        SET sort_index = :sortIndex,
+            updated_at_epoch_seconds = :updatedAtEpochSeconds
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateSortIndex(id: String, sortIndex: Int, updatedAtEpochSeconds: Long)
 }

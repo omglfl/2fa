@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.hardware.biometrics.BiometricManager
@@ -27,6 +28,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +47,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -100,7 +104,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
@@ -111,7 +117,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.annotation.DrawableRes
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -149,6 +157,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.EnumMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -786,6 +795,11 @@ private fun TwoFaApp() {
                                 scope.launch {
                                     vaultRepository.unlinkOtp(account.id)
                                     snackbarHostState.showLatestSnackbar("已取消关联。")
+                                }
+                            },
+                            onReorder = { reorderedAccounts ->
+                                scope.launch {
+                                    repository.updateOrder(reorderedAccounts)
                                 }
                             },
                             onDelete = { account ->
@@ -1975,6 +1989,7 @@ private fun HomeContent(
     onIncrementHotpCounter: (TotpAccount) -> Unit,
     onLinkToVaultLogin: (TotpAccount) -> Unit,
     onUnlinkFromVaultLogin: (TotpAccount) -> Unit,
+    onReorder: (List<TotpAccount>) -> Unit,
     onDelete: (TotpAccount) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2009,6 +2024,7 @@ private fun HomeContent(
                 onIncrementHotpCounter = onIncrementHotpCounter,
                 onLinkToVaultLogin = onLinkToVaultLogin,
                 onUnlinkFromVaultLogin = onUnlinkFromVaultLogin,
+                onReorder = onReorder,
                 onDelete = onDelete,
                 modifier = Modifier.weight(1f),
             )
@@ -2706,19 +2722,135 @@ private fun AccountList(
     onIncrementHotpCounter: (TotpAccount) -> Unit,
     onLinkToVaultLogin: (TotpAccount) -> Unit,
     onUnlinkFromVaultLogin: (TotpAccount) -> Unit,
+    onReorder: (List<TotpAccount>) -> Unit,
     onDelete: (TotpAccount) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var orderedAccounts by remember { mutableStateOf(accounts) }
+    var draggedAccountId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableStateOf(0f) }
+    var dragTargetIndex by remember { mutableStateOf<Int?>(null) }
+    var autoScrollJob by remember { mutableStateOf<Job?>(null) }
+    val listState = rememberLazyListState()
+    val dragScope = rememberCoroutineScope()
+    val isDragging = draggedAccountId != null
+
+    LaunchedEffect(accounts) {
+        if (!isDragging) {
+            orderedAccounts = accounts
+        }
+    }
+
+    fun finishDrag() {
+        autoScrollJob?.cancel()
+        autoScrollJob = null
+        val draggedId = draggedAccountId
+        val fromIndex = orderedAccounts.indexOfFirst { account -> account.id == draggedId }
+        val toIndex = dragTargetIndex ?: fromIndex
+        val reordered = if (
+            draggedId != null &&
+            fromIndex in orderedAccounts.indices &&
+            toIndex in orderedAccounts.indices &&
+            fromIndex != toIndex
+        ) {
+            orderedAccounts.toMutableList().apply {
+                add(toIndex, removeAt(fromIndex))
+            }
+        } else {
+            orderedAccounts
+        }
+        orderedAccounts = reordered
+        draggedAccountId = null
+        dragOffsetY = 0f
+        dragTargetIndex = null
+        onReorder(reordered)
+    }
+
+    fun stopAutoScroll() {
+        autoScrollJob?.cancel()
+        autoScrollJob = null
+    }
+
+    fun updateAutoScroll(pointerY: Float) {
+        val viewportStart = listState.layoutInfo.viewportStartOffset.toFloat()
+        val viewportEnd = listState.layoutInfo.viewportEndOffset.toFloat()
+        val edgeSize = 96f
+        val scrollDelta = when {
+            pointerY < viewportStart + edgeSize -> -((viewportStart + edgeSize - pointerY) / edgeSize * 28f)
+            pointerY > viewportEnd - edgeSize -> ((pointerY - (viewportEnd - edgeSize)) / edgeSize * 28f)
+            else -> 0f
+        }.coerceIn(-28f, 28f)
+
+        if (scrollDelta == 0f) {
+            stopAutoScroll()
+            return
+        }
+        if (autoScrollJob?.isActive == true) {
+            return
+        }
+        autoScrollJob = dragScope.launch {
+            while (true) {
+                listState.scrollBy(scrollDelta)
+                delay(16)
+            }
+        }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 22.dp, top = 2.dp, end = 22.dp, bottom = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        items(accounts, key = { account -> account.id }) { account ->
+        items(orderedAccounts, key = { account -> account.id }) { account ->
+            val isCurrentDrag = draggedAccountId == account.id
             AccountCard(
                 account = account,
                 nowSeconds = nowSeconds,
                 linkedLogins = linkedVaultLoginsByOtpId[account.id].orEmpty(),
+                dragAreaModifier = Modifier.pointerInput(account.id, orderedAccounts) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = {
+                            draggedAccountId = account.id
+                            dragOffsetY = 0f
+                            dragTargetIndex = orderedAccounts.indexOfFirst { item -> item.id == account.id }
+                        },
+                        onDragCancel = {
+                            stopAutoScroll()
+                            draggedAccountId = null
+                            dragOffsetY = 0f
+                            dragTargetIndex = null
+                        },
+                        onDragEnd = {
+                            finishDrag()
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val fromIndex = orderedAccounts.indexOfFirst { item -> item.id == account.id }
+                            if (fromIndex == -1) {
+                                return@detectDragGesturesAfterLongPress
+                            }
+                            dragOffsetY += dragAmount.y
+                            val draggedInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { item -> item.key == account.id }
+                                ?: return@detectDragGesturesAfterLongPress
+                            updateAutoScroll(draggedInfo.offset + draggedInfo.size / 2f + dragOffsetY)
+                            val draggedCenter = draggedInfo.offset + draggedInfo.size / 2f + dragOffsetY
+                            val visibleItems = listState.layoutInfo.visibleItemsInfo
+                            val targetInfo = visibleItems.firstOrNull { item ->
+                                item.key != account.id &&
+                                    draggedCenter >= item.offset &&
+                                    draggedCenter <= item.offset + item.size
+                            } ?: visibleItems
+                                .filter { item -> item.key != account.id }
+                                .minByOrNull { item ->
+                                    kotlin.math.abs(draggedCenter - (item.offset + item.size / 2f))
+                                }
+                                ?: return@detectDragGesturesAfterLongPress
+                            dragTargetIndex = orderedAccounts.indexOfFirst { item -> item.id == targetInfo.key }
+                        },
+                    )
+                },
+                dragOffsetY = if (isCurrentDrag) dragOffsetY else 0f,
                 onEdit = { onEdit(account) },
                 onShowQr = { onShowQr(account) },
                 onIncrementHotpCounter = { onIncrementHotpCounter(account) },
@@ -2735,6 +2867,8 @@ private fun AccountCard(
     account: TotpAccount,
     nowSeconds: Long,
     linkedLogins: List<VaultLogin>,
+    dragAreaModifier: Modifier,
+    dragOffsetY: Float,
     onEdit: () -> Unit,
     onShowQr: () -> Unit,
     onIncrementHotpCounter: () -> Unit,
@@ -2754,7 +2888,13 @@ private fun AccountCard(
     var menuExpanded by rememberSaveable(account.id) { mutableStateOf(false) }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .zIndex(if (dragOffsetY != 0f) 1f else 0f)
+            .graphicsLayer {
+                translationY = dragOffsetY
+                shadowElevation = if (dragOffsetY != 0f) 8.dp.toPx() else 0f
+            },
         shape = RoundedCornerShape(8.dp),
         border = BorderStroke(1.dp, AppBorder.copy(alpha = 0.75f)),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
@@ -2773,48 +2913,53 @@ private fun AccountCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Text(
-                    text = account.issuer,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = AppText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = account.accountName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = AppMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = when (account.type) {
-                        OtpType.TOTP -> "TOTP · ${account.periodSeconds} 秒"
-                        OtpType.HOTP -> "HOTP · 计数器 ${account.counter}"
-                        OtpType.STEAM -> "Steam · ${account.periodSeconds} 秒"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (linkedLogins.isNotEmpty()) {
+                Column(
+                    modifier = dragAreaModifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
                     Text(
-                        text = "关联账号：${linkedLogins.joinToString { login -> login.title }}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppGreen,
+                        text = account.issuer,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AppText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Text(
+                        text = account.accountName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AppMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = when (account.type) {
+                            OtpType.TOTP -> "TOTP · ${account.periodSeconds} 秒"
+                            OtpType.HOTP -> "HOTP · 计数器 ${account.counter}"
+                            OtpType.STEAM -> "Steam · ${account.periodSeconds} 秒"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (linkedLogins.isNotEmpty()) {
+                        Text(
+                            text = "关联账号：${linkedLogins.joinToString { login -> login.title }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppGreen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = formatCode(code),
+                        style = MaterialTheme.typography.displaySmall.copy(letterSpacing = 1.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = AppBlue,
+                        maxLines = 1,
+                    )
                 }
-                Text(
-                    text = formatCode(code),
-                    style = MaterialTheme.typography.displaySmall.copy(letterSpacing = 1.sp),
-                    fontWeight = FontWeight.Bold,
-                    color = AppBlue,
-                    maxLines = 1,
-                )
                 TextButton(
                     onClick = { copyCode(context, account, code) },
                     contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
@@ -4651,7 +4796,29 @@ private fun openUrlInBrowserChooser(context: Context, rawUrl: String) {
             "https://$value"
         }
     }
-    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW, Uri.parse(normalizedUrl)), "选择浏览器"))
+    val uri = Uri.parse(normalizedUrl)
+    val baseIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        addCategory(Intent.CATEGORY_BROWSABLE)
+    }
+    val packageManager = context.packageManager
+    val browserIntents = packageManager
+        .queryIntentActivities(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        .map { resolveInfo ->
+            Intent(baseIntent).apply {
+                setClassName(resolveInfo.activityInfo.packageName, resolveInfo.activityInfo.name)
+            }
+        }
+        .distinctBy { intent -> intent.component?.flattenToString() }
+
+    if (browserIntents.isEmpty()) {
+        context.startActivity(Intent.createChooser(baseIntent, "选择浏览器"))
+        return
+    }
+
+    val chooser = Intent.createChooser(browserIntents.first(), "选择浏览器").apply {
+        putExtra(Intent.EXTRA_INITIAL_INTENTS, browserIntents.drop(1).toTypedArray())
+    }
+    context.startActivity(chooser)
 }
 
 private suspend fun importOrFindOtpIds(
