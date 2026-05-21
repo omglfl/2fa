@@ -201,7 +201,9 @@ struct Index {
   @State private authMessage: string = '';
   @State private isAuthPromptVisible: boolean = false;
   @State private showAccountForm: boolean = false;
+  @State private showAddMenu: boolean = false;
   @State private editingAccountId: string = '';
+  @State private activeAccountMenuId: string = '';
   @State private pendingDuplicateId: string = '';
   @State private pendingDeleteAccountId: string = '';
   @State private showQrAccountId: string = '';
@@ -225,6 +227,10 @@ struct Index {
   @State private pendingDeleteGroupId: string = '';
   @State private showLoginForm: boolean = false;
   @State private editingLoginId: string = '';
+  @State private activeLoginMenuId: string = '';
+  @State private viewingLoginId: string = '';
+  @State private viewingLoginPasswordVisible: boolean = false;
+  @State private pendingRestoreLoginId: string = '';
   @State private loginTitle: string = '';
   @State private loginUsername: string = '';
   @State private loginPassword: string = '';
@@ -235,6 +241,7 @@ struct Index {
   @State private backupPassword: string = '';
   @State private backupMode: string = 'export';
   @State private showTrashDialog: boolean = false;
+  @State private showTrashPage: boolean = false;
   @State private showWebDavDialog: boolean = false;
   @State private webDavExternalUrl: string = '';
   @State private webDavInternalUrl: string = '';
@@ -255,6 +262,8 @@ struct Index {
   @State private pendingRemoteVaultTombstones: DeletedVaultTombstonePayload[] = [];
   @State private pendingPullEndpointUrl: string = '';
   @State private pendingPullEtag: string = '';
+  @State private pendingDeleteLoginId: string = '';
+  @State private linkingAccountId: string = '';
   private timerId: number = -1;
   private unlockPromptTimerId: number = -1;
 
@@ -286,7 +295,7 @@ struct Index {
       this.syncOutbox = data.syncOutbox;
       this.isUnlocked = false;
       this.scheduleAppUnlock();
-      this.selectedVaultGroupId = this.firstVisibleGroupId(data.vaultGroups);
+      this.selectedVaultGroupId = '';
     }).catch(() => {
       this.toast('读取本地数据失败。');
     });
@@ -352,11 +361,6 @@ struct Index {
     return items.sort((left: VaultLogin, right: VaultLogin) => left.sortIndex - right.sortIndex);
   }
 
-  private firstVisibleGroupId(groups: VaultGroup[]): string {
-    const first = groups.find((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0);
-    return first === undefined ? '' : first.id;
-  }
-
   private visibleAccounts(): OtpDisplayAccount[] {
     const query = this.searchQuery.trim().toLowerCase();
     return this.accounts.filter((account: OtpDisplayAccount): boolean => {
@@ -373,6 +377,30 @@ struct Index {
 
   private deletedAccounts(): OtpDisplayAccount[] {
     return this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds > 0);
+  }
+
+  private linkedLoginsForAccount(accountId: string): VaultLogin[] {
+    return this.vaultLogins.filter((login: VaultLogin): boolean => {
+      return login.deletedAtEpochSeconds === 0 && login.linkedOtpAccountId === accountId;
+    });
+  }
+
+  private linkableLoginsForAccount(accountId: string): VaultLogin[] {
+    return this.vaultLogins.filter((login: VaultLogin): boolean => {
+      return login.deletedAtEpochSeconds === 0 && (login.linkedOtpAccountId.length === 0 || login.linkedOtpAccountId === accountId);
+    });
+  }
+
+  private availableOtpAccountsForLogin(loginId: string): OtpDisplayAccount[] {
+    return this.accounts.filter((account: OtpDisplayAccount): boolean => {
+      if (account.deletedAtEpochSeconds > 0) {
+        return false;
+      }
+      const linkedLogin = this.vaultLogins.find((login: VaultLogin): boolean => {
+        return login.deletedAtEpochSeconds === 0 && login.linkedOtpAccountId === account.id;
+      });
+      return linkedLogin === undefined || linkedLogin.id === loginId;
+    });
   }
 
   private visibleGroups(): VaultGroup[] {
@@ -396,13 +424,48 @@ struct Index {
     return this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds > 0);
   }
 
+  private selectedGroup(): VaultGroup | undefined {
+    return this.vaultGroups.find((group: VaultGroup): boolean => {
+      return group.id === this.selectedVaultGroupId && group.deletedAtEpochSeconds === 0;
+    });
+  }
+
   private visibleUrls(groupId: string): VaultGroupUrl[] {
     return this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId === groupId);
   }
 
-  private visibleLogins(groupId: string): VaultLogin[] {
+  private activeLogins(groupId: string): VaultLogin[] {
     return this.vaultLogins.filter((login: VaultLogin): boolean => {
       return login.deletedAtEpochSeconds === 0 && login.groupId === groupId;
+    });
+  }
+
+  private groupOtpCount(groupId: string): number {
+    return this.activeLogins(groupId).filter((login: VaultLogin): boolean => {
+      return login.linkedOtpAccountId.length > 0;
+    }).length;
+  }
+
+  private linkedOtpAccount(login: VaultLogin): OtpDisplayAccount | undefined {
+    return this.accounts.find((item: OtpDisplayAccount): boolean => item.id === login.linkedOtpAccountId);
+  }
+
+  private groupForLogin(login: VaultLogin): VaultGroup | undefined {
+    return this.vaultGroups.find((group: VaultGroup): boolean => group.id === login.groupId);
+  }
+
+  private visibleLogins(groupId: string): VaultLogin[] {
+    const query = this.vaultSearchQuery.trim().toLowerCase();
+    return this.vaultLogins.filter((login: VaultLogin): boolean => {
+      if (login.deletedAtEpochSeconds !== 0 || login.groupId !== groupId) {
+        return false;
+      }
+      if (query.length === 0) {
+        return true;
+      }
+      return login.title.toLowerCase().includes(query) ||
+        login.username.toLowerCase().includes(query) ||
+        login.notes.toLowerCase().includes(query);
     });
   }
 
@@ -430,6 +493,7 @@ struct Index {
 
   private openAddForm(): void {
     this.resetForm();
+    this.showAddMenu = false;
     this.showAccountForm = true;
   }
 
@@ -566,6 +630,7 @@ struct Index {
   }
 
   private startCameraScan(): void {
+    this.showAddMenu = false;
     scanBarcode.startScanForResult(getContext(this), { enableAlbum: true }).then((result: scanBarcode.ScanResult) => {
       this.importOtpText(result.originalValue);
     }).catch(() => {
@@ -574,6 +639,7 @@ struct Index {
   }
 
   private startGalleryScan(): void {
+    this.showAddMenu = false;
     const picker = new photoAccessHelper.PhotoViewPicker();
     const options = new photoAccessHelper.PhotoSelectOptions();
     options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
@@ -790,6 +856,7 @@ struct Index {
   }
 
   private openGroupForm(group: VaultGroup | undefined = undefined): void {
+    this.showAddMenu = false;
     if (group === undefined) {
       this.editingGroupId = '';
       this.groupNameInput = '';
@@ -920,7 +987,9 @@ struct Index {
       }
       return this.copyLogin(item, { deletedAtEpochSeconds: now, updatedAtEpochSeconds: now });
     });
-    this.selectedVaultGroupId = this.firstVisibleGroupId(nextGroups);
+    if (this.selectedVaultGroupId === group.id) {
+      this.selectedVaultGroupId = '';
+    }
     this.pendingDeleteGroupId = '';
     this.saveVault(nextGroups, nextLogins);
     this.toast('分组已移入回收站。');
@@ -937,6 +1006,7 @@ struct Index {
   }
 
   private openLoginForm(login: VaultLogin | undefined = undefined): void {
+    this.showAddMenu = false;
     if (this.selectedVaultGroupId.length === 0 && login === undefined) {
       this.toast('请先创建分组。');
       return;
@@ -1010,14 +1080,68 @@ struct Index {
     }));
   }
 
-  private restoreLogin(login: VaultLogin): void {
+  private requestDeleteLogin(login: VaultLogin): void {
+    this.pendingDeleteLoginId = login.id;
+  }
+
+  private confirmDeleteLogin(login: VaultLogin): void {
+    this.moveLoginToTrash(login);
+    this.pendingDeleteLoginId = '';
+    this.toast(`已移入回收站：${login.title}。`);
+  }
+
+  private linkOtpToLogin(account: OtpDisplayAccount, login: VaultLogin): void {
     const now = this.now();
     this.saveVault(this.vaultGroups, this.vaultLogins.map((item: VaultLogin): VaultLogin => {
       if (item.id !== login.id) {
         return item;
       }
-      return this.copyLogin(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
+      return this.copyLogin(item, { linkedOtpAccountId: account.id, updatedAtEpochSeconds: now });
     }));
+    this.linkingAccountId = '';
+    this.toast(`已关联到 ${login.title}。`);
+  }
+
+  private unlinkOtpFromLogin(account: OtpDisplayAccount): void {
+    const now = this.now();
+    this.saveVault(this.vaultGroups, this.vaultLogins.map((item: VaultLogin): VaultLogin => {
+      if (item.linkedOtpAccountId !== account.id) {
+        return item;
+      }
+      return this.copyLogin(item, { linkedOtpAccountId: '', updatedAtEpochSeconds: now });
+    }));
+    this.toast('已取消关联。');
+  }
+
+  private requestRestoreLogin(login: VaultLogin): void {
+    const group = this.groupForLogin(login);
+    if (group === undefined) {
+      this.toast('所属分组不存在，无法恢复账号。');
+      return;
+    }
+    if (group !== undefined && group.deletedAtEpochSeconds > 0) {
+      this.pendingRestoreLoginId = login.id;
+      return;
+    }
+    this.restoreLogin(login, false);
+  }
+
+  private restoreLogin(login: VaultLogin, restoreGroup: boolean): void {
+    const now = this.now();
+    const nextGroups = restoreGroup ? this.vaultGroups.map((group: VaultGroup): VaultGroup => {
+      if (group.id !== login.groupId) {
+        return group;
+      }
+      return this.copyGroup(group, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
+    }) : this.vaultGroups;
+    const nextLogins = this.vaultLogins.map((item: VaultLogin): VaultLogin => {
+      if (item.id !== login.id) {
+        return item;
+      }
+      return this.copyLogin(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
+    });
+    this.pendingRestoreLoginId = '';
+    this.saveVault(nextGroups, nextLogins);
   }
 
   private permanentlyDeleteLogin(login: VaultLogin): void {
@@ -1307,6 +1431,7 @@ struct Index {
       } catch (error) {
         throw new Error(`步骤5 指令：解析远端备份 JSON。提示：停止：${(error as Error).message}`);
       }
+      payload = this.normalizeRemotePayloadOtpLinks(payload);
       this.reportWebDavStep(`步骤5 提示：解析成功，验证码 ${payload.accounts.length} 个，密码账号 ${payload.vaultLogins.length} 个。`);
       this.reportWebDavStep('步骤6 指令：检查本地与远端冲突。提示：开始。');
       const conflicts = this.buildSyncConflicts(payload);
@@ -1866,15 +1991,75 @@ struct Index {
   }
 
   private applyRemotePayload(payload: HarmonyBackupPayload, conflicts: SyncConflictItem[]): void {
-    this.accounts = this.applyOtpTombstones(
+    const mergedAccounts = this.applyOtpTombstones(
       this.mergeAccountsWithChoices(this.accounts, payload.accounts, conflicts, 'OTP'),
       payload.deletedOtpTombstones,
       conflicts,
     );
+    const remoteLogins = this.sanitizeLoginOtpLinks(payload.vaultLogins, payload.accounts, mergedAccounts);
+    this.accounts = mergedAccounts;
     this.vaultGroups = this.mergeGroupsWithChoices(this.vaultGroups, payload.vaultGroups, conflicts);
     this.vaultUrls = this.mergeUrls(this.vaultUrls, payload.vaultUrls);
-    this.vaultLogins = this.mergeLoginsWithChoices(this.vaultLogins, payload.vaultLogins, conflicts);
+    this.vaultLogins = this.sanitizeLoginOtpLinks(
+      this.mergeLoginsWithChoices(this.vaultLogins, remoteLogins, conflicts),
+      payload.accounts,
+      this.accounts,
+    );
     this.applyVaultTombstones(payload.deletedVaultTombstones, conflicts);
+    this.vaultLogins = this.sanitizeLoginOtpLinks(this.vaultLogins, payload.accounts, this.accounts);
+  }
+
+  private normalizeRemotePayloadOtpLinks(payload: HarmonyBackupPayload): HarmonyBackupPayload {
+    return {
+      accounts: payload.accounts,
+      vaultGroups: payload.vaultGroups,
+      vaultUrls: payload.vaultUrls,
+      vaultLogins: this.sanitizeLoginOtpLinks(payload.vaultLogins, payload.accounts, this.accounts),
+      deletedOtpTombstones: payload.deletedOtpTombstones,
+      deletedVaultTombstones: payload.deletedVaultTombstones,
+      deviceId: payload.deviceId,
+    };
+  }
+
+  private sanitizeLoginOtpLinks(
+    logins: VaultLogin[],
+    remoteAccounts: OtpDisplayAccount[],
+    targetAccounts: OtpDisplayAccount[],
+  ): VaultLogin[] {
+    return logins.map((login: VaultLogin): VaultLogin => {
+      if (login.linkedOtpAccountId.length === 0) {
+        return login;
+      }
+      const resolvedId = this.resolveLinkedOtpAccountId(login.linkedOtpAccountId, remoteAccounts, targetAccounts);
+      const exists = targetAccounts.some((account: OtpDisplayAccount): boolean => {
+        return account.deletedAtEpochSeconds === 0 && account.id === resolvedId;
+      });
+      const nextId = exists ? resolvedId : '';
+      if (nextId === login.linkedOtpAccountId) {
+        return login;
+      }
+      return this.copyLogin(login, { linkedOtpAccountId: nextId });
+    });
+  }
+
+  private resolveLinkedOtpAccountId(
+    linkedOtpAccountId: string,
+    remoteAccounts: OtpDisplayAccount[],
+    targetAccounts: OtpDisplayAccount[],
+  ): string {
+    const direct = targetAccounts.find((account: OtpDisplayAccount): boolean => account.id === linkedOtpAccountId);
+    if (direct !== undefined) {
+      return direct.id;
+    }
+    const remote = remoteAccounts.find((account: OtpDisplayAccount): boolean => account.id === linkedOtpAccountId);
+    if (remote === undefined) {
+      return linkedOtpAccountId;
+    }
+    const remoteHash = this.accountSecretHash(remote);
+    const matched = targetAccounts.find((account: OtpDisplayAccount): boolean => {
+      return this.accountSecretHash(account) === remoteHash;
+    });
+    return matched === undefined ? linkedOtpAccountId : matched.id;
   }
 
   private mergeAccountsWithChoices(
@@ -2406,122 +2591,158 @@ struct Index {
     .height(62)
     .backgroundColor(CARD_BACKGROUND)
     .onClick(() => {
+      this.showAddMenu = false;
+      if (tab !== HomeTab.Settings) {
+        this.showTrashPage = false;
+      }
       this.selectedTab = tab;
     })
   }
 
   @Builder
   private CodeCard(account: OtpDisplayAccount) {
-    Column() {
-      Row() {
-        Text(this.avatarLabel(account.issuer))
-          .fontSize(17)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(APP_BLUE)
-          .textAlign(TextAlign.Center)
-          .width(44)
-          .height(44)
-          .backgroundColor('#EFF6FF')
-          .borderRadius(22)
-          .margin({ right: 14 })
+    Row() {
+      Text(this.avatarLabel(account.issuer))
+        .fontSize(22)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(Color.White)
+        .textAlign(TextAlign.Center)
+        .width(58)
+        .height(58)
+        .backgroundColor(APP_BLUE)
+        .borderRadius(8)
+        .margin({ right: 14 })
 
-        Column() {
-          Text(account.issuer)
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(APP_TEXT)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(account.accountName)
-            .fontSize(13)
-            .fontColor(APP_MUTED)
-            .margin({ top: 4 })
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.accountTypeSummary(account))
+      Column() {
+        Text(account.issuer)
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(account.accountName)
+          .fontSize(13)
+          .fontColor(APP_MUTED)
+          .margin({ top: 4 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.accountTypeSummary(account))
+          .fontSize(12)
+          .fontColor(APP_MUTED)
+          .margin({ top: 3 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.linkedLoginsForAccount(account.id).length > 0) {
+          Text(`关联账号：${this.linkedLoginsForAccount(account.id).map((login: VaultLogin): string => login.title).join('、')}`)
             .fontSize(12)
-            .fontColor(APP_MUTED)
+            .fontColor(APP_GREEN)
             .margin({ top: 3 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
+        Text(this.displayOtp(account))
+          .fontSize(account.type === OtpType.STEAM ? 30 : 34)
+          .fontWeight(FontWeight.Bold)
+          .letterSpacing(1)
+          .fontColor(APP_BLUE)
+          .margin({ top: 8 })
+          .maxLines(1)
+        Row() {
+          Button('复制验证码')
+            .height(30)
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_BLUE)
+            .padding({ left: 0, right: 12 })
+            .onClick(() => this.copyCode(account))
+          if (account.type === OtpType.HOTP) {
+            Button('下一个 HOTP')
+              .height(30)
+              .backgroundColor(Color.Transparent)
+              .fontColor(APP_AMBER)
+              .padding({ left: 0, right: 12 })
+              .onClick(() => this.incrementHotp(account))
+          }
+        }
+        .margin({ top: 4 })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
 
+      Column() {
+        if (this.linkedLoginsForAccount(account.id).length === 0) {
+          Button('⋮')
+            .width(42)
+            .height(34)
+            .fontSize(22)
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_MUTED)
+            .borderRadius(17)
+            .bindMenu([
+              {
+                value: '编辑',
+                action: () => this.openEditForm(account),
+              },
+              {
+                value: '显示二维码',
+                action: () => this.requestShowQr(account),
+              },
+              {
+                value: '关联到账号',
+                action: () => this.linkingAccountId = account.id,
+              },
+              {
+                value: '删除',
+                action: () => this.requestDeleteAccount(account),
+              },
+            ])
+        } else {
+          Button('⋮')
+            .width(42)
+            .height(34)
+            .fontSize(22)
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_MUTED)
+            .borderRadius(17)
+            .bindMenu([
+              {
+                value: '编辑',
+                action: () => this.openEditForm(account),
+              },
+              {
+                value: '显示二维码',
+                action: () => this.requestShowQr(account),
+              },
+              {
+                value: '取消关联',
+                action: () => this.unlinkOtpFromLogin(account),
+              },
+              {
+                value: '删除',
+                action: () => this.requestDeleteAccount(account),
+              },
+            ])
+        }
         Stack() {
           Progress({
-            value: secondsRemaining(account, this.currentEpochSeconds),
-            total: account.periodSeconds,
+            value: account.type === OtpType.HOTP ? 1 : secondsRemaining(account, this.currentEpochSeconds),
+            total: account.type === OtpType.HOTP ? 1 : account.periodSeconds,
             type: ProgressType.Ring,
           })
-            .width(48)
-            .height(48)
+            .width(58)
+            .height(58)
             .color(account.type === OtpType.HOTP ? APP_GREEN : APP_BLUE)
             .backgroundColor('#E5E7EB')
-          Text(account.type === OtpType.HOTP ? 'H' : `${secondsRemaining(account, this.currentEpochSeconds)}`)
+          Text(account.type === OtpType.HOTP ? `${account.counter}` : `${secondsRemaining(account, this.currentEpochSeconds)}`)
             .fontSize(13)
             .fontColor(APP_TEXT)
             .fontWeight(FontWeight.Bold)
         }
+        .margin({ top: 8 })
       }
-      .width('100%')
-
-      Text(this.displayOtp(account))
-        .fontSize(account.type === OtpType.STEAM ? 32 : 36)
-        .fontWeight(FontWeight.Bold)
-        .letterSpacing(1)
-        .fontColor(APP_BLUE)
-        .margin({ top: 14 })
-        .width('100%')
-
-      Row() {
-        Button('复制验证码')
-          .height(32)
-          .backgroundColor(Color.Transparent)
-          .fontColor(APP_BLUE)
-          .padding({ left: 0, right: 12 })
-          .onClick(() => this.copyCode(account))
-        if (account.type === OtpType.HOTP) {
-          Button('下一个 HOTP')
-            .height(32)
-            .backgroundColor(Color.Transparent)
-            .fontColor(APP_AMBER)
-            .padding({ left: 0, right: 12 })
-            .onClick(() => this.incrementHotp(account))
-        }
-      }
-      .margin({ top: 8 })
-      .width('100%')
-
-      Row() {
-        Button('编辑')
-          .height(34)
-          .layoutWeight(1)
-          .backgroundColor('#F3F4F6')
-          .fontColor(APP_TEXT)
-          .borderRadius(17)
-          .onClick(() => this.openEditForm(account))
-        Button('显示二维码')
-          .height(34)
-          .layoutWeight(1)
-          .backgroundColor('#EFF6FF')
-          .fontColor(APP_BLUE)
-          .borderRadius(17)
-          .margin({ left: 8 })
-          .onClick(() => this.requestShowQr(account))
-        Button('删除')
-          .height(34)
-          .layoutWeight(1)
-          .backgroundColor('#FEF2F2')
-          .fontColor(APP_RED)
-          .borderRadius(17)
-          .margin({ left: 8 })
-          .onClick(() => this.requestDeleteAccount(account))
-      }
-      .margin({ top: 10 })
-      .width('100%')
+      .alignItems(HorizontalAlign.Center)
     }
-    .padding(16)
+    .alignItems(VerticalAlign.Top)
+    .padding({ left: 16, right: 10, top: 16, bottom: 16 })
     .backgroundColor(CARD_BACKGROUND)
     .borderRadius(8)
     .border({ width: 1, color: APP_BORDER })
@@ -2571,40 +2792,10 @@ struct Index {
             this.searchQuery = value;
           })
 
-        Button('扫描二维码添加账号')
-          .height(52)
-          .width('100%')
-          .backgroundColor(CARD_BACKGROUND)
-          .fontColor(APP_BLUE)
-          .borderRadius(26)
-          .border({ width: 1, color: '#93C5FD' })
-          .margin({ bottom: 10 })
-          .onClick(() => this.startCameraScan())
-
-        Row() {
-          Button('从相册识别')
-            .height(40)
-            .layoutWeight(1)
-            .backgroundColor('#EFF6FF')
-            .fontColor(APP_BLUE)
-            .borderRadius(20)
-            .onClick(() => this.startGalleryScan())
-          Button('添加账号')
-            .height(40)
-            .layoutWeight(1)
-            .backgroundColor(APP_BLUE)
-            .fontColor(Color.White)
-            .borderRadius(20)
-            .margin({ left: 10 })
-            .onClick(() => this.openAddForm())
-        }
-        .margin({ bottom: 16 })
-        .width('100%')
-
         if (this.visibleAccounts().length === 0) {
           this.EmptyState(
             this.activeOtpCount() === 0 ? '还没有验证码' : '没有匹配账号',
-            this.activeOtpCount() === 0 ? '点击添加账号，粘贴 otpauth:// 或迁移链接，扫描二维码，或手动输入 issuer、账号和 Base32 secret。' : '换一个 issuer 或账号关键词再试。'
+            this.activeOtpCount() === 0 ? '点击右下角加号，扫描二维码或手动输入 issuer、账号和 Base32 secret。' : '换一个 issuer 或账号关键词再试。'
           )
         } else {
           ForEach(this.visibleAccounts(), (account: OtpDisplayAccount) => {
@@ -2628,80 +2819,12 @@ struct Index {
   private VaultPage() {
     Scroll() {
       Column() {
-        Row() {
-          Column() {
-            Text('账号')
-              .fontSize(30)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(APP_TEXT)
-            Text(this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '还没有账号分组' : `${this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length} 个账号分组`)
-              .fontSize(14)
-              .fontColor(APP_MUTED)
-              .margin({ top: 6 })
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          Button('新分组')
-            .height(42)
-            .backgroundColor(APP_BLUE)
-            .fontColor(Color.White)
-            .borderRadius(21)
-            .onClick(() => this.openGroupForm())
-          Button('新账号')
-            .height(42)
-            .backgroundColor('#ECFDF5')
-            .fontColor(APP_GREEN)
-            .borderRadius(21)
-            .margin({ left: 8 })
-            .onClick(() => this.openLoginForm())
-        }
-        .width('100%')
-        .margin({ bottom: 16 })
-
-        TextInput({ text: this.vaultSearchQuery, placeholder: '搜索分组或账号' })
-          .height(52)
-          .backgroundColor(CARD_BACKGROUND)
-          .borderRadius(26)
-          .border({ width: 1, color: APP_BORDER })
-          .margin({ bottom: 16 })
-          .onChange((value: string) => {
-            this.vaultSearchQuery = value;
-          })
-
-        if (this.visibleGroups().length === 0) {
-          this.EmptyState(
-            this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '还没有账号分组' : '没有匹配分组',
-            this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '点击右上角新分组，创建 Apple ID、Google、GitHub 等分组。' : '换一个分组名称、账号或用户名再试。'
-          )
+        if (this.selectedGroup() === undefined) {
+          this.VaultGroupsPage()
         } else {
-          Row() {
-            ForEach(this.visibleGroups(), (group: VaultGroup) => {
-              Button(group.name)
-                .height(36)
-                .backgroundColor(this.selectedVaultGroupId === group.id ? APP_BLUE : '#F3F4F6')
-                .fontColor(this.selectedVaultGroupId === group.id ? Color.White : APP_TEXT)
-                .borderRadius(18)
-                .margin({ right: 8 })
-                .onClick(() => {
-                  this.selectedVaultGroupId = group.id;
-                })
-            }, (group: VaultGroup) => group.id)
-          }
-          .margin({ top: 16, bottom: 12 })
-          .width('100%')
-
-          ForEach(this.visibleGroups().filter((group: VaultGroup): boolean => group.id === this.selectedVaultGroupId), (group: VaultGroup) => {
-            this.GroupHeader(group)
-            this.GroupUrlsSection(group)
+          ForEach(this.vaultGroups.filter((group: VaultGroup): boolean => group.id === this.selectedVaultGroupId), (group: VaultGroup) => {
+            this.VaultGroupDetailPage(group)
           }, (group: VaultGroup) => group.id)
-
-          if (this.visibleLogins(this.selectedVaultGroupId).length === 0) {
-            this.EmptyState('当前分组没有账号', '点击新账号添加登录信息。')
-          } else {
-            ForEach(this.visibleLogins(this.selectedVaultGroupId), (login: VaultLogin) => {
-              this.LoginCard(login)
-            }, (login: VaultLogin) => login.id)
-          }
         }
       }
       .padding({ left: 22, right: 22, top: 24, bottom: 24 })
@@ -2717,56 +2840,197 @@ struct Index {
   }
 
   @Builder
-  private GroupHeader(group: VaultGroup) {
+  private VaultGroupsPage() {
+    Column() {
+      Column() {
+        Text('账号')
+          .fontSize(30)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+        Text(this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '还没有账号分组' : `${this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length} 个账号分组`)
+          .fontSize(14)
+          .fontColor(APP_MUTED)
+          .margin({ top: 6 })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .margin({ bottom: 16 })
+
+      TextInput({ text: this.vaultSearchQuery, placeholder: '搜索分组或账号' })
+        .height(52)
+        .backgroundColor(CARD_BACKGROUND)
+        .borderRadius(26)
+        .border({ width: 1, color: APP_BORDER })
+        .margin({ bottom: 16 })
+        .onChange((value: string) => {
+          this.vaultSearchQuery = value;
+        })
+
+      if (this.visibleGroups().length === 0) {
+        this.EmptyState(
+          this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '还没有账号分组' : '没有匹配分组',
+          this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '点击右下角加号，创建 Apple ID、Google、GitHub 等分组。' : '换一个分组名称、账号或用户名再试。'
+        )
+      } else {
+        ForEach(this.visibleGroups(), (group: VaultGroup) => {
+          this.VaultGroupCard(group)
+        }, (group: VaultGroup) => group.id)
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+  }
+
+  @Builder
+  private VaultGroupCard(group: VaultGroup) {
     Row() {
+      Text(this.avatarLabel(group.name))
+        .fontSize(17)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(APP_BLUE)
+        .textAlign(TextAlign.Center)
+        .width(46)
+        .height(46)
+        .backgroundColor('#EFF6FF')
+        .borderRadius(23)
+        .margin({ right: 14 })
       Column() {
         Text(group.name)
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
-        Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.visibleLogins(group.id).length} 个账号`)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.activeLogins(group.id).length} 个账号 · ${this.groupOtpCount(group.id)} 个 2FA`)
           .fontSize(13)
           .fontColor(APP_MUTED)
           .margin({ top: 4 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
-      Button('添加网站')
-        .height(34)
-        .backgroundColor('#EFF6FF')
-        .fontColor(APP_BLUE)
-        .borderRadius(17)
-        .onClick(() => this.openUrlForm(group))
-      Button('编辑')
-        .height(34)
-        .backgroundColor('#F3F4F6')
-        .fontColor(APP_TEXT)
-        .borderRadius(17)
-        .margin({ left: 8 })
-        .onClick(() => this.openGroupForm(group))
       Button('删除')
-        .height(34)
+        .height(36)
         .backgroundColor('#FEF2F2')
         .fontColor(APP_RED)
-        .borderRadius(17)
-        .margin({ left: 8 })
+        .borderRadius(18)
         .onClick(() => this.requestDeleteGroup(group))
     }
-    .padding(14)
-    .margin({ bottom: 12 })
+    .padding(16)
+    .margin({ bottom: 14 })
     .backgroundColor(CARD_BACKGROUND)
     .borderRadius(8)
     .border({ width: 1, color: APP_BORDER })
+    .width('100%')
+    .onClick(() => {
+      this.selectedVaultGroupId = group.id;
+      this.vaultSearchQuery = '';
+      this.showAddMenu = false;
+    })
+  }
+
+  @Builder
+  private VaultGroupDetailPage(group: VaultGroup) {
+    Column() {
+      Row() {
+        Button('‹')
+          .width(44)
+          .height(44)
+          .fontSize(28)
+          .fontColor(APP_TEXT)
+          .backgroundColor(Color.Transparent)
+          .borderRadius(22)
+          .onClick(() => {
+            this.selectedVaultGroupId = '';
+            this.vaultSearchQuery = '';
+            this.showAddMenu = false;
+          })
+        Column() {
+          Text(group.name)
+            .fontSize(26)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+          Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.activeLogins(group.id).length} 个账号`)
+            .fontSize(14)
+            .fontColor(APP_MUTED)
+            .margin({ top: 4 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        Button('删除')
+          .height(36)
+          .backgroundColor('#FEF2F2')
+          .fontColor(APP_RED)
+          .borderRadius(18)
+          .onClick(() => this.requestDeleteGroup(group))
+      }
+      .width('100%')
+      .margin({ bottom: 16 })
+
+      this.GroupUrlsSection(group)
+
+      Column() {
+        Row() {
+          Text('账号密码')
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+            .layoutWeight(1)
+          Button('添加账号')
+            .height(34)
+            .backgroundColor('#EFF6FF')
+            .fontColor(APP_BLUE)
+            .borderRadius(17)
+            .onClick(() => this.openLoginForm())
+        }
+        .width('100%')
+
+        TextInput({ text: this.vaultSearchQuery, placeholder: '搜索账号、用户名或备注' })
+          .height(52)
+          .backgroundColor(CARD_BACKGROUND)
+          .borderRadius(26)
+          .border({ width: 1, color: APP_BORDER })
+          .margin({ top: 12, bottom: 14 })
+          .onChange((value: string) => {
+            this.vaultSearchQuery = value;
+          })
+
+        if (this.visibleLogins(group.id).length === 0) {
+          this.EmptyState(
+            this.activeLogins(group.id).length === 0 ? '暂无账号' : '没有匹配账号',
+            this.activeLogins(group.id).length === 0 ? '添加账号密码后，可以直接扫码或选择已有 2FA 进行关联。' : '换一个关键词再试。'
+          )
+        } else {
+          ForEach(this.visibleLogins(group.id), (login: VaultLogin) => {
+            this.LoginCard(login)
+          }, (login: VaultLogin) => `${login.id}-${login.linkedOtpAccountId}-${login.updatedAtEpochSeconds}`)
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+    }
+    .alignItems(HorizontalAlign.Start)
     .width('100%')
   }
 
   @Builder
   private GroupUrlsSection(group: VaultGroup) {
     Column() {
-      Text('网站')
-        .fontSize(16)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(APP_TEXT)
+      Row() {
+        Text('网站')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .layoutWeight(1)
+        Button('添加网站')
+          .height(34)
+          .backgroundColor('#EFF6FF')
+          .fontColor(APP_BLUE)
+          .borderRadius(17)
+          .onClick(() => this.openUrlForm(group))
+      }
+      .width('100%')
       if (this.visibleUrls(group.id).length === 0) {
         Text('还没有网站地址。')
           .fontSize(13)
@@ -2813,53 +3077,61 @@ struct Index {
       Row() {
         Column() {
           Text(login.title)
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
+            .fontSize(17)
+            .fontWeight(FontWeight.Medium)
             .fontColor(APP_TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(login.username.length === 0 ? '未填写用户名' : login.username)
             .fontSize(13)
             .fontColor(APP_MUTED)
             .margin({ top: 4 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
-        Button('编辑')
+        Button('⋮')
+          .width(42)
           .height(34)
-          .backgroundColor('#F3F4F6')
-          .fontColor(APP_TEXT)
+          .fontSize(22)
+          .backgroundColor(Color.Transparent)
+          .fontColor(APP_MUTED)
           .borderRadius(17)
-          .onClick(() => this.openLoginForm(login))
-        Button('删除')
-          .height(34)
-          .backgroundColor('#FEF2F2')
-          .fontColor(APP_RED)
-          .borderRadius(17)
-          .margin({ left: 8 })
-          .onClick(() => this.moveLoginToTrash(login))
+          .bindMenu([
+            {
+              value: '查看',
+              action: () => {
+                this.viewingLoginId = login.id;
+                this.viewingLoginPasswordVisible = false;
+              },
+            },
+            {
+              value: '编辑',
+              action: () => this.openLoginForm(login),
+            },
+            {
+              value: '删除',
+              action: () => this.requestDeleteLogin(login),
+            },
+          ])
       }
       Row() {
-        Button('复制用户名')
-          .height(34)
-          .backgroundColor('#EFF6FF')
-          .fontColor(APP_BLUE)
-          .borderRadius(17)
-          .onClick(() => this.copySensitiveText(login.username, '用户名'))
         Button('复制密码')
-          .height(34)
-          .backgroundColor('#ECFDF5')
-          .fontColor(APP_GREEN)
-          .borderRadius(17)
-          .margin({ left: 8 })
+          .height(30)
+          .backgroundColor(Color.Transparent)
+          .fontColor(APP_BLUE)
+          .borderRadius(15)
           .onClick(() => this.copySensitiveText(login.password, '密码'))
         if (login.linkedOtpAccountId.length > 0) {
           Button('复制验证码')
-            .height(34)
-            .backgroundColor('#FEF3C7')
-            .fontColor(APP_AMBER)
-            .borderRadius(17)
-            .margin({ left: 8 })
+            .height(30)
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_GREEN)
+            .borderRadius(15)
+            .margin({ left: 16 })
             .onClick(() => {
-              const account = this.accounts.find((item: OtpDisplayAccount): boolean => item.id === login.linkedOtpAccountId);
+              const account = this.linkedOtpAccount(login);
               if (account !== undefined) {
                 this.copyCode(account);
               }
@@ -2868,15 +3140,34 @@ struct Index {
       }
       .margin({ top: 12 })
       .width('100%')
+      if (login.linkedOtpAccountId.length === 0) {
+        Text('未关联 2FA')
+          .fontSize(12)
+          .fontColor(APP_AMBER)
+          .margin({ top: 4 })
+          .width('100%')
+      } else {
+        Text(`2FA：${this.linkedOtpAccount(login)?.issuer ?? '未知服务'} / ${this.linkedOtpAccount(login)?.accountName ?? '未知账号'}`)
+          .fontSize(12)
+          .fontColor(APP_MUTED)
+          .margin({ top: 4 })
+          .width('100%')
+          .textAlign(TextAlign.Start)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
       if (login.notes.length > 0) {
         Text(login.notes)
           .fontSize(13)
           .fontColor(APP_MUTED)
           .margin({ top: 10 })
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
     }
-    .padding(18)
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: 16, right: 10, top: 16, bottom: 16 })
     .backgroundColor(CARD_BACKGROUND)
     .borderRadius(8)
     .border({ width: 1, color: APP_BORDER })
@@ -2888,19 +3179,23 @@ struct Index {
   private SettingsPage() {
     Scroll() {
       Column() {
-        Text('设置')
-          .fontSize(30)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(APP_TEXT)
-          .width('100%')
-        Text('备份、恢复和回收站')
-          .fontSize(14)
-          .fontColor(APP_MUTED)
-          .margin({ top: 6 })
-          .width('100%')
-        this.BackupCard()
-        this.WebDavCard()
-        this.TrashCard()
+        if (this.showTrashPage) {
+          this.TrashPage()
+        } else {
+          Text('设置')
+            .fontSize(30)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+            .width('100%')
+          Text('备份、恢复和回收站')
+            .fontSize(14)
+            .fontColor(APP_MUTED)
+            .margin({ top: 6 })
+            .width('100%')
+          this.BackupCard()
+          this.WebDavCard()
+          this.TrashCard()
+        }
       }
       .padding({ left: 22, right: 22, top: 24, bottom: 24 })
       .width('100%')
@@ -3071,7 +3366,7 @@ struct Index {
         .fontColor(APP_TEXT)
         .borderRadius(19)
         .margin({ top: 14 })
-        .onClick(() => this.showTrashDialog = true)
+        .onClick(() => this.showTrashPage = true)
     }
     .alignItems(HorizontalAlign.Start)
     .padding(18)
@@ -3083,65 +3378,48 @@ struct Index {
   }
 
   @Builder
-  private TrashDialog() {
-    Stack() {
-      this.ModalScrim()
-      Column() {
-        Row() {
+  private TrashPage() {
+    Column() {
+      Row() {
+        Button('‹')
+          .width(44)
+          .height(44)
+          .fontSize(28)
+          .fontColor(APP_TEXT)
+          .backgroundColor(Color.Transparent)
+          .borderRadius(22)
+          .onClick(() => this.showTrashPage = false)
+        Column() {
           Text('回收站')
-            .fontSize(22)
+            .fontSize(30)
             .fontWeight(FontWeight.Bold)
             .fontColor(APP_TEXT)
-            .layoutWeight(1)
-          Button('关闭')
-            .height(34)
-            .backgroundColor('#F3F4F6')
-            .fontColor(APP_TEXT)
-            .borderRadius(17)
-            .onClick(() => this.showTrashDialog = false)
+          Text('已删除内容默认保留 30 天。')
+            .fontSize(14)
+            .fontColor(APP_MUTED)
+            .margin({ top: 4 })
         }
-        .width('100%')
-
-        Text('已删除内容默认保留 30 天。')
-          .fontSize(13)
-          .fontColor(APP_MUTED)
-          .margin({ top: 8 })
-          .width('100%')
-
-        Scroll() {
-          Column() {
-            ForEach(this.deletedAccounts(), (account: OtpDisplayAccount) => {
-              this.TrashOtpRow(account)
-            }, (account: OtpDisplayAccount) => account.id)
-            ForEach(this.deletedGroups(), (group: VaultGroup) => {
-              this.TrashGroupRow(group)
-            }, (group: VaultGroup) => group.id)
-            ForEach(this.deletedLogins(), (login: VaultLogin) => {
-              this.TrashLoginRow(login)
-            }, (login: VaultLogin) => login.id)
-            if (this.deletedAccounts().length === 0 && this.deletedGroups().length === 0 && this.deletedLogins().length === 0) {
-              Text('回收站为空。')
-                .fontSize(14)
-                .fontColor(APP_MUTED)
-                .margin({ top: 16 })
-                .width('100%')
-            }
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-        }
-        .height(420)
-        .margin({ top: 10 })
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
       }
-      .padding(20)
-      .backgroundColor(CARD_BACKGROUND)
-      .borderRadius(12)
-      .margin({ left: 22, right: 22 })
-      .width('90%')
+      .width('100%')
+      .margin({ bottom: 16 })
+
+      ForEach(this.deletedAccounts(), (account: OtpDisplayAccount) => {
+        this.TrashOtpRow(account)
+      }, (account: OtpDisplayAccount) => account.id)
+      ForEach(this.deletedGroups(), (group: VaultGroup) => {
+        this.TrashGroupRow(group)
+      }, (group: VaultGroup) => group.id)
+      ForEach(this.deletedLogins(), (login: VaultLogin) => {
+        this.TrashLoginRow(login)
+      }, (login: VaultLogin) => login.id)
+      if (this.deletedAccounts().length === 0 && this.deletedGroups().length === 0 && this.deletedLogins().length === 0) {
+        this.EmptyState('回收站为空', '删除账号后可在这里恢复或彻底删除。')
+      }
     }
+    .alignItems(HorizontalAlign.Start)
     .width('100%')
-    .height('100%')
   }
 
   @Builder
@@ -3206,7 +3484,7 @@ struct Index {
         .backgroundColor('#ECFDF5')
         .fontColor(APP_GREEN)
         .borderRadius(16)
-        .onClick(() => this.restoreLogin(login))
+        .onClick(() => this.requestRestoreLogin(login))
       Button('彻底删除')
         .height(32)
         .backgroundColor('#FEF2F2')
@@ -3474,10 +3752,36 @@ struct Index {
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.loginPassword = value)
-        TextInput({ text: this.loginOtpId, placeholder: '关联 2FA ID，可留空' })
-          .height(44)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.loginOtpId = value)
+        Column() {
+          Text('关联已有 2FA（单选）')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+            .width('100%')
+          if (this.availableOtpAccountsForLogin(this.editingLoginId).length === 0) {
+            Text('没有可关联的验证码。未关联或当前账号已关联的验证码会显示在这里。')
+              .fontSize(13)
+              .fontColor(APP_MUTED)
+              .margin({ top: 8 })
+              .width('100%')
+          } else {
+            ForEach(this.availableOtpAccountsForLogin(this.editingLoginId), (account: OtpDisplayAccount) => {
+              Button(`${account.issuer} / ${account.accountName}`)
+                .height(38)
+                .width('100%')
+                .backgroundColor(this.loginOtpId === account.id ? '#ECFDF5' : '#F3F4F6')
+                .fontColor(this.loginOtpId === account.id ? APP_GREEN : APP_TEXT)
+                .borderRadius(19)
+                .margin({ top: 8 })
+                .onClick(() => {
+                  this.loginOtpId = this.loginOtpId === account.id ? '' : account.id;
+                })
+            }, (account: OtpDisplayAccount) => account.id)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .margin({ top: 12 })
+        .width('100%')
         TextArea({ text: this.loginNotes, placeholder: '备注' })
           .height(88)
           .margin({ top: 10 })
@@ -3542,6 +3846,305 @@ struct Index {
         () => this.pendingDeleteGroupId = '',
       )
     }, (group: VaultGroup) => group.id)
+  }
+
+  @Builder
+  private DeleteLoginOverlay() {
+    ForEach(this.vaultLogins.filter((login: VaultLogin): boolean => login.id === this.pendingDeleteLoginId), (login: VaultLogin) => {
+      this.ConfirmOverlay(
+        '删除账号',
+        `确认将“${login.title}”移入回收站？密码不会在这里明文展示，30 天内可以恢复。`,
+        '删除',
+        () => this.confirmDeleteLogin(login),
+        () => this.pendingDeleteLoginId = '',
+      )
+    }, (login: VaultLogin) => login.id)
+  }
+
+  @Builder
+  private RestoreLoginWithGroupOverlay() {
+    ForEach(this.vaultLogins.filter((login: VaultLogin): boolean => login.id === this.pendingRestoreLoginId), (login: VaultLogin) => {
+      Stack() {
+        this.ModalScrim()
+        Column() {
+          Text('恢复账号')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+          Text(`该账号所属分组“${this.groupForLogin(login)?.name ?? '未知分组'}”已删除。是否同步恢复分组？`)
+            .fontSize(14)
+            .fontColor(APP_MUTED)
+            .margin({ top: 8 })
+          Row() {
+            Button('取消')
+              .height(40)
+              .layoutWeight(1)
+              .backgroundColor('#F3F4F6')
+              .fontColor(APP_TEXT)
+              .onClick(() => this.pendingRestoreLoginId = '')
+            Button('恢复账号和分组')
+              .height(40)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor(APP_GREEN)
+              .fontColor(Color.White)
+              .onClick(() => this.restoreLogin(login, true))
+          }
+          .margin({ top: 18 })
+        }
+        .padding(20)
+        .backgroundColor(CARD_BACKGROUND)
+        .borderRadius(12)
+        .margin({ left: 24, right: 24 })
+        .width('86%')
+      }
+      .width('100%')
+      .height('100%')
+    }, (login: VaultLogin) => login.id)
+  }
+
+  @Builder
+  private LinkOtpToLoginOverlay() {
+    ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === this.linkingAccountId), (account: OtpDisplayAccount) => {
+      Stack() {
+        this.ModalScrim()
+        Column() {
+          Text('关联到账号')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+          Text(`${account.issuer} / ${account.accountName}`)
+            .fontSize(14)
+            .fontColor(APP_MUTED)
+            .margin({ top: 8 })
+            .width('100%')
+          if (this.linkableLoginsForAccount(account.id).length === 0) {
+            Text('没有可关联的账号。请先在账号页创建账号，或取消其他账号的验证码关联。')
+              .fontSize(14)
+              .fontColor(APP_MUTED)
+              .margin({ top: 16 })
+              .width('100%')
+          } else {
+            ForEach(this.linkableLoginsForAccount(account.id), (login: VaultLogin) => {
+              Row() {
+                Column() {
+                  Text(login.title)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(APP_TEXT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(`${this.groupForLogin(login)?.name ?? '账号'} · ${login.username}`)
+                    .fontSize(12)
+                    .fontColor(APP_MUTED)
+                    .margin({ top: 3 })
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+              }
+                .padding(12)
+                .width('100%')
+                .backgroundColor('#F3F4F6')
+                .borderRadius(8)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ top: 10 })
+                .onClick(() => this.linkOtpToLogin(account, login))
+            }, (login: VaultLogin) => login.id)
+          }
+          Button('关闭')
+            .height(40)
+            .width('100%')
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_MUTED)
+            .margin({ top: 14 })
+            .onClick(() => this.linkingAccountId = '')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .padding(20)
+        .backgroundColor(CARD_BACKGROUND)
+        .borderRadius(12)
+        .margin({ left: 24, right: 24 })
+        .width('86%')
+      }
+      .width('100%')
+      .height('100%')
+    }, (account: OtpDisplayAccount) => account.id)
+  }
+
+  @Builder
+  private ViewLoginOverlay() {
+    ForEach(this.vaultLogins.filter((login: VaultLogin): boolean => login.id === this.viewingLoginId), (login: VaultLogin) => {
+      Stack() {
+        this.ModalScrim()
+        Column() {
+          Text('查看账号')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+            .width('100%')
+
+          Column() {
+            Text('账号名称')
+              .fontSize(12)
+              .fontColor(APP_MUTED)
+            Text(login.title)
+              .fontSize(16)
+              .fontColor(APP_TEXT)
+              .margin({ top: 4 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .padding(12)
+          .margin({ top: 14 })
+          .backgroundColor('#F9FAFB')
+          .borderRadius(8)
+          .border({ width: 1, color: APP_BORDER })
+          .width('100%')
+
+          Column() {
+            Text('用户名')
+              .fontSize(12)
+              .fontColor(APP_MUTED)
+            Text(login.username.length === 0 ? '未填写用户名' : login.username)
+              .fontSize(16)
+              .fontColor(APP_TEXT)
+              .margin({ top: 4 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .padding(12)
+          .margin({ top: 10 })
+          .backgroundColor('#F9FAFB')
+          .borderRadius(8)
+          .border({ width: 1, color: APP_BORDER })
+          .width('100%')
+
+          Row() {
+            Column() {
+              Text('密码')
+                .fontSize(12)
+                .fontColor(APP_MUTED)
+              Text(this.viewingLoginPasswordVisible ? login.password : '********')
+                .fontSize(16)
+                .fontColor(APP_TEXT)
+                .margin({ top: 4 })
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            Button(this.viewingLoginPasswordVisible ? '隐藏' : '显示')
+              .height(34)
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .borderRadius(17)
+              .onClick(() => this.viewingLoginPasswordVisible = !this.viewingLoginPasswordVisible)
+          }
+          .padding(12)
+          .margin({ top: 10 })
+          .backgroundColor('#F9FAFB')
+          .borderRadius(8)
+          .border({ width: 1, color: APP_BORDER })
+          .width('100%')
+
+          if (login.linkedOtpAccountId.length > 0) {
+            Text('关联 2FA')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(APP_TEXT)
+              .margin({ top: 14 })
+              .width('100%')
+            ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === login.linkedOtpAccountId), (account: OtpDisplayAccount) => {
+              Row() {
+                Column() {
+                  Text(`${account.issuer} / ${account.accountName}`)
+                    .fontSize(13)
+                    .fontColor(APP_MUTED)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(this.displayOtp(account))
+                    .fontSize(24)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(APP_BLUE)
+                    .letterSpacing(1)
+                    .margin({ top: 4 })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                if (account.type === OtpType.HOTP) {
+                  Text('HOTP')
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(APP_AMBER)
+                } else {
+                  Stack() {
+                    Progress({
+                      value: secondsRemaining(account, this.currentEpochSeconds),
+                      total: account.periodSeconds,
+                      type: ProgressType.Ring,
+                    })
+                      .width(42)
+                      .height(42)
+                      .color(secondsRemaining(account, this.currentEpochSeconds) <= 7 ? APP_AMBER : secondsRemaining(account, this.currentEpochSeconds) <= 12 ? APP_GREEN : APP_BLUE)
+                      .backgroundColor('#E5E7EB')
+                    Text(`${secondsRemaining(account, this.currentEpochSeconds)}`)
+                      .fontSize(11)
+                      .fontColor(APP_TEXT)
+                      .fontWeight(FontWeight.Bold)
+                  }
+                }
+              }
+              .alignItems(VerticalAlign.Center)
+              .padding(12)
+              .margin({ top: 8 })
+              .backgroundColor('#F9FAFB')
+              .borderRadius(8)
+              .border({ width: 1, color: APP_BORDER })
+              .width('100%')
+            }, (account: OtpDisplayAccount) => account.id)
+          }
+
+          if (login.notes.length > 0) {
+            Column() {
+              Text('备注')
+                .fontSize(12)
+                .fontColor(APP_MUTED)
+              Text(login.notes)
+                .fontSize(15)
+                .fontColor(APP_TEXT)
+                .margin({ top: 4 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .padding(12)
+            .margin({ top: 10 })
+            .backgroundColor('#F9FAFB')
+            .borderRadius(8)
+            .border({ width: 1, color: APP_BORDER })
+            .width('100%')
+          }
+
+          Button('完成')
+            .height(42)
+            .width('100%')
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .borderRadius(21)
+            .margin({ top: 18 })
+            .onClick(() => {
+              this.viewingLoginId = '';
+              this.viewingLoginPasswordVisible = false;
+            })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .padding(20)
+        .backgroundColor(CARD_BACKGROUND)
+        .borderRadius(12)
+        .margin({ left: 24, right: 24 })
+        .width('88%')
+      }
+      .width('100%')
+      .height('100%')
+    }, (login: VaultLogin) => login.id)
   }
 
   @Builder
@@ -3919,7 +4522,7 @@ struct Index {
   }
 
   @Builder
-  private ConfirmOverlay(title: string, message: string, confirmText: string, onConfirm: () => void, onCancel: () => void) {
+  private ConfirmOverlay(title: string, message: string, confirmText: string, onConfirm: () => void, onCancel: () => void, confirmColor: string = APP_RED) {
     Stack() {
       this.ModalScrim()
       Column() {
@@ -3942,7 +4545,7 @@ struct Index {
             .height(40)
             .layoutWeight(1)
             .margin({ left: 12 })
-            .backgroundColor(APP_RED)
+            .backgroundColor(confirmColor)
             .fontColor(Color.White)
             .onClick(onConfirm)
         }
@@ -3965,6 +4568,7 @@ struct Index {
       .height('100%')
       .backgroundColor('#66000000')
       .onClick(() => {
+        this.showAddMenu = false;
         this.showAccountForm = false;
         this.showGroupForm = false;
         this.showUrlForm = false;
@@ -3975,12 +4579,141 @@ struct Index {
         this.pendingDuplicateId = '';
         this.pendingDeleteAccountId = '';
         this.pendingDeleteGroupId = '';
+        this.pendingDeleteLoginId = '';
+        this.pendingRestoreLoginId = '';
+        this.linkingAccountId = '';
+        this.viewingLoginId = '';
+        this.viewingLoginPasswordVisible = false;
         this.showQrAccountId = '';
       })
   }
 
+  @Builder
+  private FloatingAddButton() {
+    if (this.isUnlocked && (this.selectedTab === HomeTab.Codes || this.selectedTab === HomeTab.Accounts)) {
+      Column() {
+        if (this.showAddMenu) {
+          Column() {
+            if (this.selectedTab === HomeTab.Codes) {
+              Button('扫码添加')
+                .height(40)
+                .width(132)
+                .backgroundColor(CARD_BACKGROUND)
+                .fontColor(APP_TEXT)
+                .borderRadius(20)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ bottom: 8 })
+                .onClick(() => this.startCameraScan())
+              Button('手动添加')
+                .height(40)
+                .width(132)
+                .backgroundColor(CARD_BACKGROUND)
+                .fontColor(APP_TEXT)
+                .borderRadius(20)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ bottom: 10 })
+                .onClick(() => this.openAddForm())
+            } else if (this.selectedGroup() === undefined) {
+              Button('新建分组')
+                .height(40)
+                .width(132)
+                .backgroundColor(CARD_BACKGROUND)
+                .fontColor(APP_TEXT)
+                .borderRadius(20)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ bottom: 10 })
+                .onClick(() => this.openGroupForm())
+            } else {
+              Button('添加网站')
+                .height(40)
+                .width(132)
+                .backgroundColor(CARD_BACKGROUND)
+                .fontColor(APP_TEXT)
+                .borderRadius(20)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ bottom: 8 })
+                .onClick(() => {
+                  const group = this.selectedGroup();
+                  if (group !== undefined) {
+                    this.openUrlForm(group);
+                  }
+                })
+              Button('添加账号')
+                .height(40)
+                .width(132)
+                .backgroundColor(CARD_BACKGROUND)
+                .fontColor(APP_TEXT)
+                .borderRadius(20)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ bottom: 10 })
+                .onClick(() => this.openLoginForm())
+            }
+          }
+          .alignItems(HorizontalAlign.End)
+        }
+        Button(this.showAddMenu ? '×' : '+')
+          .width(56)
+          .height(56)
+          .fontSize(30)
+          .fontColor(Color.White)
+          .backgroundColor(APP_BLUE)
+          .borderRadius(28)
+          .onClick(() => {
+            this.showAddMenu = !this.showAddMenu;
+          })
+      }
+      .alignItems(HorizontalAlign.End)
+      .margin({ right: 22, bottom: 88 })
+      .zIndex(10)
+    }
+  }
+
+  onBackPress(): boolean {
+    if (this.showAddMenu || this.activeAccountMenuId.length > 0 || this.activeLoginMenuId.length > 0) {
+      this.showAddMenu = false;
+      this.activeAccountMenuId = '';
+      this.activeLoginMenuId = '';
+      return true;
+    }
+    if (this.showAccountForm || this.showGroupForm || this.showUrlForm || this.showLoginForm ||
+      this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showConflictDialog ||
+      this.showQrAccountId.length > 0 || this.pendingDuplicateId.length > 0 ||
+      this.pendingDeleteAccountId.length > 0 || this.pendingDeleteGroupId.length > 0 ||
+      this.pendingDeleteLoginId.length > 0 || this.pendingRestoreLoginId.length > 0 ||
+      this.linkingAccountId.length > 0 || this.viewingLoginId.length > 0) {
+      this.showAccountForm = false;
+      this.showGroupForm = false;
+      this.showUrlForm = false;
+      this.showLoginForm = false;
+      this.showBackupDialog = false;
+      this.showTrashDialog = false;
+      this.showWebDavDialog = false;
+      this.showConflictDialog = false;
+      this.showQrAccountId = '';
+      this.pendingDuplicateId = '';
+      this.pendingDeleteAccountId = '';
+      this.pendingDeleteGroupId = '';
+      this.pendingDeleteLoginId = '';
+      this.pendingRestoreLoginId = '';
+      this.linkingAccountId = '';
+      this.viewingLoginId = '';
+      this.viewingLoginPasswordVisible = false;
+      return true;
+    }
+    if (this.selectedTab === HomeTab.Settings && this.showTrashPage) {
+      this.showTrashPage = false;
+      return true;
+    }
+    if (this.selectedTab === HomeTab.Accounts && this.selectedVaultGroupId.length > 0) {
+      this.selectedVaultGroupId = '';
+      this.vaultSearchQuery = '';
+      return true;
+    }
+    return false;
+  }
+
   build() {
-    Stack() {
+    Stack({ alignContent: Alignment.BottomEnd }) {
       Column() {
         if (this.selectedTab === HomeTab.Accounts) {
           this.VaultPage()
@@ -4004,6 +4737,8 @@ struct Index {
       .height('100%')
       .justifyContent(FlexAlign.Start)
       .backgroundColor(APP_BACKGROUND)
+
+      this.FloatingAddButton()
 
       if (!this.isUnlocked) {
         this.UnlockOverlay()
@@ -4029,11 +4764,20 @@ struct Index {
       if (this.pendingDeleteGroupId.length > 0) {
         this.DeleteGroupOverlay()
       }
+      if (this.pendingDeleteLoginId.length > 0) {
+        this.DeleteLoginOverlay()
+      }
+      if (this.pendingRestoreLoginId.length > 0) {
+        this.RestoreLoginWithGroupOverlay()
+      }
+      if (this.linkingAccountId.length > 0) {
+        this.LinkOtpToLoginOverlay()
+      }
+      if (this.viewingLoginId.length > 0) {
+        this.ViewLoginOverlay()
+      }
       if (this.showBackupDialog) {
         this.BackupDialog()
-      }
-      if (this.showTrashDialog) {
-        this.TrashDialog()
       }
       if (this.showWebDavDialog) {
         this.WebDavDialog()
