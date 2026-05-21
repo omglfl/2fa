@@ -325,6 +325,37 @@ struct Index {
     this.saveAll();
   }
 
+  private reorderVisibleAccounts(from: number, to: number): void {
+    const visible = this.visibleAccounts();
+    if (from < 0 || to < 0 || from >= visible.length || to >= visible.length || from === to) {
+      return;
+    }
+    const activeAccounts = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0);
+    const fromId = visible[from].id;
+    const toId = visible[to].id;
+    const fromIndex = activeAccounts.findIndex((account: OtpDisplayAccount): boolean => account.id === fromId);
+    const toIndex = activeAccounts.findIndex((account: OtpDisplayAccount): boolean => account.id === toId);
+    if (fromIndex < 0 || toIndex < 0) {
+      return;
+    }
+    const reordered = activeAccounts.slice();
+    const moved = reordered.splice(fromIndex, 1)[0];
+    reordered.splice(toIndex, 0, moved);
+    const now = this.now();
+    const reindexed = reordered.map((account: OtpDisplayAccount, index: number): OtpDisplayAccount => {
+      if (account.sortIndex === index) {
+        return account;
+      }
+      return this.copyAccount(account, { sortIndex: index, updatedAtEpochSeconds: now });
+    });
+    this.accounts = this.sortAccounts(this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+      const next = reindexed.find((item: OtpDisplayAccount): boolean => item.id === account.id);
+      return next === undefined ? account : next;
+    }));
+    this.enqueueSync('OTP_REORDER', '验证码排序已变更', 'OTP', '');
+    this.saveAll();
+  }
+
   private saveVault(nextGroups: VaultGroup[], nextLogins: VaultLogin[], nextUrls?: VaultGroupUrl[]): void {
     const resolvedNextUrls = nextUrls === undefined ? this.vaultUrls : nextUrls;
     const changedGroupIds = this.changedGroupIds(this.vaultGroups, nextGroups);
@@ -2752,66 +2783,77 @@ struct Index {
 
   @Builder
   private CodesPage() {
-    Scroll() {
-      Column() {
-        Row() {
-          Column() {
-            Text('2FA')
-              .fontSize(30)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(APP_TEXT)
-            Text(this.activeOtpCount() === 0 ? '还没有保存的验证码' : `${this.activeOtpCount()} 个验证码账号`)
-              .fontSize(14)
-              .fontColor(APP_MUTED)
-              .margin({ top: 6 })
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-
-          Text('2A')
-            .fontSize(16)
+    Column() {
+      Row() {
+        Column() {
+          Text('2FA')
+            .fontSize(30)
             .fontWeight(FontWeight.Bold)
-            .fontColor(APP_BLUE)
-            .textAlign(TextAlign.Center)
-            .width(44)
-            .height(44)
-            .backgroundColor(CARD_BACKGROUND)
-            .border({ width: 1, color: APP_BORDER })
-            .borderRadius(22)
+            .fontColor(APP_TEXT)
+          Text(this.activeOtpCount() === 0 ? '还没有保存的验证码' : `${this.activeOtpCount()} 个验证码账号`)
+            .fontSize(14)
+            .fontColor(APP_MUTED)
+            .margin({ top: 6 })
         }
-        .width('100%')
-        .margin({ bottom: 18 })
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
 
-        TextInput({ text: this.searchQuery, placeholder: '搜索账号或服务' })
-          .height(52)
+        Text('2A')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_BLUE)
+          .textAlign(TextAlign.Center)
+          .width(44)
+          .height(44)
           .backgroundColor(CARD_BACKGROUND)
-          .borderRadius(26)
           .border({ width: 1, color: APP_BORDER })
-          .margin({ bottom: 16 })
-          .onChange((value: string) => {
-            this.searchQuery = value;
-          })
-
-        if (this.visibleAccounts().length === 0) {
-          this.EmptyState(
-            this.activeOtpCount() === 0 ? '还没有验证码' : '没有匹配账号',
-            this.activeOtpCount() === 0 ? '点击右下角加号，扫描二维码或手动输入 issuer、账号和 Base32 secret。' : '换一个 issuer 或账号关键词再试。'
-          )
-        } else {
-          ForEach(this.visibleAccounts(), (account: OtpDisplayAccount) => {
-            this.CodeCard(account)
-          }, (account: OtpDisplayAccount) => account.id)
-        }
+          .borderRadius(22)
       }
-      .padding({ left: 22, right: 22, top: 24, bottom: 24 })
       .width('100%')
-      .constraintSize({ minHeight: '100%' })
-      .justifyContent(FlexAlign.Start)
-      .alignItems(HorizontalAlign.Start)
+      .margin({ bottom: 18 })
+
+      TextInput({ text: this.searchQuery, placeholder: '搜索账号或服务' })
+        .height(52)
+        .backgroundColor(CARD_BACKGROUND)
+        .borderRadius(26)
+        .border({ width: 1, color: APP_BORDER })
+        .margin({ bottom: 16 })
+        .onChange((value: string) => {
+          this.searchQuery = value;
+        })
+
+      if (this.visibleAccounts().length === 0) {
+        this.EmptyState(
+          this.activeOtpCount() === 0 ? '还没有验证码' : '没有匹配账号',
+          this.activeOtpCount() === 0 ? '点击右下角加号，扫描二维码或手动输入 issuer、账号和 Base32 secret。' : '换一个 issuer 或账号关键词再试。'
+        )
+      } else {
+        List({ space: 0 }) {
+          ForEach(this.visibleAccounts(), (account: OtpDisplayAccount) => {
+            ListItem() {
+              this.CodeCard(account)
+            }
+            .editable(EditMode.Movable)
+          }, (account: OtpDisplayAccount) => account.id)
+            .onMove((from: number, to: number): void => {
+              this.reorderVisibleAccounts(from, to);
+            }, {
+              onLongPress: (_: number): void => {
+                this.showAddMenu = false;
+              },
+            })
+        }
+        .editMode(true)
+        .layoutWeight(1)
+        .width('100%')
+      }
     }
+    .padding({ left: 22, right: 22, top: 24, bottom: 24 })
     .width('100%')
     .height('100%')
     .align(Alignment.TopStart)
+    .justifyContent(FlexAlign.Start)
+    .alignItems(HorizontalAlign.Start)
     .layoutWeight(1)
   }
 
