@@ -10,7 +10,7 @@ export function normalizeSecret(secret: string): string {
 export function decodeBase32(secret: string): number[] {
   const normalized = normalizeSecret(secret);
   if (normalized.length === 0) {
-    throw new Error('密钥不能为空。');
+    throw new Error('secret 不是合法的 Base32。');
   }
 
   const output: number[] = [];
@@ -19,7 +19,7 @@ export function decodeBase32(secret: string): number[] {
   for (let index = 0; index < normalized.length; index += 1) {
     const alphabetIndex = BASE32_ALPHABET.indexOf(normalized.charAt(index));
     if (alphabetIndex < 0) {
-      throw new Error(`密钥包含非法 Base32 字符：${normalized.charAt(index)}`);
+      throw new Error('secret 不是合法的 Base32。');
     }
     buffer = (buffer << 5) | alphabetIndex;
     bitsLeft += 5;
@@ -29,7 +29,7 @@ export function decodeBase32(secret: string): number[] {
     }
   }
   if (output.length === 0) {
-    throw new Error('密钥无效。');
+    throw new Error('secret 不是合法的 Base32。');
   }
   return output;
 }
@@ -58,21 +58,31 @@ export function formatOtpAuthUri(account: OtpDisplayAccount): string {
 export function parseOtpAuthUri(uriText: string): OtpDisplayAccount {
   const trimmed = uriText.trim();
   if (!trimmed.toLowerCase().startsWith('otpauth://')) {
-    throw new Error('只支持 otpauth:// 链接。');
+    throw new Error('只支持 otpauth:// URI。');
   }
 
   const withoutScheme = trimmed.substring('otpauth://'.length);
   const pathStart = withoutScheme.indexOf('/');
   const queryStart = withoutScheme.indexOf('?');
   if (pathStart < 0 || queryStart < 0 || queryStart <= pathStart + 1) {
-    throw new Error('otpauth 链接格式不完整。');
+    throw new Error('URI 格式不合法。');
   }
 
   const typeText = withoutScheme.substring(0, pathStart).toLowerCase();
-  const type = typeText === 'hotp' ? OtpType.HOTP : typeText === 'steam' ? OtpType.STEAM : OtpType.TOTP;
+  let type = OtpType.TOTP;
+  if (typeText === 'hotp') {
+    type = OtpType.HOTP;
+  } else if (typeText === 'steam') {
+    type = OtpType.STEAM;
+  } else if (typeText !== 'totp') {
+    throw new Error('当前只支持 TOTP、HOTP 和 Steam。');
+  }
   const label = decodeURIComponent(withoutScheme.substring(pathStart + 1, queryStart));
   const query = parseQuery(withoutScheme.substring(queryStart + 1));
   const secret = normalizeSecret(query.get('secret') ?? '');
+  if (secret.length === 0) {
+    throw new Error('URI 缺少 secret 参数。');
+  }
   decodeBase32(secret);
 
   const separatorIndex = label.indexOf(':');
@@ -81,8 +91,20 @@ export function parseOtpAuthUri(uriText: string): OtpDisplayAccount {
   const queryIssuer = query.get('issuer');
   const issuer = ((queryIssuer ?? labelIssuer) || labelAccount).trim();
   const accountName = labelAccount.trim();
-  if (issuer.length === 0 || accountName.length === 0) {
-    throw new Error('发行方和账号名称不能为空。');
+  if (issuer.length === 0) {
+    throw new Error('缺少 issuer。');
+  }
+  if (accountName.length === 0) {
+    throw new Error('缺少账号 label。');
+  }
+  if (type === OtpType.HOTP && !query.has('counter')) {
+    throw new Error('HOTP URI 缺少 counter 参数。');
+  }
+  if (type === OtpType.HOTP) {
+    const counterValue = Number.parseInt(query.get('counter') ?? '', 10);
+    if (!Number.isFinite(counterValue) || counterValue < 0) {
+      throw new Error('HOTP counter 必须是非负整数。');
+    }
   }
 
   return createOtpAccount({
@@ -167,13 +189,16 @@ function parseQuery(rawQuery: string): Map<string, string> {
 
 function parseAlgorithm(value: string | undefined): OtpAlgorithm {
   const normalized = (value ?? 'SHA1').trim().toUpperCase();
+  if (normalized === OtpAlgorithm.SHA1) {
+    return OtpAlgorithm.SHA1;
+  }
   if (normalized === OtpAlgorithm.SHA256) {
     return OtpAlgorithm.SHA256;
   }
   if (normalized === OtpAlgorithm.SHA512) {
     return OtpAlgorithm.SHA512;
   }
-  return OtpAlgorithm.SHA1;
+  throw new Error('只支持 SHA1、SHA256、SHA512。');
 }
 
 function parseNumber(value: string | undefined, fallback: number): number {
@@ -196,31 +221,35 @@ function validateAccountFields(
   counter: number,
 ): void {
   if (issuer.trim().length === 0) {
-    throw new Error('发行方不能为空。');
+    throw new Error('缺少 issuer。');
   }
   if (accountName.trim().length === 0) {
-    throw new Error('账号不能为空。');
+    throw new Error('缺少账号 label。');
   }
   if (type === OtpType.STEAM) {
     if (digits !== 5) {
-      throw new Error('Steam 验证码必须是 5 位。');
+      throw new Error('TOTP/HOTP 位数只支持 6、7、8；Steam 只支持 5。');
     }
-  } else if (digits < 6 || digits > 8) {
-    throw new Error('验证码位数必须是 6 到 8 位。');
+  } else if (!Number.isFinite(digits) || digits < 6 || digits > 8) {
+    throw new Error('TOTP/HOTP 位数只支持 6、7、8；Steam 只支持 5。');
   }
-  if (periodSeconds < 10) {
-    throw new Error('刷新周期不能小于 10 秒。');
+  if (!Number.isFinite(periodSeconds) || periodSeconds < 10) {
+    throw new Error('周期不能小于 10 秒。');
   }
-  if (counter < 0) {
-    throw new Error('HOTP 计数器不能小于 0。');
+  if (!Number.isFinite(counter) || counter < 0) {
+    throw new Error('HOTP counter 必须是非负整数。');
   }
 }
 
 function hotp(secret: number[], counter: number, digits: number, algorithm: OtpAlgorithm): string {
-  if (algorithm !== OtpAlgorithm.SHA1) {
-    throw new Error('Harmony 当前批次暂只支持 SHA1，SHA256/SHA512 将在加密模块接入后补齐。');
+  let digest: number[] = [];
+  if (algorithm === OtpAlgorithm.SHA1) {
+    digest = hmacSha1(secret, counterToBytes(counter));
+  } else if (algorithm === OtpAlgorithm.SHA256) {
+    digest = hmacSha256(secret, counterToBytes(counter));
+  } else {
+    throw new Error('Harmony 当前批次暂不支持 SHA512，本地加密模块接入后补齐。');
   }
-  const digest = hmacSha1(secret, counterToBytes(counter));
   const offset = digest[digest.length - 1] & 0x0f;
   const binary = ((digest[offset] & 0x7f) << 24) |
     ((digest[offset + 1] & 0xff) << 16) |
@@ -271,6 +300,24 @@ function hmacSha1(key: number[], message: number[]): number[] {
     innerPad.push(normalizedKey[index] ^ 0x36);
   }
   return sha1(outerPad.concat(sha1(innerPad.concat(message))));
+}
+
+function hmacSha256(key: number[], message: number[]): number[] {
+  const blockSize = 64;
+  let normalizedKey = key.slice();
+  if (normalizedKey.length > blockSize) {
+    normalizedKey = sha256(normalizedKey);
+  }
+  while (normalizedKey.length < blockSize) {
+    normalizedKey.push(0);
+  }
+  const outerPad: number[] = [];
+  const innerPad: number[] = [];
+  for (let index = 0; index < blockSize; index += 1) {
+    outerPad.push(normalizedKey[index] ^ 0x5c);
+    innerPad.push(normalizedKey[index] ^ 0x36);
+  }
+  return sha256(outerPad.concat(sha256(innerPad.concat(message))));
 }
 
 function sha1(bytes: number[]): number[] {
@@ -349,6 +396,109 @@ function sha1(bytes: number[]): number[] {
 
 function rotateLeft(value: number, shift: number): number {
   return ((value << shift) | (value >>> (32 - shift))) >>> 0;
+}
+
+function sha256(bytes: number[]): number[] {
+  const constants = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const message = bytes.slice();
+  const bitLength = message.length * 8;
+  message.push(0x80);
+  while ((message.length % 64) !== 56) {
+    message.push(0);
+  }
+  for (let index = 7; index >= 0; index -= 1) {
+    message.push(Math.floor(bitLength / Math.pow(256, index)) & 0xff);
+  }
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  for (let chunk = 0; chunk < message.length; chunk += 64) {
+    const words: number[] = new Array<number>(64).fill(0);
+    for (let index = 0; index < 16; index += 1) {
+      const base = chunk + index * 4;
+      words[index] = ((message[base] << 24) |
+        (message[base + 1] << 16) |
+        (message[base + 2] << 8) |
+        message[base + 3]) >>> 0;
+    }
+    for (let index = 16; index < 64; index += 1) {
+      const s0 = rotateRight(words[index - 15], 7) ^ rotateRight(words[index - 15], 18) ^ (words[index - 15] >>> 3);
+      const s1 = rotateRight(words[index - 2], 17) ^ rotateRight(words[index - 2], 19) ^ (words[index - 2] >>> 10);
+      words[index] = (words[index - 16] + s0 + words[index - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let index = 0; index < 64; index += 1) {
+      const s1 = rotateRight(e, 6) ^ rotateRight(e, 11) ^ rotateRight(e, 25);
+      const ch = (e & f) ^ ((~e) & g);
+      const temp1 = (h + s1 + ch + constants[index] + words[index]) >>> 0;
+      const s0 = rotateRight(a, 2) ^ rotateRight(a, 13) ^ rotateRight(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return wordToBytes(h0)
+    .concat(wordToBytes(h1))
+    .concat(wordToBytes(h2))
+    .concat(wordToBytes(h3))
+    .concat(wordToBytes(h4))
+    .concat(wordToBytes(h5))
+    .concat(wordToBytes(h6))
+    .concat(wordToBytes(h7));
+}
+
+function rotateRight(value: number, shift: number): number {
+  return ((value >>> shift) | (value << (32 - shift))) >>> 0;
 }
 
 function wordToBytes(value: number): number[] {

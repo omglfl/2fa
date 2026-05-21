@@ -1,15 +1,32 @@
 import { pasteboard } from '@kit.BasicServicesKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { detectBarcode, scanBarcode } from '@kit.ScanKit';
 import { promptAction } from '@kit.ArkUI';
+import { userAuth } from '@kit.UserAuthenticationKit';
 import {
   createOtpAccount,
   CreateOtpAccountInput,
+  decodeBase32,
   formatOtpAuthUri,
   generateOtp,
+  normalizeSecret,
   parseOtpAuthUri,
   secondsRemaining,
 } from '../core/OtpCore';
-import { OtpStore } from '../data/OtpStore';
-import { OtpAlgorithm, OtpDisplayAccount, OtpType } from '../model/OtpModels';
+import { defaultAppData, OtpStore } from '../data/OtpStore';
+import { WebDavPullResult, WebDavSyncResult, WebDavSyncService } from '../data/WebDavSyncService';
+import {
+  HarmonyAppData,
+  OtpAlgorithm,
+  OtpDisplayAccount,
+  OtpType,
+  SyncOutboxItem,
+  VaultGroup,
+  VaultGroupUrl,
+  VaultLogin,
+  WebDavConfig,
+} from '../model/OtpModels';
 
 const APP_BACKGROUND = '#F6F8FC';
 const CARD_BACKGROUND = '#FFFFFF';
@@ -19,11 +36,152 @@ const APP_BLUE = '#2563EB';
 const APP_GREEN = '#059669';
 const APP_RED = '#DC2626';
 const APP_BORDER = '#E5E7EB';
+const APP_AMBER = '#B45309';
 
 enum HomeTab {
-  Codes = 0,
-  Vault = 1,
+  Accounts = 0,
+  Codes = 1,
   Settings = 2,
+}
+
+interface HarmonyBackupPayload {
+  accounts: OtpDisplayAccount[];
+  vaultGroups: VaultGroup[];
+  vaultUrls: VaultGroupUrl[];
+  vaultLogins: VaultLogin[];
+  deletedOtpTombstones: DeletedOtpTombstonePayload[];
+  deletedVaultTombstones: DeletedVaultTombstonePayload[];
+  deviceId: string;
+}
+
+interface HarmonyBackupDocument {
+  format: string;
+  version: number;
+  created_at_epoch_seconds: number;
+  payload: HarmonyBackupPayload;
+}
+
+interface SyncConflictItem {
+  key: string;
+  entityType: string;
+  title: string;
+  localSummary: string;
+  remoteSummary: string;
+  localUpdatedAtEpochSeconds: number;
+  remoteUpdatedAtEpochSeconds: number;
+  choice: string;
+}
+
+interface DeletedOtpTombstonePayload {
+  accountId: string;
+  secretHash: string;
+  deletedAtEpochSeconds: number;
+}
+
+interface DeletedVaultTombstonePayload {
+  entityType: string;
+  entityId: string;
+  deletedAtEpochSeconds: number;
+}
+
+interface SystemAuthPlan {
+  authTypes: userAuth.UserAuthType[];
+  trustLevel: userAuth.AuthTrustLevel;
+  label: string;
+}
+
+interface WebDavSyncPayloadJson {
+  schema_version: number;
+  device_id: string;
+  accounts: WebDavAccountJson[];
+  deleted_otp_tombstones: WebDavOtpTombstoneJson[];
+  vault: WebDavVaultJson;
+  exported_by: WebDavExportedByJson;
+}
+
+interface WebDavVaultJson {
+  groups: WebDavGroupJson[];
+  urls: WebDavGroupUrlJson[];
+  logins: WebDavLoginJson[];
+  deleted_vault_tombstones: WebDavVaultTombstoneJson[];
+}
+
+interface WebDavExportedByJson {
+  platform: string;
+  app_version: string;
+}
+
+interface WebDavAccountJson {
+  id: string;
+  issuer: string;
+  account_name: string;
+  secret_base32: string;
+  token_type: string;
+  algorithm: string;
+  digits: number;
+  period_seconds: number;
+  counter: number;
+  favorite: boolean;
+  sort_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface WebDavGroupJson {
+  id: string;
+  name: string;
+  sort_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface WebDavGroupUrlJson {
+  id: string;
+  group_id: string;
+  label: string;
+  url: string;
+  sort_index: number;
+}
+
+interface WebDavLoginJson {
+  id: string;
+  group_id: string;
+  title: string;
+  username: string;
+  password: string;
+  notes: string;
+  sort_index: number;
+  created_at: string;
+  updated_at: string;
+  linked_otp_account_ids: string[];
+}
+
+interface WebDavOtpTombstoneJson {
+  account_id: string;
+  secret_hash: string;
+  deleted_at: string;
+}
+
+interface WebDavVaultTombstoneJson {
+  entity_type: string;
+  entity_id: string;
+  deleted_at: string;
+}
+
+interface WebDavManifestJson {
+  schemaVersion: number;
+  app: string;
+  updatedAt: string;
+  deviceId: string;
+  appVersion: string;
+  backupFile: string;
+  accountCount: number;
+  vaultLoginCount: number;
+}
+
+interface WebDavDiagnosticLine {
+  id: string;
+  text: string;
 }
 
 @Entry
@@ -31,27 +189,80 @@ enum HomeTab {
 struct Index {
   @State private selectedTab: HomeTab = HomeTab.Codes;
   @State private accounts: OtpDisplayAccount[] = [];
+  @State private vaultGroups: VaultGroup[] = [];
+  @State private vaultUrls: VaultGroupUrl[] = [];
+  @State private vaultLogins: VaultLogin[] = [];
+  @State private webDavConfig: WebDavConfig = defaultAppData().webDavConfig;
+  @State private syncOutbox: SyncOutboxItem[] = [];
   @State private searchQuery: string = '';
+  @State private vaultSearchQuery: string = '';
   @State private currentEpochSeconds: number = Math.floor(Date.now() / 1000);
+  @State private isUnlocked: boolean = false;
+  @State private authMessage: string = '';
+  @State private isAuthPromptVisible: boolean = false;
   @State private showAccountForm: boolean = false;
   @State private editingAccountId: string = '';
   @State private pendingDuplicateId: string = '';
+  @State private pendingDeleteAccountId: string = '';
   @State private showQrAccountId: string = '';
   @State private formIssuer: string = '';
   @State private formAccountName: string = '';
   @State private formSecret: string = '';
   @State private formUri: string = '';
   @State private formType: OtpType = OtpType.TOTP;
+  @State private formAlgorithm: OtpAlgorithm = OtpAlgorithm.SHA1;
   @State private formDigits: string = '6';
   @State private formPeriod: string = '30';
   @State private formCounter: string = '0';
+  @State private selectedVaultGroupId: string = '';
+  @State private showGroupForm: boolean = false;
+  @State private editingGroupId: string = '';
+  @State private groupNameInput: string = '';
+  @State private groupUrlInput: string = '';
+  @State private showUrlForm: boolean = false;
+  @State private urlLabelInput: string = '';
+  @State private urlValueInput: string = '';
+  @State private pendingDeleteGroupId: string = '';
+  @State private showLoginForm: boolean = false;
+  @State private editingLoginId: string = '';
+  @State private loginTitle: string = '';
+  @State private loginUsername: string = '';
+  @State private loginPassword: string = '';
+  @State private loginNotes: string = '';
+  @State private loginOtpId: string = '';
+  @State private showBackupDialog: boolean = false;
+  @State private backupText: string = '';
+  @State private backupPassword: string = '';
+  @State private backupMode: string = 'export';
+  @State private showTrashDialog: boolean = false;
+  @State private showWebDavDialog: boolean = false;
+  @State private webDavExternalUrl: string = '';
+  @State private webDavInternalUrl: string = '';
+  @State private webDavUsername: string = '';
+  @State private webDavPassword: string = '';
+  @State private webDavSyncPassword: string = '';
+  @State private webDavEnabled: boolean = false;
+  @State private webDavAllowUntrustedHttps: boolean = false;
+  @State private isWebDavSyncing: boolean = false;
+  @State private webDavDiagnosticLines: WebDavDiagnosticLine[] = [];
+  @State private showConflictDialog: boolean = false;
+  @State private conflictItems: SyncConflictItem[] = [];
+  @State private pendingRemoteAccounts: OtpDisplayAccount[] = [];
+  @State private pendingRemoteGroups: VaultGroup[] = [];
+  @State private pendingRemoteUrls: VaultGroupUrl[] = [];
+  @State private pendingRemoteLogins: VaultLogin[] = [];
+  @State private pendingRemoteOtpTombstones: DeletedOtpTombstonePayload[] = [];
+  @State private pendingRemoteVaultTombstones: DeletedVaultTombstonePayload[] = [];
+  @State private pendingPullEndpointUrl: string = '';
+  @State private pendingPullEtag: string = '';
   private timerId: number = -1;
+  private unlockPromptTimerId: number = -1;
 
   aboutToAppear(): void {
     this.timerId = setInterval(() => {
       this.currentEpochSeconds = Math.floor(Date.now() / 1000);
     }, 1000);
-    this.loadAccounts();
+    this.loadAppData();
   }
 
   aboutToDisappear(): void {
@@ -59,25 +270,91 @@ struct Index {
       clearInterval(this.timerId);
       this.timerId = -1;
     }
+    if (this.unlockPromptTimerId >= 0) {
+      clearTimeout(this.unlockPromptTimerId);
+      this.unlockPromptTimerId = -1;
+    }
   }
 
-  private loadAccounts(): void {
-    OtpStore.load(getContext(this)).then((storedAccounts: OtpDisplayAccount[]) => {
-      this.accounts = storedAccounts.sort((left: OtpDisplayAccount, right: OtpDisplayAccount) => {
-        return left.sortIndex - right.sortIndex;
-      });
+  private loadAppData(): void {
+    OtpStore.loadAppData(getContext(this)).then((data: HarmonyAppData) => {
+      this.accounts = this.sortAccounts(data.otpAccounts);
+      this.vaultGroups = this.sortGroups(data.vaultGroups);
+      this.vaultUrls = this.sortUrls(data.vaultUrls);
+      this.vaultLogins = this.sortLogins(data.vaultLogins);
+      this.webDavConfig = data.webDavConfig;
+      this.syncOutbox = data.syncOutbox;
+      this.isUnlocked = false;
+      this.scheduleAppUnlock();
+      this.selectedVaultGroupId = this.firstVisibleGroupId(data.vaultGroups);
     }).catch(() => {
       this.toast('读取本地数据失败。');
     });
   }
 
-  private saveAccounts(nextAccounts: OtpDisplayAccount[]): void {
-    this.accounts = nextAccounts.sort((left: OtpDisplayAccount, right: OtpDisplayAccount) => {
-      return left.sortIndex - right.sortIndex;
-    });
-    OtpStore.save(getContext(this), this.accounts).catch(() => {
+  private saveAll(): void {
+    const data: HarmonyAppData = {
+      otpAccounts: this.accounts,
+      vaultGroups: this.vaultGroups,
+      vaultUrls: this.vaultUrls,
+      vaultLogins: this.vaultLogins,
+      webDavConfig: this.webDavConfig,
+      syncOutbox: this.syncOutbox,
+      security: defaultAppData().security,
+    };
+    OtpStore.saveAppData(getContext(this), data).catch(() => {
       this.toast('保存本地数据失败。');
     });
+  }
+
+  private saveAccounts(nextAccounts: OtpDisplayAccount[]): void {
+    const changedIds = this.changedAccountIds(this.accounts, nextAccounts);
+    this.accounts = this.sortAccounts(nextAccounts);
+    changedIds.forEach((id: string) => {
+      this.enqueueSync('OTP_UPSERT', '验证码账号已变更', 'OTP', id);
+    });
+    this.saveAll();
+  }
+
+  private saveVault(nextGroups: VaultGroup[], nextLogins: VaultLogin[], nextUrls?: VaultGroupUrl[]): void {
+    const resolvedNextUrls = nextUrls === undefined ? this.vaultUrls : nextUrls;
+    const changedGroupIds = this.changedGroupIds(this.vaultGroups, nextGroups);
+    const changedLoginIds = this.changedLoginIds(this.vaultLogins, nextLogins);
+    const changedUrlIds = this.changedUrlIds(this.vaultUrls, resolvedNextUrls);
+    this.vaultGroups = this.sortGroups(nextGroups);
+    this.vaultLogins = this.sortLogins(nextLogins);
+    this.vaultUrls = this.sortUrls(resolvedNextUrls);
+    changedGroupIds.forEach((id: string) => {
+      this.enqueueSync('VAULT_GROUP_UPSERT', '密码分组已变更', 'VAULT_GROUP', id);
+    });
+    changedUrlIds.forEach((id: string) => {
+      this.enqueueSync('VAULT_URL_UPSERT', '分组网站已变更', 'VAULT_URL', id);
+    });
+    changedLoginIds.forEach((id: string) => {
+      this.enqueueSync('VAULT_LOGIN_UPSERT', '密码账号已变更', 'VAULT_LOGIN', id);
+    });
+    this.saveAll();
+  }
+
+  private sortAccounts(items: OtpDisplayAccount[]): OtpDisplayAccount[] {
+    return items.sort((left: OtpDisplayAccount, right: OtpDisplayAccount) => left.sortIndex - right.sortIndex);
+  }
+
+  private sortGroups(items: VaultGroup[]): VaultGroup[] {
+    return items.sort((left: VaultGroup, right: VaultGroup) => left.sortIndex - right.sortIndex);
+  }
+
+  private sortUrls(items: VaultGroupUrl[]): VaultGroupUrl[] {
+    return items.sort((left: VaultGroupUrl, right: VaultGroupUrl) => left.sortIndex - right.sortIndex);
+  }
+
+  private sortLogins(items: VaultLogin[]): VaultLogin[] {
+    return items.sort((left: VaultLogin, right: VaultLogin) => left.sortIndex - right.sortIndex);
+  }
+
+  private firstVisibleGroupId(groups: VaultGroup[]): string {
+    const first = groups.find((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0);
+    return first === undefined ? '' : first.id;
   }
 
   private visibleAccounts(): OtpDisplayAccount[] {
@@ -98,6 +375,45 @@ struct Index {
     return this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds > 0);
   }
 
+  private visibleGroups(): VaultGroup[] {
+    const query = this.vaultSearchQuery.trim().toLowerCase();
+    return this.vaultGroups.filter((group: VaultGroup): boolean => {
+      if (group.deletedAtEpochSeconds !== 0) {
+        return false;
+      }
+      if (query.length === 0) {
+        return true;
+      }
+      return group.name.toLowerCase().includes(query) ||
+        this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId === group.id)
+          .some((url: VaultGroupUrl): boolean => url.label.toLowerCase().includes(query) || url.url.toLowerCase().includes(query)) ||
+        this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === group.id && login.deletedAtEpochSeconds === 0)
+          .some((login: VaultLogin): boolean => login.title.toLowerCase().includes(query) || login.username.toLowerCase().includes(query));
+    });
+  }
+
+  private deletedGroups(): VaultGroup[] {
+    return this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds > 0);
+  }
+
+  private visibleUrls(groupId: string): VaultGroupUrl[] {
+    return this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId === groupId);
+  }
+
+  private visibleLogins(groupId: string): VaultLogin[] {
+    return this.vaultLogins.filter((login: VaultLogin): boolean => {
+      return login.deletedAtEpochSeconds === 0 && login.groupId === groupId;
+    });
+  }
+
+  private deletedLogins(): VaultLogin[] {
+    return this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds > 0);
+  }
+
+  private activeOtpCount(): number {
+    return this.accounts.filter((item: OtpDisplayAccount): boolean => item.deletedAtEpochSeconds === 0).length;
+  }
+
   private resetForm(): void {
     this.editingAccountId = '';
     this.pendingDuplicateId = '';
@@ -106,6 +422,7 @@ struct Index {
     this.formSecret = '';
     this.formUri = '';
     this.formType = OtpType.TOTP;
+    this.formAlgorithm = OtpAlgorithm.SHA1;
     this.formDigits = '6';
     this.formPeriod = '30';
     this.formCounter = '0';
@@ -121,9 +438,10 @@ struct Index {
     this.pendingDuplicateId = '';
     this.formIssuer = account.issuer;
     this.formAccountName = account.accountName;
-    this.formSecret = account.secretBase32;
+    this.formSecret = '';
     this.formUri = '';
     this.formType = account.type;
+    this.formAlgorithm = account.algorithm;
     this.formDigits = account.digits.toString();
     this.formPeriod = account.periodSeconds.toString();
     this.formCounter = account.counter.toString();
@@ -134,12 +452,13 @@ struct Index {
     if (this.formUri.trim().length > 0) {
       return parseOtpAuthUri(this.formUri);
     }
+    const existing = this.accounts.find((account: OtpDisplayAccount): boolean => account.id === this.editingAccountId);
     const input: CreateOtpAccountInput = {
       issuer: this.formIssuer,
       accountName: this.formAccountName,
-      secretBase32: this.formSecret,
+      secretBase32: this.formSecret.trim().length === 0 && existing !== undefined ? existing.secretBase32 : this.formSecret,
       type: this.formType,
-      algorithm: OtpAlgorithm.SHA1,
+      algorithm: this.formAlgorithm,
       digits: this.formType === OtpType.STEAM ? 5 : Number.parseInt(this.formDigits, 10),
       periodSeconds: Number.parseInt(this.formPeriod, 10),
       counter: Number.parseInt(this.formCounter, 10),
@@ -150,7 +469,7 @@ struct Index {
   private submitForm(overwriteDuplicate: boolean = false): void {
     try {
       const builtAccount = this.buildFormAccount();
-      const now = Math.floor(Date.now() / 1000);
+      const now = this.now();
       const duplicate = this.accounts.find((account: OtpDisplayAccount): boolean => {
         return account.secretBase32 === builtAccount.secretBase32 &&
           account.id !== this.editingAccountId &&
@@ -162,7 +481,7 @@ struct Index {
       }
 
       if (this.editingAccountId.length > 0) {
-        const nextAccounts = this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+        this.saveAccounts(this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
           if (account.id !== this.editingAccountId) {
             return account;
           }
@@ -177,10 +496,9 @@ struct Index {
             periodSeconds: builtAccount.periodSeconds,
             updatedAtEpochSeconds: now,
           });
-        });
-        this.saveAccounts(nextAccounts);
+        }));
       } else if (duplicate !== undefined && overwriteDuplicate) {
-        const nextAccounts = this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+        this.saveAccounts(this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
           if (account.id !== duplicate.id) {
             return account;
           }
@@ -195,8 +513,7 @@ struct Index {
             periodSeconds: builtAccount.periodSeconds,
             updatedAtEpochSeconds: now,
           });
-        });
-        this.saveAccounts(nextAccounts);
+        }));
       } else {
         this.saveAccounts(this.accounts.concat([builtAccount]));
       }
@@ -209,8 +526,78 @@ struct Index {
     }
   }
 
+  private importOtpText(text: string): void {
+    try {
+      const accounts = this.parseImportText(text);
+      if (accounts.length === 0) {
+      this.toast('没有可导入的账号。');
+        return;
+      }
+      let nextAccounts = this.accounts.slice();
+      accounts.forEach((account: OtpDisplayAccount) => {
+        const duplicate = nextAccounts.find((item: OtpDisplayAccount): boolean => {
+          return item.secretBase32 === account.secretBase32 && item.deletedAtEpochSeconds === 0;
+        });
+        if (duplicate === undefined) {
+          nextAccounts = nextAccounts.concat([account]);
+        } else {
+          nextAccounts = nextAccounts.map((item: OtpDisplayAccount): OtpDisplayAccount => {
+            if (item.id !== duplicate.id) {
+              return item;
+            }
+            return this.copyAccount(item, {
+              issuer: account.issuer,
+              accountName: account.accountName,
+              type: account.type,
+              algorithm: account.algorithm,
+              digits: account.digits,
+              counter: account.counter,
+              periodSeconds: account.periodSeconds,
+              updatedAtEpochSeconds: this.now(),
+            });
+          });
+        }
+      });
+      this.saveAccounts(nextAccounts);
+      this.toast(`已导入 ${accounts.length} 个账号。`);
+    } catch (error) {
+      this.toast((error as Error).message);
+    }
+  }
+
+  private startCameraScan(): void {
+    scanBarcode.startScanForResult(getContext(this), { enableAlbum: true }).then((result: scanBarcode.ScanResult) => {
+      this.importOtpText(result.originalValue);
+    }).catch(() => {
+      this.toast('未读取到二维码。');
+    });
+  }
+
+  private startGalleryScan(): void {
+    const picker = new photoAccessHelper.PhotoViewPicker();
+    const options = new photoAccessHelper.PhotoSelectOptions();
+    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+    options.maxSelectNumber = 1;
+    picker.select(options).then((result: photoAccessHelper.PhotoSelectResult) => {
+      if (result.photoUris.length === 0) {
+        return;
+      }
+      detectBarcode.decode({ uri: result.photoUris[0] }).then((items: scanBarcode.ScanResult[]) => {
+        if (items.length === 0) {
+          this.toast('图片中没有识别到二维码。');
+          return;
+        }
+        this.importOtpText(items[0].originalValue);
+      }).catch(() => {
+        this.toast('识别图片二维码失败。');
+      });
+    }).catch(() => {
+      this.toast('未选择图片。');
+    });
+  }
+
   private moveToTrash(account: OtpDisplayAccount): void {
-    const now = Math.floor(Date.now() / 1000);
+    const now = this.now();
     this.saveAccounts(this.accounts.map((item: OtpDisplayAccount): OtpDisplayAccount => {
       if (item.id !== account.id) {
         return item;
@@ -220,8 +607,12 @@ struct Index {
     this.toast(`已移入回收站：${account.issuer}`);
   }
 
+  private requestDeleteAccount(account: OtpDisplayAccount): void {
+    this.pendingDeleteAccountId = account.id;
+  }
+
   private restoreAccount(account: OtpDisplayAccount): void {
-    const now = Math.floor(Date.now() / 1000);
+    const now = this.now();
     this.saveAccounts(this.accounts.map((item: OtpDisplayAccount): OtpDisplayAccount => {
       if (item.id !== account.id) {
         return item;
@@ -232,12 +623,164 @@ struct Index {
   }
 
   private permanentlyDelete(account: OtpDisplayAccount): void {
-    this.saveAccounts(this.accounts.filter((item: OtpDisplayAccount): boolean => item.id !== account.id));
+    this.accounts = this.accounts.filter((item: OtpDisplayAccount): boolean => item.id !== account.id);
+    this.saveAll();
     this.toast(`已彻底删除：${account.issuer}`);
   }
 
+  private requestShowQr(account: OtpDisplayAccount): void {
+    this.requestSystemAuth('验证后展示二维码', '身份验证未通过，二维码未展示。', () => {
+      this.showQrAccountId = account.id;
+    });
+  }
+
+  private requestAppUnlock(): void {
+    if (this.isUnlocked || this.isAuthPromptVisible) {
+      return;
+    }
+    this.requestSystemAuth('解锁 2FA', '需要完成系统身份验证后才能使用。', () => {
+      this.isUnlocked = true;
+      this.authMessage = '';
+    });
+  }
+
+  private scheduleAppUnlock(): void {
+    if (this.isUnlocked || this.isAuthPromptVisible || this.unlockPromptTimerId >= 0) {
+      return;
+    }
+    this.unlockPromptTimerId = setTimeout(() => {
+      this.unlockPromptTimerId = -1;
+      this.requestAppUnlock();
+    }, 500);
+  }
+
+  private requestSystemAuth(title: string, failedMessage: string, onSuccess: () => void): void {
+    const plans = this.systemAuthPlans();
+    this.startSystemAuthPlan(title, failedMessage, onSuccess, plans, 0, '');
+  }
+
+  private startSystemAuthPlan(
+    title: string,
+    failedMessage: string,
+    onSuccess: () => void,
+    plans: SystemAuthPlan[],
+    planIndex: number,
+    lastError: string,
+  ): void {
+    if (planIndex >= plans.length) {
+      this.isAuthPromptVisible = false;
+      this.authMessage = lastError.length > 0 ? `系统身份验证不可用：${lastError}` : '请先在系统设置中启用锁屏密码或生物识别。';
+      this.toast(this.authMessage);
+      return;
+    }
+    try {
+      this.startSystemAuth(title, failedMessage, onSuccess, plans[planIndex], (errorMessage: string): void => {
+        this.startSystemAuthPlan(title, failedMessage, onSuccess, plans, planIndex + 1, errorMessage);
+      });
+    } catch (error) {
+      const errorMessage = `${plans[planIndex].label}: ${this.formatAuthError(error)}`;
+      this.startSystemAuthPlan(title, failedMessage, onSuccess, plans, planIndex + 1, errorMessage);
+    }
+  }
+
+  private startSystemAuth(
+    title: string,
+    failedMessage: string,
+    onSuccess: () => void,
+    plan: SystemAuthPlan,
+    onTryNext: (errorMessage: string) => void,
+  ): void {
+    const authParam: userAuth.AuthParam = {
+      challenge: this.createAuthChallenge(),
+      authType: plan.authTypes,
+      authTrustLevel: plan.trustLevel,
+    };
+    const widgetParam: userAuth.WidgetParam = {
+      title,
+    };
+    const authInstance = userAuth.getUserAuthInstance(authParam, widgetParam);
+    const callback: userAuth.IAuthCallback = {
+      onResult: (result: userAuth.UserAuthResult): void => {
+        this.isAuthPromptVisible = false;
+        try {
+          authInstance.off('result', callback);
+        } catch (_) {
+        }
+        if (result.result === userAuth.UserAuthResultCode.SUCCESS) {
+          onSuccess();
+          return;
+        }
+        if (this.shouldTryNextAuthPlan(result.result)) {
+          onTryNext(`${plan.label}: 错误码 ${result.result}`);
+          return;
+        }
+        this.authMessage = `${failedMessage} 错误码：${result.result}`;
+        this.toast(this.authMessage);
+      },
+    };
+    authInstance.on('result', callback);
+    this.isAuthPromptVisible = true;
+    this.authMessage = '请完成系统身份验证。';
+    try {
+      authInstance.start();
+    } catch (error) {
+      this.isAuthPromptVisible = false;
+      try {
+        authInstance.off('result', callback);
+      } catch (_) {
+      }
+      throw new Error(this.formatAuthError(error));
+    }
+  }
+
+  private shouldTryNextAuthPlan(resultCode: number): boolean {
+    return resultCode === 401 ||
+      resultCode === userAuth.UserAuthResultCode.TYPE_NOT_SUPPORT ||
+      resultCode === userAuth.UserAuthResultCode.TRUST_LEVEL_NOT_SUPPORT ||
+      resultCode === userAuth.UserAuthResultCode.INVALID_PARAMETERS ||
+      resultCode === userAuth.UserAuthResultCode.NOT_ENROLLED;
+  }
+
+  private systemAuthPlans(): SystemAuthPlan[] {
+    const pinFace: userAuth.UserAuthType[] = [userAuth.UserAuthType.PIN, userAuth.UserAuthType.FACE];
+    const pinFingerprint: userAuth.UserAuthType[] = [userAuth.UserAuthType.PIN, userAuth.UserAuthType.FINGERPRINT];
+    const pinOnly: userAuth.UserAuthType[] = [userAuth.UserAuthType.PIN];
+    const faceOnly: userAuth.UserAuthType[] = [userAuth.UserAuthType.FACE];
+    const fingerprintOnly: userAuth.UserAuthType[] = [userAuth.UserAuthType.FINGERPRINT];
+    const plans: SystemAuthPlan[] = [
+      { authTypes: pinFace, trustLevel: userAuth.AuthTrustLevel.ATL3, label: '系统密码/人脸 ATL3' },
+      { authTypes: pinFingerprint, trustLevel: userAuth.AuthTrustLevel.ATL3, label: '系统密码/指纹 ATL3' },
+      { authTypes: pinOnly, trustLevel: userAuth.AuthTrustLevel.ATL3, label: '系统密码 ATL3' },
+      { authTypes: pinFace, trustLevel: userAuth.AuthTrustLevel.ATL2, label: '系统密码/人脸 ATL2' },
+      { authTypes: pinFingerprint, trustLevel: userAuth.AuthTrustLevel.ATL2, label: '系统密码/指纹 ATL2' },
+      { authTypes: pinOnly, trustLevel: userAuth.AuthTrustLevel.ATL2, label: '系统密码 ATL2' },
+      { authTypes: faceOnly, trustLevel: userAuth.AuthTrustLevel.ATL2, label: '人脸 ATL2' },
+      { authTypes: fingerprintOnly, trustLevel: userAuth.AuthTrustLevel.ATL2, label: '指纹 ATL2' },
+      { authTypes: faceOnly, trustLevel: userAuth.AuthTrustLevel.ATL1, label: '人脸 ATL1' },
+      { authTypes: fingerprintOnly, trustLevel: userAuth.AuthTrustLevel.ATL1, label: '指纹 ATL1' },
+      { authTypes: faceOnly, trustLevel: userAuth.AuthTrustLevel.ATL3, label: '人脸 ATL3' },
+      { authTypes: fingerprintOnly, trustLevel: userAuth.AuthTrustLevel.ATL3, label: '指纹 ATL3' },
+      { authTypes: pinOnly, trustLevel: userAuth.AuthTrustLevel.ATL4, label: '系统密码 ATL4' },
+    ];
+    return plans;
+  }
+
+  private formatAuthError(error: Object): string {
+    const record = error as Record<string, Object>;
+    const code = record['code'] === undefined ? '' : `code=${record['code']} `;
+    const message = (error as Error).message;
+    if (message !== undefined && message.length > 0) {
+      return `${code}${message}`;
+    }
+    return `${code}${error}`;
+  }
+
+  private createAuthChallenge(): Uint8Array {
+    return cryptoFramework.createRandom().generateRandomSync(16).data;
+  }
+
   private incrementHotp(account: OtpDisplayAccount): void {
-    const now = Math.floor(Date.now() / 1000);
+    const now = this.now();
     this.saveAccounts(this.accounts.map((item: OtpDisplayAccount): OtpDisplayAccount => {
       if (item.id !== account.id) {
         return item;
@@ -246,10 +789,1534 @@ struct Index {
     }));
   }
 
-  private copyAccount(
-    account: OtpDisplayAccount,
-    patch: Partial<OtpDisplayAccount>,
-  ): OtpDisplayAccount {
+  private openGroupForm(group: VaultGroup | undefined = undefined): void {
+    if (group === undefined) {
+      this.editingGroupId = '';
+      this.groupNameInput = '';
+      this.groupUrlInput = '';
+    } else {
+      this.editingGroupId = group.id;
+      this.groupNameInput = group.name;
+      const firstUrl = this.visibleUrls(group.id)[0];
+      this.groupUrlInput = firstUrl === undefined ? '' : firstUrl.url;
+    }
+    this.showGroupForm = true;
+  }
+
+  private submitGroup(): void {
+    const name = this.groupNameInput.trim();
+    if (name.length === 0) {
+      this.toast('分组名称不能为空。');
+      return;
+    }
+    const now = this.now();
+    const urlValue = this.groupUrlInput.trim();
+    if (this.editingGroupId.length > 0) {
+      const currentUrl = this.visibleUrls(this.editingGroupId)[0];
+      let nextUrls = this.vaultUrls;
+      if (urlValue.length > 0 && currentUrl !== undefined) {
+        nextUrls = this.vaultUrls.map((url: VaultGroupUrl): VaultGroupUrl => {
+          if (url.id !== currentUrl.id) {
+            return url;
+          }
+          return this.copyGroupUrl(url, { label: name, url: urlValue });
+        });
+      } else if (urlValue.length > 0) {
+        nextUrls = this.vaultUrls.concat([{
+          id: this.newId('url'),
+          groupId: this.editingGroupId,
+          label: name,
+          url: urlValue,
+          sortIndex: now,
+        }]);
+      } else if (currentUrl !== undefined) {
+        nextUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.id !== currentUrl.id);
+      }
+      this.saveVault(this.vaultGroups.map((group: VaultGroup): VaultGroup => {
+        if (group.id !== this.editingGroupId) {
+          return group;
+        }
+        return this.copyGroup(group, { name, updatedAtEpochSeconds: now });
+      }), this.vaultLogins, nextUrls);
+    } else {
+      const group: VaultGroup = {
+        id: this.newId('group'),
+        name,
+        sortIndex: now,
+        createdAtEpochSeconds: now,
+        updatedAtEpochSeconds: now,
+        deletedAtEpochSeconds: 0,
+      };
+      let nextUrls = this.vaultUrls;
+      if (urlValue.length > 0) {
+        nextUrls = nextUrls.concat([{
+          id: this.newId('url'),
+          groupId: group.id,
+          label: name,
+          url: urlValue,
+          sortIndex: now,
+        }]);
+      }
+      this.selectedVaultGroupId = group.id;
+      this.saveVault(this.vaultGroups.concat([group]), this.vaultLogins, nextUrls);
+    }
+    this.showGroupForm = false;
+    this.groupNameInput = '';
+    this.groupUrlInput = '';
+  }
+
+  private openUrlForm(group: VaultGroup): void {
+    this.selectedVaultGroupId = group.id;
+    this.urlLabelInput = group.name;
+    this.urlValueInput = '';
+    this.showUrlForm = true;
+  }
+
+  private submitGroupUrl(): void {
+    const group = this.vaultGroups.find((item: VaultGroup): boolean => item.id === this.selectedVaultGroupId);
+    const urlValue = this.urlValueInput.trim();
+    if (group === undefined || group.deletedAtEpochSeconds > 0) {
+      this.toast('请先选择分组。');
+      return;
+    }
+    if (urlValue.length === 0) {
+      this.toast('网站地址不能为空。');
+      return;
+    }
+    const now = this.now();
+    const label = this.urlLabelInput.trim().length === 0 ? group.name : this.urlLabelInput.trim();
+    this.saveVault(this.vaultGroups, this.vaultLogins, this.vaultUrls.concat([{
+      id: this.newId('url'),
+      groupId: group.id,
+      label,
+      url: urlValue,
+      sortIndex: now,
+    }]));
+    this.showUrlForm = false;
+    this.urlLabelInput = '';
+    this.urlValueInput = '';
+  }
+
+  private requestDeleteGroup(group: VaultGroup): void {
+    this.pendingDeleteGroupId = group.id;
+  }
+
+  private confirmDeleteGroup(): void {
+    const group = this.vaultGroups.find((item: VaultGroup): boolean => item.id === this.pendingDeleteGroupId);
+    if (group === undefined) {
+      this.pendingDeleteGroupId = '';
+      return;
+    }
+    const now = this.now();
+    const nextGroups = this.vaultGroups.map((item: VaultGroup): VaultGroup => {
+      if (item.id !== group.id) {
+        return item;
+      }
+      return this.copyGroup(item, { deletedAtEpochSeconds: now, updatedAtEpochSeconds: now });
+    });
+    const nextLogins = this.vaultLogins.map((item: VaultLogin): VaultLogin => {
+      if (item.groupId !== group.id || item.deletedAtEpochSeconds > 0) {
+        return item;
+      }
+      return this.copyLogin(item, { deletedAtEpochSeconds: now, updatedAtEpochSeconds: now });
+    });
+    this.selectedVaultGroupId = this.firstVisibleGroupId(nextGroups);
+    this.pendingDeleteGroupId = '';
+    this.saveVault(nextGroups, nextLogins);
+    this.toast('分组已移入回收站。');
+  }
+
+  private restoreGroup(group: VaultGroup): void {
+    const now = this.now();
+    this.saveVault(this.vaultGroups.map((item: VaultGroup): VaultGroup => {
+      if (item.id !== group.id) {
+        return item;
+      }
+      return this.copyGroup(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
+    }), this.vaultLogins);
+  }
+
+  private openLoginForm(login: VaultLogin | undefined = undefined): void {
+    if (this.selectedVaultGroupId.length === 0 && login === undefined) {
+      this.toast('请先创建分组。');
+      return;
+    }
+    if (login === undefined) {
+      this.editingLoginId = '';
+      this.loginTitle = '';
+      this.loginUsername = '';
+      this.loginPassword = '';
+      this.loginNotes = '';
+      this.loginOtpId = '';
+    } else {
+      this.editingLoginId = login.id;
+      this.loginTitle = login.title;
+      this.loginUsername = login.username;
+      this.loginPassword = login.password;
+      this.loginNotes = login.notes;
+      this.loginOtpId = login.linkedOtpAccountId;
+      this.selectedVaultGroupId = login.groupId;
+    }
+    this.showLoginForm = true;
+  }
+
+  private submitLogin(): void {
+    const title = this.loginTitle.trim();
+    if (title.length === 0) {
+      this.toast('账号标题不能为空。');
+      return;
+    }
+    const now = this.now();
+    if (this.editingLoginId.length > 0) {
+      this.saveVault(this.vaultGroups, this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+        if (login.id !== this.editingLoginId) {
+          return login;
+        }
+        return this.copyLogin(login, {
+          title,
+          username: this.loginUsername.trim(),
+          password: this.loginPassword,
+          notes: this.loginNotes,
+          linkedOtpAccountId: this.loginOtpId,
+          updatedAtEpochSeconds: now,
+        });
+      }));
+    } else {
+      const login: VaultLogin = {
+        id: this.newId('login'),
+        groupId: this.selectedVaultGroupId,
+        title,
+        username: this.loginUsername.trim(),
+        password: this.loginPassword,
+        notes: this.loginNotes,
+        linkedOtpAccountId: this.loginOtpId,
+        sortIndex: now,
+        createdAtEpochSeconds: now,
+        updatedAtEpochSeconds: now,
+        deletedAtEpochSeconds: 0,
+      };
+      this.saveVault(this.vaultGroups, this.vaultLogins.concat([login]));
+    }
+    this.showLoginForm = false;
+  }
+
+  private moveLoginToTrash(login: VaultLogin): void {
+    const now = this.now();
+    this.saveVault(this.vaultGroups, this.vaultLogins.map((item: VaultLogin): VaultLogin => {
+      if (item.id !== login.id) {
+        return item;
+      }
+      return this.copyLogin(item, { deletedAtEpochSeconds: now, updatedAtEpochSeconds: now });
+    }));
+  }
+
+  private restoreLogin(login: VaultLogin): void {
+    const now = this.now();
+    this.saveVault(this.vaultGroups, this.vaultLogins.map((item: VaultLogin): VaultLogin => {
+      if (item.id !== login.id) {
+        return item;
+      }
+      return this.copyLogin(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
+    }));
+  }
+
+  private permanentlyDeleteLogin(login: VaultLogin): void {
+    this.vaultLogins = this.vaultLogins.filter((item: VaultLogin): boolean => item.id !== login.id);
+    this.saveAll();
+  }
+
+  private copySensitiveText(text: string, label: string): void {
+    const data = pasteboard.createPlainTextData(text);
+    pasteboard.getSystemPasteboard().setData(data).then(() => {
+      this.toast(`已复制${label}`);
+    }).catch(() => {
+      this.toast('复制失败。');
+    });
+  }
+
+  private copyCode(account: OtpDisplayAccount): void {
+    try {
+      this.copySensitiveText(generateOtp(account, this.currentEpochSeconds).replace(' ', ''), '验证码');
+    } catch (error) {
+      this.toast((error as Error).message);
+    }
+  }
+
+  private displayOtp(account: OtpDisplayAccount): string {
+    try {
+      return generateOtp(account, this.currentEpochSeconds);
+    } catch (_) {
+      return '暂不支持';
+    }
+  }
+
+  private accountTypeSummary(account: OtpDisplayAccount): string {
+    if (account.type === OtpType.HOTP) {
+      return `HOTP · 计数器 ${account.counter}`;
+    }
+    if (account.type === OtpType.STEAM) {
+      return `Steam · ${account.periodSeconds} 秒`;
+    }
+    return `TOTP · ${account.periodSeconds} 秒`;
+  }
+
+  private avatarLabel(label: string): string {
+    const trimmed = label.trim();
+    if (trimmed.length === 0) {
+      return '2A';
+    }
+    return trimmed.substring(0, 1).toUpperCase();
+  }
+
+  private webDavEndpointSummary(): string {
+    const endpoints: string[] = [];
+    if (this.webDavConfig.internalUrl.length > 0) {
+      endpoints.push(`内网：${this.webDavConfig.internalUrl}`);
+    }
+    if (this.webDavConfig.externalUrl.length > 0) {
+      endpoints.push(`外网：${this.webDavConfig.externalUrl}`);
+    }
+    if (this.webDavConfig.allowUntrustedHttps) {
+      endpoints.push('HTTPS 证书校验：允许不受信任证书');
+    }
+    return endpoints.join('\n');
+  }
+
+  private openBackupDialog(mode: string): void {
+    this.backupMode = mode;
+    this.backupPassword = '';
+    this.backupText = mode === 'export' ? this.createExportJson() : '';
+    this.showBackupDialog = true;
+  }
+
+  private exportBackupToClipboard(): void {
+    if (this.activeOtpCount() === 0 && this.vaultGroups.length === 0 && this.vaultUrls.length === 0 && this.vaultLogins.length === 0) {
+      this.toast('还没有令牌，无法导出备份。');
+      return;
+    }
+    if (this.backupPassword.trim().length === 0) {
+      this.toast('将进行明文导出。');
+    } else {
+      this.toast('Harmony 当前批次暂未启用加密导出，已输出明文 JSON。');
+    }
+    this.copySensitiveText(this.backupText, '备份文本');
+  }
+
+  private importBackupText(): void {
+    try {
+      if (this.tryImportHarmonyBackup(this.backupText)) {
+        this.showBackupDialog = false;
+        return;
+      }
+      this.importOtpText(this.backupText);
+      this.showBackupDialog = false;
+    } catch (error) {
+      this.toast((error as Error).message);
+    }
+  }
+
+  private tryImportHarmonyBackup(text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('{')) {
+      return false;
+    }
+    const root = JSON.parse(trimmed) as Record<string, Object>;
+    if (`${root['format'] ?? ''}` !== 'com.liaofl.2fa.harmony.plaintext') {
+      return false;
+    }
+    const payload = this.parseHarmonyBackupPayload(text);
+    if (payload.accounts.length === 0 && payload.vaultGroups.length === 0 && payload.vaultUrls.length === 0 && payload.vaultLogins.length === 0) {
+      return false;
+    }
+    this.applyRemotePayload(payload, []);
+    this.enqueueSync('BACKUP_IMPORT', '已导入本地备份', 'BACKUP', 'local');
+    this.saveAll();
+    this.toast(`已导入 ${payload.accounts.length} 个验证码账号和 ${payload.vaultLogins.length} 个密码账号。`);
+    return true;
+  }
+
+  private parseHarmonyBackupPayload(text: string): HarmonyBackupPayload {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('{')) {
+      throw new Error('远端备份不是 JSON。');
+    }
+    const root = JSON.parse(trimmed) as Record<string, Object>;
+    if (`${root['format'] ?? ''}` === 'com.liaofl.2fa.harmony.plaintext') {
+      const payload = root['payload'] as Record<string, Object>;
+      const accountObjects = (payload['accounts'] ?? []) as Object[];
+      const groupObjects = (payload['vaultGroups'] ?? []) as VaultGroup[];
+      const urlObjects = (payload['vaultUrls'] ?? []) as VaultGroupUrl[];
+      const loginObjects = (payload['vaultLogins'] ?? []) as VaultLogin[];
+      return {
+        accounts: accountObjects.map((item: Object): OtpDisplayAccount => {
+          return this.accountFromJson(item as Record<string, Object>);
+        }),
+        vaultGroups: groupObjects.map((item: VaultGroup): VaultGroup => {
+          return this.copyGroup(item, {});
+        }),
+        vaultUrls: urlObjects.map((item: VaultGroupUrl): VaultGroupUrl => {
+          return this.copyGroupUrl(item, {});
+        }),
+        vaultLogins: loginObjects.map((item: VaultLogin): VaultLogin => {
+          return this.copyLogin(item, {});
+        }),
+        deletedOtpTombstones: [],
+        deletedVaultTombstones: [],
+        deviceId: `${payload['deviceId'] ?? ''}`,
+      };
+    }
+    if (Number.parseInt(`${root['schema_version'] ?? 1}`, 10) !== 1 || root['accounts'] === undefined) {
+      throw new Error('远端备份格式不受支持。');
+    }
+    const accountObjects = (root['accounts'] ?? []) as Object[];
+    const tombstoneObjects = (root['deleted_otp_tombstones'] ?? []) as Object[];
+    const vault = (root['vault'] ?? {}) as Record<string, Object>;
+    const groupObjects = (vault['groups'] ?? []) as Object[];
+    const urlObjects = (vault['urls'] ?? []) as Object[];
+    const loginObjects = (vault['logins'] ?? []) as Object[];
+    const vaultTombstoneObjects = (vault['deleted_vault_tombstones'] ?? []) as Object[];
+    return {
+      accounts: accountObjects.map((item: Object): OtpDisplayAccount => {
+        return this.accountFromJson(item as Record<string, Object>);
+      }),
+      vaultGroups: groupObjects.map((item: Object): VaultGroup => {
+        return this.groupFromWebDavJson(item as Record<string, Object>);
+      }),
+      vaultUrls: urlObjects.map((item: Object): VaultGroupUrl => {
+        return this.groupUrlFromWebDavJson(item as Record<string, Object>);
+      }),
+      vaultLogins: loginObjects.map((item: Object): VaultLogin => {
+        return this.loginFromWebDavJson(item as Record<string, Object>);
+      }),
+      deletedOtpTombstones: tombstoneObjects.map((item: Object): DeletedOtpTombstonePayload => {
+        return this.otpTombstoneFromWebDavJson(item as Record<string, Object>);
+      }),
+      deletedVaultTombstones: vaultTombstoneObjects.map((item: Object): DeletedVaultTombstonePayload => {
+        return this.vaultTombstoneFromWebDavJson(item as Record<string, Object>);
+      }),
+      deviceId: `${root['device_id'] ?? ''}`,
+    };
+  }
+
+  private openWebDavDialog(): void {
+    this.webDavExternalUrl = this.webDavConfig.externalUrl;
+    this.webDavInternalUrl = this.webDavConfig.internalUrl;
+    this.webDavUsername = this.webDavConfig.username;
+    this.webDavPassword = this.webDavConfig.password;
+    this.webDavSyncPassword = this.webDavConfig.syncPassword;
+    this.webDavEnabled = this.webDavConfig.enabled;
+    this.webDavAllowUntrustedHttps = this.webDavConfig.allowUntrustedHttps;
+    this.showWebDavDialog = true;
+  }
+
+  private submitWebDavConfig(): void {
+    if (this.webDavEnabled && this.webDavExternalUrl.trim().length === 0 && this.webDavInternalUrl.trim().length === 0) {
+      this.toast('WebDAV 外网地址和内网地址至少填写一个。');
+      return;
+    }
+    if (this.webDavEnabled && this.webDavUsername.trim().length === 0) {
+      this.toast('WebDAV 用户名不能为空。');
+      return;
+    }
+    if (this.webDavEnabled && this.webDavPassword.length === 0) {
+      this.toast('WebDAV 密码不能为空。');
+      return;
+    }
+    if (this.webDavEnabled && this.webDavSyncPassword.length < 8) {
+      this.toast('同步加密密码至少需要 8 个字符。');
+      return;
+    }
+    const now = this.now();
+    let externalUrl = '';
+    let internalUrl = '';
+    try {
+      externalUrl = this.normalizeWebDavUrl(this.webDavExternalUrl);
+      internalUrl = this.normalizeWebDavUrl(this.webDavInternalUrl);
+    } catch (error) {
+      this.toast((error as Error).message);
+      return;
+    }
+    this.webDavConfig = {
+      externalUrl,
+      internalUrl,
+      username: this.webDavUsername.trim(),
+      password: this.webDavPassword,
+      syncPassword: this.webDavSyncPassword,
+      enabled: this.webDavEnabled,
+      allowUntrustedHttps: this.webDavAllowUntrustedHttps,
+      updatedAtEpochSeconds: now,
+      lastSuccessAtEpochSeconds: this.webDavConfig.lastSuccessAtEpochSeconds,
+      lastError: this.webDavConfig.lastError,
+      lastEndpointUrl: this.webDavConfig.lastEndpointUrl,
+      lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
+      deviceId: this.webDavConfig.deviceId,
+    };
+    this.enqueueSync('WEBDAV_CONFIG', 'WebDAV 配置已更新', 'WEBDAV', 'config');
+    this.showWebDavDialog = false;
+    this.saveAll();
+  }
+
+  private triggerWebDavPush(): void {
+    if (!this.webDavConfig.enabled) {
+      this.toast('请先启用 WebDAV 同步。');
+      return;
+    }
+    if (this.webDavConfig.syncPassword.length < 8) {
+      this.toast('请先配置至少 8 位 WebDAV 同步加密密码。');
+      return;
+    }
+    this.isWebDavSyncing = true;
+    this.enqueueSync('WEBDAV_PUSH', '上传到 WebDAV', 'WEBDAV', 'snapshot');
+    const activeAccountCount = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0).length;
+    const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
+    WebDavSyncService.push(
+      this.webDavConfig,
+      this.createWebDavSyncPayload(),
+      this.createWebDavManifest(activeAccountCount, activeLoginCount),
+    ).then((result: WebDavSyncResult) => {
+      this.completePendingSync();
+      this.updateWebDavSuccess(result.endpointUrl, result.etag);
+      this.saveAll();
+      this.toast(`${result.message} ${result.endpointUrl}`);
+    }).catch((error: Error) => {
+      this.markSyncFailure(error.message);
+      this.saveAll();
+      this.toast(error.message);
+    }).finally(() => {
+      this.isWebDavSyncing = false;
+    });
+  }
+
+  private triggerWebDavPull(): void {
+    if (!this.webDavConfig.enabled) {
+      this.toast('请先启用 WebDAV 同步。');
+      return;
+    }
+    if (this.webDavConfig.syncPassword.length < 8) {
+      this.toast('请先配置至少 8 位 WebDAV 同步加密密码。');
+      return;
+    }
+    this.isWebDavSyncing = true;
+    this.webDavDiagnosticLines = [];
+    this.reportWebDavStep('开始从远端恢复。');
+    WebDavSyncService.pull(this.webDavConfig, (message: string) => this.reportWebDavStep(message)).then((result: WebDavPullResult) => {
+      this.reportWebDavStep('步骤5 指令：解析远端备份 JSON。提示：开始。');
+      let payload: HarmonyBackupPayload;
+      try {
+        payload = this.parseHarmonyBackupPayload(result.backupText);
+      } catch (error) {
+        throw new Error(`步骤5 指令：解析远端备份 JSON。提示：停止：${(error as Error).message}`);
+      }
+      this.reportWebDavStep(`步骤5 提示：解析成功，验证码 ${payload.accounts.length} 个，密码账号 ${payload.vaultLogins.length} 个。`);
+      this.reportWebDavStep('步骤6 指令：检查本地与远端冲突。提示：开始。');
+      const conflicts = this.buildSyncConflicts(payload);
+      this.reportWebDavStep(`步骤6 提示：发现 ${conflicts.length} 条冲突。`);
+      if (conflicts.length > 0) {
+        this.pendingRemoteAccounts = payload.accounts;
+        this.pendingRemoteGroups = payload.vaultGroups;
+        this.pendingRemoteUrls = payload.vaultUrls;
+        this.pendingRemoteLogins = payload.vaultLogins;
+        this.pendingRemoteOtpTombstones = payload.deletedOtpTombstones;
+        this.pendingRemoteVaultTombstones = payload.deletedVaultTombstones;
+        this.pendingPullEndpointUrl = result.endpointUrl;
+        this.pendingPullEtag = result.etag;
+        this.conflictItems = conflicts;
+        this.showConflictDialog = true;
+        this.toast(`检测到 ${conflicts.length} 条冲突，请确认。`);
+        return;
+      }
+      this.reportWebDavStep('步骤7 指令：写入本地数据。提示：开始。');
+      try {
+        this.applyRemotePayload(payload, []);
+        this.updateWebDavSuccess(result.endpointUrl, result.etag);
+        this.saveAll();
+      } catch (error) {
+        throw new Error(`步骤7 指令：写入本地数据。提示：停止：${(error as Error).message}`);
+      }
+      this.reportWebDavStep('步骤7 提示：本地写入完成。');
+      this.toast(`已从 WebDAV 同步：${result.endpointUrl}`);
+    }).catch((error: Error) => {
+      this.markSyncFailure(error.message);
+      this.saveAll();
+      this.reportWebDavStep(`停止：${error.message}`);
+      this.toast('从远端恢复失败，请查看 WebDAV 诊断日志。');
+    }).finally(() => {
+      this.isWebDavSyncing = false;
+    });
+  }
+
+  private reportWebDavStep(message: string): void {
+    const timestamp = new Date().toLocaleTimeString();
+    const nextLines = this.webDavDiagnosticLines.concat([{
+      id: `${Date.now()}-${Math.floor(Math.random() * 1000000)}`,
+      text: `${timestamp} ${message}`,
+    }]);
+    this.webDavDiagnosticLines = nextLines.length > 50 ? nextLines.slice(nextLines.length - 50) : nextLines;
+  }
+
+  private createExportJson(): string {
+    const payload: HarmonyBackupPayload = {
+      accounts: this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0),
+      vaultGroups: this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0),
+      vaultUrls: this.vaultUrls.filter((url: VaultGroupUrl): boolean => {
+        return this.vaultGroups.some((group: VaultGroup): boolean => group.id === url.groupId && group.deletedAtEpochSeconds === 0);
+      }),
+      vaultLogins: this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0),
+      deletedOtpTombstones: [],
+      deletedVaultTombstones: [],
+      deviceId: this.ensureWebDavDeviceId(),
+    };
+    const document: HarmonyBackupDocument = {
+      format: 'com.liaofl.2fa.harmony.plaintext',
+      version: 1,
+      created_at_epoch_seconds: this.now(),
+      payload,
+    };
+    return JSON.stringify(document, null, 2);
+  }
+
+  private createWebDavSyncPayload(): string {
+    const deviceId = this.ensureWebDavDeviceId();
+    const activeAccounts = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0);
+    const activeGroups = this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0);
+    const activeGroupIds = activeGroups.map((group: VaultGroup): string => group.id);
+    const activeUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => activeGroupIds.indexOf(url.groupId) >= 0);
+    const activeLogins = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0);
+    const payload: WebDavSyncPayloadJson = {
+      schema_version: 1,
+      device_id: deviceId,
+      accounts: activeAccounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
+      deleted_otp_tombstones: this.accounts
+        .filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds > 0)
+        .map((account: OtpDisplayAccount): WebDavOtpTombstoneJson => {
+          const tombstone: WebDavOtpTombstoneJson = {
+            account_id: account.id,
+            secret_hash: this.accountSecretHash(account),
+            deleted_at: this.epochToIso(account.deletedAtEpochSeconds),
+          };
+          return tombstone;
+        }),
+      vault: {
+        groups: activeGroups.map((group: VaultGroup): WebDavGroupJson => this.groupToWebDavJson(group)),
+        urls: activeUrls.map((url: VaultGroupUrl): WebDavGroupUrlJson => this.groupUrlToWebDavJson(url)),
+        logins: activeLogins.map((login: VaultLogin): WebDavLoginJson => this.loginToWebDavJson(login)),
+        deleted_vault_tombstones: this.createDeletedVaultTombstoneJson(),
+      },
+      exported_by: {
+        platform: 'harmony',
+        app_version: '0.1.0',
+      },
+    };
+    return JSON.stringify(payload, null, 2);
+  }
+
+  private createWebDavManifest(accountCount: number, vaultLoginCount: number): string {
+    const manifest: WebDavManifestJson = {
+      schemaVersion: 1,
+      app: '2FA App',
+      updatedAt: new Date().toISOString(),
+      deviceId: this.ensureWebDavDeviceId(),
+      appVersion: '0.1.0',
+      backupFile: 'backup.enc.json',
+      accountCount,
+      vaultLoginCount,
+    };
+    return JSON.stringify(manifest, null, 2);
+  }
+
+  private parseImportText(text: string): OtpDisplayAccount[] {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
+      throw new Error('导入内容为空。');
+    }
+    if (trimmed.startsWith('otpauth://')) {
+      return this.parseOtpLines(trimmed);
+    }
+    if (trimmed.includes('\notpauth://')) {
+      return this.parseOtpLines(trimmed);
+    }
+    const root = JSON.parse(trimmed) as Record<string, Object>;
+    if (root['services'] !== undefined) {
+      return this.parseTwoFasJson(root);
+    }
+    const payload = (root['payload'] ?? root) as Record<string, Object>;
+    const accounts = payload['accounts'] as Object[];
+    if (accounts === undefined) {
+      throw new Error('备份 JSON 中没有 accounts。');
+    }
+    return accounts.map((item: Object): OtpDisplayAccount => {
+      return this.accountFromJson(item as Record<string, Object>);
+    });
+  }
+
+  private parseOtpLines(text: string): OtpDisplayAccount[] {
+    const result: OtpDisplayAccount[] = [];
+    text.split('\n').forEach((line: string) => {
+      const value = line.trim();
+      if (value.length > 0 && !value.startsWith('#')) {
+        result.push(parseOtpAuthUri(value));
+      }
+    });
+    return result;
+  }
+
+  private parseTwoFasJson(root: Record<string, Object>): OtpDisplayAccount[] {
+    const services = root['services'] as Object[];
+    const result: OtpDisplayAccount[] = [];
+    services.forEach((item: Object) => {
+      const service = item as Record<string, Object>;
+      const otp = service['otp'] as Record<string, Object>;
+      if (otp !== undefined && otp['link'] !== undefined) {
+        result.push(parseOtpAuthUri(`${otp['link']}`));
+      } else if (service['secret'] !== undefined) {
+        result.push(createOtpAccount({
+          issuer: `${service['name'] ?? '未命名'}`,
+          accountName: `${service['name'] ?? 'account'}`,
+          secretBase32: `${service['secret']}`,
+          type: OtpType.TOTP,
+          algorithm: OtpAlgorithm.SHA1,
+          digits: 6,
+          periodSeconds: 30,
+          counter: 0,
+        }));
+      }
+    });
+    return result;
+  }
+
+  private accountFromJson(item: Record<string, Object>): OtpDisplayAccount {
+    const typeText = `${item['token_type'] ?? item['type'] ?? 'TOTP'}`.toUpperCase();
+    const algorithmText = `${item['algorithm'] ?? 'SHA1'}`.toUpperCase();
+    const type = typeText === OtpType.HOTP ? OtpType.HOTP : typeText === OtpType.STEAM ? OtpType.STEAM : OtpType.TOTP;
+    const algorithm = algorithmText === OtpAlgorithm.SHA256 ? OtpAlgorithm.SHA256 :
+      algorithmText === OtpAlgorithm.SHA512 ? OtpAlgorithm.SHA512 : OtpAlgorithm.SHA1;
+    const built = createOtpAccount({
+      issuer: `${item['issuer'] ?? ''}`,
+      accountName: `${item['account_name'] ?? item['accountName'] ?? item['account'] ?? ''}`,
+      secretBase32: `${item['secret_base32'] ?? item['secretBase32'] ?? item['secret'] ?? ''}`,
+      type,
+      algorithm,
+      digits: Number.parseInt(`${item['digits'] ?? (type === OtpType.STEAM ? 5 : 6)}`, 10),
+      periodSeconds: Number.parseInt(`${item['period_seconds'] ?? item['periodSeconds'] ?? 30}`, 10),
+      counter: Number.parseInt(`${item['counter'] ?? 0}`, 10),
+    });
+    return this.copyAccount(built, {
+      id: `${item['id'] ?? built.id}`,
+      favorite: `${item['favorite'] ?? built.favorite}` === 'true',
+      sortIndex: Number.parseInt(`${item['sortIndex'] ?? item['sort_index'] ?? built.sortIndex}`, 10),
+      createdAtEpochSeconds: this.parseEpochSeconds(item['createdAtEpochSeconds'] ?? item['created_at'], built.createdAtEpochSeconds),
+      updatedAtEpochSeconds: this.parseEpochSeconds(item['updatedAtEpochSeconds'] ?? item['updated_at'], built.updatedAtEpochSeconds),
+      deletedAtEpochSeconds: Number.parseInt(`${item['deletedAtEpochSeconds'] ?? 0}`, 10),
+    });
+  }
+
+  private accountToWebDavJson(account: OtpDisplayAccount): WebDavAccountJson {
+    const value: WebDavAccountJson = {
+      id: account.id,
+      issuer: account.issuer,
+      account_name: account.accountName,
+      secret_base32: normalizeSecret(account.secretBase32),
+      token_type: account.type,
+      algorithm: account.algorithm,
+      digits: account.digits,
+      period_seconds: account.periodSeconds,
+      counter: account.counter,
+      favorite: account.favorite,
+      sort_index: account.sortIndex,
+      created_at: this.epochToIso(account.createdAtEpochSeconds),
+      updated_at: this.epochToIso(account.updatedAtEpochSeconds),
+    };
+    return value;
+  }
+
+  private groupToWebDavJson(group: VaultGroup): WebDavGroupJson {
+    const value: WebDavGroupJson = {
+      id: group.id,
+      name: group.name,
+      sort_index: group.sortIndex,
+      created_at: this.epochToIso(group.createdAtEpochSeconds),
+      updated_at: this.epochToIso(group.updatedAtEpochSeconds),
+    };
+    return value;
+  }
+
+  private groupFromWebDavJson(item: Record<string, Object>): VaultGroup {
+    const now = this.now();
+    return {
+      id: `${item['id'] ?? this.newId('group')}`,
+      name: `${item['name'] ?? '未命名分组'}`,
+      sortIndex: Number.parseInt(`${item['sort_index'] ?? 0}`, 10),
+      createdAtEpochSeconds: this.parseEpochSeconds(item['created_at'], now),
+      updatedAtEpochSeconds: this.parseEpochSeconds(item['updated_at'], now),
+      deletedAtEpochSeconds: 0,
+    };
+  }
+
+  private groupUrlToWebDavJson(url: VaultGroupUrl): WebDavGroupUrlJson {
+    return {
+      id: url.id,
+      group_id: url.groupId,
+      label: url.label,
+      url: url.url,
+      sort_index: url.sortIndex,
+    };
+  }
+
+  private groupUrlFromWebDavJson(item: Record<string, Object>): VaultGroupUrl {
+    return {
+      id: `${item['id'] ?? this.newId('url')}`,
+      groupId: `${item['group_id'] ?? ''}`,
+      label: `${item['label'] ?? ''}`,
+      url: `${item['url'] ?? ''}`,
+      sortIndex: Number.parseInt(`${item['sort_index'] ?? 0}`, 10),
+    };
+  }
+
+  private loginToWebDavJson(login: VaultLogin): WebDavLoginJson {
+    const linkedIds: string[] = login.linkedOtpAccountId.length > 0 ? [login.linkedOtpAccountId] : [];
+    const value: WebDavLoginJson = {
+      id: login.id,
+      group_id: login.groupId,
+      title: login.title,
+      username: login.username,
+      password: login.password,
+      notes: login.notes,
+      sort_index: login.sortIndex,
+      created_at: this.epochToIso(login.createdAtEpochSeconds),
+      updated_at: this.epochToIso(login.updatedAtEpochSeconds),
+      linked_otp_account_ids: linkedIds,
+    };
+    return value;
+  }
+
+  private loginFromWebDavJson(item: Record<string, Object>): VaultLogin {
+    const now = this.now();
+    const linked = (item['linked_otp_account_ids'] ?? []) as Object[];
+    return {
+      id: `${item['id'] ?? this.newId('login')}`,
+      groupId: `${item['group_id'] ?? ''}`,
+      title: `${item['title'] ?? '未命名账号'}`,
+      username: `${item['username'] ?? ''}`,
+      password: `${item['password'] ?? ''}`,
+      notes: `${item['notes'] ?? ''}`,
+      linkedOtpAccountId: linked.length > 0 ? `${linked[0]}` : '',
+      sortIndex: Number.parseInt(`${item['sort_index'] ?? 0}`, 10),
+      createdAtEpochSeconds: this.parseEpochSeconds(item['created_at'], now),
+      updatedAtEpochSeconds: this.parseEpochSeconds(item['updated_at'], now),
+      deletedAtEpochSeconds: 0,
+    };
+  }
+
+  private otpTombstoneFromWebDavJson(item: Record<string, Object>): DeletedOtpTombstonePayload {
+    return {
+      accountId: `${item['account_id'] ?? ''}`,
+      secretHash: `${item['secret_hash'] ?? ''}`,
+      deletedAtEpochSeconds: this.parseEpochSeconds(item['deleted_at'], this.now()),
+    };
+  }
+
+  private vaultTombstoneFromWebDavJson(item: Record<string, Object>): DeletedVaultTombstonePayload {
+    return {
+      entityType: `${item['entity_type'] ?? ''}`,
+      entityId: `${item['entity_id'] ?? ''}`,
+      deletedAtEpochSeconds: this.parseEpochSeconds(item['deleted_at'], this.now()),
+    };
+  }
+
+  private createDeletedVaultTombstoneJson(): WebDavVaultTombstoneJson[] {
+    let tombstones: WebDavVaultTombstoneJson[] = [];
+    this.vaultGroups
+      .filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds > 0)
+      .forEach((group: VaultGroup) => {
+        const tombstone: WebDavVaultTombstoneJson = {
+          entity_type: 'GROUP',
+          entity_id: group.id,
+          deleted_at: this.epochToIso(group.deletedAtEpochSeconds),
+        };
+        tombstones = tombstones.concat([tombstone]);
+      });
+    this.vaultLogins
+      .filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds > 0)
+      .forEach((login: VaultLogin) => {
+        const tombstone: WebDavVaultTombstoneJson = {
+          entity_type: 'LOGIN',
+          entity_id: login.id,
+          deleted_at: this.epochToIso(login.deletedAtEpochSeconds),
+        };
+        tombstones = tombstones.concat([tombstone]);
+      });
+    return tombstones;
+  }
+
+  private parseEpochSeconds(value: Object | undefined, fallback: number): number {
+    if (value === undefined) {
+      return fallback;
+    }
+    const text = `${value}`;
+    const numeric = Number.parseInt(text, 10);
+    if (Number.isFinite(numeric) && `${numeric}` === text) {
+      return numeric;
+    }
+    const millis = new Date(text).getTime();
+    return Number.isFinite(millis) ? Math.floor(millis / 1000) : fallback;
+  }
+
+  private epochToIso(epochSeconds: number): string {
+    return new Date(epochSeconds * 1000).toISOString();
+  }
+
+  private accountSecretHash(account: OtpDisplayAccount): string {
+    try {
+      const md = cryptoFramework.createMd('SHA256');
+      md.updateSync({ data: new Uint8Array(decodeBase32(account.secretBase32)) });
+      return bytesToHex(md.digestSync().data);
+    } catch (_) {
+      return normalizeSecret(account.secretBase32);
+    }
+  }
+
+  private accountContentEquals(left: OtpDisplayAccount, right: OtpDisplayAccount): boolean {
+    return left.issuer === right.issuer &&
+      left.accountName === right.accountName &&
+      this.accountSecretHash(left) === this.accountSecretHash(right) &&
+      left.type === right.type &&
+      left.algorithm === right.algorithm &&
+      left.digits === right.digits &&
+      left.periodSeconds === right.periodSeconds &&
+      left.counter === right.counter &&
+      left.favorite === right.favorite &&
+      left.sortIndex === right.sortIndex &&
+      left.deletedAtEpochSeconds === right.deletedAtEpochSeconds;
+  }
+
+  private groupContentEquals(left: VaultGroup, right: VaultGroup): boolean {
+    return left.name === right.name &&
+      left.sortIndex === right.sortIndex &&
+      left.deletedAtEpochSeconds === right.deletedAtEpochSeconds;
+  }
+
+  private groupUrlContentEquals(left: VaultGroupUrl, right: VaultGroupUrl): boolean {
+    return left.groupId === right.groupId &&
+      left.label === right.label &&
+      left.url === right.url &&
+      left.sortIndex === right.sortIndex;
+  }
+
+  private loginContentEquals(left: VaultLogin, right: VaultLogin): boolean {
+    return left.groupId === right.groupId &&
+      left.title === right.title &&
+      left.username === right.username &&
+      left.password === right.password &&
+      left.notes === right.notes &&
+      left.linkedOtpAccountId === right.linkedOtpAccountId &&
+      left.sortIndex === right.sortIndex &&
+      left.deletedAtEpochSeconds === right.deletedAtEpochSeconds;
+  }
+
+  private mergeAccounts(existing: OtpDisplayAccount[], imported: OtpDisplayAccount[]): OtpDisplayAccount[] {
+    let next = existing.slice();
+    imported.forEach((account: OtpDisplayAccount) => {
+      const duplicate = next.find((item: OtpDisplayAccount): boolean => {
+        return item.secretBase32 === account.secretBase32 || item.id === account.id;
+      });
+      if (duplicate === undefined) {
+        next = next.concat([account]);
+      } else {
+        next = next.map((item: OtpDisplayAccount): OtpDisplayAccount => {
+          if (item.id !== duplicate.id) {
+            return item;
+          }
+          return account.updatedAtEpochSeconds >= item.updatedAtEpochSeconds ? account : item;
+        });
+      }
+    });
+    return this.sortAccounts(next);
+  }
+
+  private mergeGroups(existing: VaultGroup[], imported: VaultGroup[]): VaultGroup[] {
+    let next = existing.slice();
+    imported.forEach((group: VaultGroup) => {
+      const duplicate = next.find((item: VaultGroup): boolean => item.id === group.id);
+      if (duplicate === undefined) {
+        next = next.concat([group]);
+      } else {
+        next = next.map((item: VaultGroup): VaultGroup => {
+          if (item.id !== group.id) {
+            return item;
+          }
+          return group.updatedAtEpochSeconds >= item.updatedAtEpochSeconds ? group : item;
+        });
+      }
+    });
+    return this.sortGroups(next);
+  }
+
+  private mergeUrls(existing: VaultGroupUrl[], imported: VaultGroupUrl[]): VaultGroupUrl[] {
+    let next = existing.slice();
+    imported.forEach((url: VaultGroupUrl) => {
+      const duplicate = next.find((item: VaultGroupUrl): boolean => item.id === url.id);
+      if (duplicate === undefined) {
+        next = next.concat([url]);
+      } else {
+        next = next.map((item: VaultGroupUrl): VaultGroupUrl => item.id === url.id ? url : item);
+      }
+    });
+    return this.sortUrls(next);
+  }
+
+  private mergeLogins(existing: VaultLogin[], imported: VaultLogin[]): VaultLogin[] {
+    let next = existing.slice();
+    imported.forEach((login: VaultLogin) => {
+      const duplicate = next.find((item: VaultLogin): boolean => item.id === login.id);
+      if (duplicate === undefined) {
+        next = next.concat([login]);
+      } else {
+        next = next.map((item: VaultLogin): VaultLogin => {
+          if (item.id !== login.id) {
+            return item;
+          }
+          return login.updatedAtEpochSeconds >= item.updatedAtEpochSeconds ? login : item;
+        });
+      }
+    });
+    return this.sortLogins(next);
+  }
+
+  private buildSyncConflicts(payload: HarmonyBackupPayload): SyncConflictItem[] {
+    let conflicts: SyncConflictItem[] = [];
+    const lastSyncedAt = this.webDavConfig.lastSuccessAtEpochSeconds;
+    payload.accounts.forEach((remote: OtpDisplayAccount) => {
+      const local = this.accounts.find((item: OtpDisplayAccount): boolean => item.id === remote.id) ??
+        this.accounts.find((item: OtpDisplayAccount): boolean => this.accountSecretHash(item) === this.accountSecretHash(remote));
+      if (local !== undefined &&
+        !this.accountContentEquals(local, remote) &&
+        this.isUpdateConflict(local.updatedAtEpochSeconds, remote.updatedAtEpochSeconds, lastSyncedAt)) {
+        conflicts = conflicts.concat([this.createConflictItem(
+          `OTP:${remote.id}`,
+          'OTP',
+          `2FA：${remote.issuer} / ${remote.accountName}`,
+          this.otpSummary(local),
+          this.otpSummary(remote),
+          local.updatedAtEpochSeconds,
+          remote.updatedAtEpochSeconds,
+        )]);
+      }
+    });
+    payload.vaultGroups.forEach((remote: VaultGroup) => {
+      const local = this.vaultGroups.find((item: VaultGroup): boolean => item.id === remote.id);
+      if (local !== undefined &&
+        !this.groupContentEquals(local, remote) &&
+        this.isUpdateConflict(local.updatedAtEpochSeconds, remote.updatedAtEpochSeconds, lastSyncedAt)) {
+        conflicts = conflicts.concat([this.createConflictItem(
+          `VAULT_GROUP:${remote.id}`,
+          'VAULT_GROUP',
+          `密码库分组：${remote.name}`,
+          this.groupSummary(local),
+          this.groupSummary(remote),
+          local.updatedAtEpochSeconds,
+          remote.updatedAtEpochSeconds,
+        )]);
+      }
+    });
+    payload.vaultLogins.forEach((remote: VaultLogin) => {
+      const local = this.vaultLogins.find((item: VaultLogin): boolean => item.id === remote.id);
+      if (local !== undefined &&
+        !this.loginContentEquals(local, remote) &&
+        this.isUpdateConflict(local.updatedAtEpochSeconds, remote.updatedAtEpochSeconds, lastSyncedAt)) {
+        conflicts = conflicts.concat([this.createConflictItem(
+          `VAULT_LOGIN:${remote.id}`,
+          'VAULT_LOGIN',
+          `账号密码：${remote.title}`,
+          this.loginSummary(local),
+          this.loginSummary(remote),
+          local.updatedAtEpochSeconds,
+          remote.updatedAtEpochSeconds,
+        )]);
+      }
+    });
+    return conflicts;
+  }
+
+  private isUpdateConflict(localUpdatedAtEpochSeconds: number, remoteUpdatedAtEpochSeconds: number, lastSyncedAtEpochSeconds: number): boolean {
+    if (lastSyncedAtEpochSeconds <= 0) {
+      return true;
+    }
+    return localUpdatedAtEpochSeconds > lastSyncedAtEpochSeconds && remoteUpdatedAtEpochSeconds > lastSyncedAtEpochSeconds;
+  }
+
+  private createConflictItem(
+    key: string,
+    entityType: string,
+    title: string,
+    localSummary: string,
+    remoteSummary: string,
+    localUpdatedAtEpochSeconds: number,
+    remoteUpdatedAtEpochSeconds: number,
+  ): SyncConflictItem {
+    return {
+      key,
+      entityType,
+      title,
+      localSummary,
+      remoteSummary,
+      localUpdatedAtEpochSeconds,
+      remoteUpdatedAtEpochSeconds,
+      choice: remoteUpdatedAtEpochSeconds >= localUpdatedAtEpochSeconds ? 'REMOTE' : 'LOCAL',
+    };
+  }
+
+  private applyRemotePayload(payload: HarmonyBackupPayload, conflicts: SyncConflictItem[]): void {
+    this.accounts = this.applyOtpTombstones(
+      this.mergeAccountsWithChoices(this.accounts, payload.accounts, conflicts, 'OTP'),
+      payload.deletedOtpTombstones,
+      conflicts,
+    );
+    this.vaultGroups = this.mergeGroupsWithChoices(this.vaultGroups, payload.vaultGroups, conflicts);
+    this.vaultUrls = this.mergeUrls(this.vaultUrls, payload.vaultUrls);
+    this.vaultLogins = this.mergeLoginsWithChoices(this.vaultLogins, payload.vaultLogins, conflicts);
+    this.applyVaultTombstones(payload.deletedVaultTombstones, conflicts);
+  }
+
+  private mergeAccountsWithChoices(
+    existing: OtpDisplayAccount[],
+    remoteItems: OtpDisplayAccount[],
+    conflicts: SyncConflictItem[],
+    entityType: string,
+  ): OtpDisplayAccount[] {
+    let next = existing.slice();
+    remoteItems.forEach((remote: OtpDisplayAccount) => {
+      const choice = this.conflictChoice(conflicts, `${entityType}:${remote.id}`);
+      if (choice === 'LOCAL') {
+        return;
+      }
+      const index = next.findIndex((item: OtpDisplayAccount): boolean => {
+        return item.id === remote.id || this.accountSecretHash(item) === this.accountSecretHash(remote);
+      });
+      if (index < 0) {
+        next = next.concat([remote]);
+      } else {
+        const localId = next[index].id;
+        next = next.map((item: OtpDisplayAccount): OtpDisplayAccount => {
+          if (item.id !== localId) {
+            return item;
+          }
+          return this.copyAccount(remote, { id: localId });
+        });
+      }
+    });
+    return this.sortAccounts(next);
+  }
+
+  private mergeGroupsWithChoices(
+    existing: VaultGroup[],
+    remoteItems: VaultGroup[],
+    conflicts: SyncConflictItem[],
+  ): VaultGroup[] {
+    let next = existing.slice();
+    remoteItems.forEach((remote: VaultGroup) => {
+      const choice = this.conflictChoice(conflicts, `VAULT_GROUP:${remote.id}`);
+      if (choice === 'LOCAL') {
+        return;
+      }
+      const index = next.findIndex((item: VaultGroup): boolean => item.id === remote.id);
+      if (index < 0) {
+        next = next.concat([remote]);
+      } else {
+        next = next.map((item: VaultGroup): VaultGroup => item.id === remote.id ? remote : item);
+      }
+    });
+    return this.sortGroups(next);
+  }
+
+  private mergeLoginsWithChoices(
+    existing: VaultLogin[],
+    remoteItems: VaultLogin[],
+    conflicts: SyncConflictItem[],
+  ): VaultLogin[] {
+    let next = existing.slice();
+    remoteItems.forEach((remote: VaultLogin) => {
+      const choice = this.conflictChoice(conflicts, `VAULT_LOGIN:${remote.id}`);
+      if (choice === 'LOCAL') {
+        return;
+      }
+      const index = next.findIndex((item: VaultLogin): boolean => item.id === remote.id);
+      if (index < 0) {
+        next = next.concat([remote]);
+      } else {
+        next = next.map((item: VaultLogin): VaultLogin => item.id === remote.id ? remote : item);
+      }
+    });
+    return this.sortLogins(next);
+  }
+
+  private applyOtpTombstones(
+    accounts: OtpDisplayAccount[],
+    tombstones: DeletedOtpTombstonePayload[],
+    conflicts: SyncConflictItem[],
+  ): OtpDisplayAccount[] {
+    let next = accounts.slice();
+    tombstones.forEach((tombstone: DeletedOtpTombstonePayload) => {
+      const choice = this.conflictChoice(conflicts, `OTP:${tombstone.accountId}`);
+      if (choice === 'LOCAL') {
+        return;
+      }
+      next = next.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+        if (account.id !== tombstone.accountId && this.accountSecretHash(account) !== tombstone.secretHash) {
+          return account;
+        }
+        if (account.updatedAtEpochSeconds > tombstone.deletedAtEpochSeconds) {
+          return account;
+        }
+        return this.copyAccount(account, {
+          deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+          updatedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+        });
+      });
+    });
+    return this.sortAccounts(next);
+  }
+
+  private applyVaultTombstones(tombstones: DeletedVaultTombstonePayload[], conflicts: SyncConflictItem[]): void {
+    tombstones.forEach((tombstone: DeletedVaultTombstonePayload) => {
+      const conflictKey = `VAULT_${tombstone.entityType}:${tombstone.entityId}`;
+      if (this.conflictChoice(conflicts, conflictKey) === 'LOCAL') {
+        return;
+      }
+      if (tombstone.entityType === 'GROUP') {
+        this.vaultGroups = this.vaultGroups.map((group: VaultGroup): VaultGroup => {
+          if (group.id !== tombstone.entityId || group.updatedAtEpochSeconds > tombstone.deletedAtEpochSeconds) {
+            return group;
+          }
+          return this.copyGroup(group, {
+            deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+            updatedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+          });
+        });
+        this.vaultLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+          if (login.groupId !== tombstone.entityId || login.updatedAtEpochSeconds > tombstone.deletedAtEpochSeconds) {
+            return login;
+          }
+          return this.copyLogin(login, {
+            deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+            updatedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+          });
+        });
+      }
+      if (tombstone.entityType === 'LOGIN') {
+        this.vaultLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+          if (login.id !== tombstone.entityId || login.updatedAtEpochSeconds > tombstone.deletedAtEpochSeconds) {
+            return login;
+          }
+          return this.copyLogin(login, {
+            deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+            updatedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+          });
+        });
+      }
+    });
+    this.vaultGroups = this.sortGroups(this.vaultGroups);
+    this.vaultLogins = this.sortLogins(this.vaultLogins);
+  }
+
+  private conflictChoice(conflicts: SyncConflictItem[], key: string): string {
+    const conflict = conflicts.find((item: SyncConflictItem): boolean => item.key === key);
+    return conflict === undefined ? 'REMOTE' : conflict.choice;
+  }
+
+  private selectAllConflicts(choice: string): void {
+    this.conflictItems = this.conflictItems.map((item: SyncConflictItem): SyncConflictItem => {
+      return this.copyConflictItem(item, choice);
+    });
+  }
+
+  private selectConflict(key: string, choice: string): void {
+    this.conflictItems = this.conflictItems.map((item: SyncConflictItem): SyncConflictItem => {
+      if (item.key !== key) {
+        return item;
+      }
+      return this.copyConflictItem(item, choice);
+    });
+  }
+
+  private confirmConflictChoices(): void {
+    const payload: HarmonyBackupPayload = {
+      accounts: this.pendingRemoteAccounts,
+      vaultGroups: this.pendingRemoteGroups,
+      vaultUrls: this.pendingRemoteUrls,
+      vaultLogins: this.pendingRemoteLogins,
+      deletedOtpTombstones: this.pendingRemoteOtpTombstones,
+      deletedVaultTombstones: this.pendingRemoteVaultTombstones,
+      deviceId: '',
+    };
+    this.applyRemotePayload(payload, this.conflictItems);
+    this.clearRemoteAcceptedPendingItems(this.conflictItems);
+    this.updateWebDavSuccess(this.pendingPullEndpointUrl, this.pendingPullEtag);
+    this.showConflictDialog = false;
+    this.pendingRemoteAccounts = [];
+    this.pendingRemoteGroups = [];
+    this.pendingRemoteUrls = [];
+    this.pendingRemoteLogins = [];
+    this.pendingRemoteOtpTombstones = [];
+    this.pendingRemoteVaultTombstones = [];
+    this.pendingPullEndpointUrl = '';
+    this.pendingPullEtag = '';
+    this.conflictItems = [];
+    this.saveAll();
+    this.toast('冲突已按选择同步。');
+  }
+
+  private copyConflictItem(item: SyncConflictItem, choice: string): SyncConflictItem {
+    return {
+      key: item.key,
+      entityType: item.entityType,
+      title: item.title,
+      localSummary: item.localSummary,
+      remoteSummary: item.remoteSummary,
+      localUpdatedAtEpochSeconds: item.localUpdatedAtEpochSeconds,
+      remoteUpdatedAtEpochSeconds: item.remoteUpdatedAtEpochSeconds,
+      choice,
+    };
+  }
+
+  private otpSummary(account: OtpDisplayAccount): string {
+    return `${account.issuer} / ${account.accountName} / ${account.type} / 更新 ${account.updatedAtEpochSeconds}`;
+  }
+
+  private groupSummary(group: VaultGroup): string {
+    return `${group.name} / ${group.deletedAtEpochSeconds > 0 ? '已删除' : '正常'} / 更新 ${group.updatedAtEpochSeconds}`;
+  }
+
+  private loginSummary(login: VaultLogin): string {
+    return `${login.title} / ${login.username} / ${login.deletedAtEpochSeconds > 0 ? '已删除' : '正常'} / 更新 ${login.updatedAtEpochSeconds}`;
+  }
+
+  private changedAccountIds(existing: OtpDisplayAccount[], next: OtpDisplayAccount[]): string[] {
+    let ids: string[] = [];
+    existing.forEach((item: OtpDisplayAccount) => {
+      const nextItem = next.find((candidate: OtpDisplayAccount): boolean => candidate.id === item.id);
+      if (nextItem === undefined || nextItem.updatedAtEpochSeconds !== item.updatedAtEpochSeconds) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    next.forEach((item: OtpDisplayAccount) => {
+      const existingItem = existing.find((candidate: OtpDisplayAccount): boolean => candidate.id === item.id);
+      if (existingItem === undefined) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    return ids;
+  }
+
+  private changedGroupIds(existing: VaultGroup[], next: VaultGroup[]): string[] {
+    let ids: string[] = [];
+    existing.forEach((item: VaultGroup) => {
+      const nextItem = next.find((candidate: VaultGroup): boolean => candidate.id === item.id);
+      if (nextItem === undefined || nextItem.updatedAtEpochSeconds !== item.updatedAtEpochSeconds) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    next.forEach((item: VaultGroup) => {
+      const existingItem = existing.find((candidate: VaultGroup): boolean => candidate.id === item.id);
+      if (existingItem === undefined) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    return ids;
+  }
+
+  private changedLoginIds(existing: VaultLogin[], next: VaultLogin[]): string[] {
+    let ids: string[] = [];
+    existing.forEach((item: VaultLogin) => {
+      const nextItem = next.find((candidate: VaultLogin): boolean => candidate.id === item.id);
+      if (nextItem === undefined || nextItem.updatedAtEpochSeconds !== item.updatedAtEpochSeconds) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    next.forEach((item: VaultLogin) => {
+      const existingItem = existing.find((candidate: VaultLogin): boolean => candidate.id === item.id);
+      if (existingItem === undefined) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    return ids;
+  }
+
+  private changedUrlIds(existing: VaultGroupUrl[], next: VaultGroupUrl[]): string[] {
+    let ids: string[] = [];
+    existing.forEach((item: VaultGroupUrl) => {
+      const nextItem = next.find((candidate: VaultGroupUrl): boolean => candidate.id === item.id);
+      if (nextItem === undefined || !this.groupUrlContentEquals(item, nextItem)) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    next.forEach((item: VaultGroupUrl) => {
+      const existingItem = existing.find((candidate: VaultGroupUrl): boolean => candidate.id === item.id);
+      if (existingItem === undefined) {
+        ids = this.addChangedId(ids, item.id);
+      }
+    });
+    return ids;
+  }
+
+  private addChangedId(ids: string[], id: string): string[] {
+    return ids.indexOf(id) >= 0 ? ids : ids.concat([id]);
+  }
+
+  private hasPendingLocalChange(entityType: string, entityId: string): boolean {
+    return this.syncOutbox.some((item: SyncOutboxItem): boolean => {
+      if (item.status !== 'PENDING') {
+        return false;
+      }
+      if (item.entityType === entityType && (item.entityId === entityId || item.entityId.length === 0)) {
+        return true;
+      }
+      return (entityType === 'GROUP' || entityType === 'LOGIN') &&
+        item.entityType === 'VAULT' &&
+        (item.entityId === entityId || item.entityId.length === 0);
+    });
+  }
+
+  private clearRemoteAcceptedPendingItems(conflicts: SyncConflictItem[]): void {
+    this.syncOutbox = this.syncOutbox.filter((item: SyncOutboxItem): boolean => {
+      if (item.status !== 'PENDING' || item.entityId.length === 0) {
+        return true;
+      }
+      const acceptedRemote = conflicts.find((conflict: SyncConflictItem): boolean => {
+        const entityType = item.entityType === 'GROUP' ? 'VAULT_GROUP' :
+          item.entityType === 'LOGIN' ? 'VAULT_LOGIN' : item.entityType;
+        return conflict.choice === 'REMOTE' &&
+          conflict.entityType === entityType &&
+          conflict.key === `${entityType}:${item.entityId}`;
+      });
+      return acceptedRemote === undefined;
+    });
+  }
+
+  private enqueueSync(operation: string, label: string, entityType: string, entityId: string): void {
+    const now = this.now();
+    this.syncOutbox = this.syncOutbox.concat([{
+      id: this.newId('sync'),
+      operation,
+      operationLabel: label,
+      entityType,
+      entityId,
+      status: 'PENDING',
+      createdAtEpochSeconds: now,
+      updatedAtEpochSeconds: now,
+      attempts: 0,
+      lastError: '',
+    }]);
+  }
+
+  private completePendingSync(): void {
+    this.syncOutbox = this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.status !== 'PENDING');
+  }
+
+  private markSyncFailure(message: string): void {
+    const now = this.now();
+    this.syncOutbox = this.syncOutbox.map((item: SyncOutboxItem): SyncOutboxItem => {
+      if (item.status !== 'PENDING') {
+        return item;
+      }
+      return {
+        id: item.id,
+        operation: item.operation,
+        operationLabel: item.operationLabel,
+        entityType: item.entityType,
+        entityId: item.entityId,
+        status: now - item.createdAtEpochSeconds > 7 * 24 * 60 * 60 ? 'EXPIRED' : 'PENDING',
+        createdAtEpochSeconds: item.createdAtEpochSeconds,
+        updatedAtEpochSeconds: now,
+        attempts: item.attempts + 1,
+        lastError: message,
+      };
+    });
+    this.webDavConfig = {
+      externalUrl: this.webDavConfig.externalUrl,
+      internalUrl: this.webDavConfig.internalUrl,
+      username: this.webDavConfig.username,
+      password: this.webDavConfig.password,
+      syncPassword: this.webDavConfig.syncPassword,
+      enabled: this.webDavConfig.enabled,
+      allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
+      updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
+      lastSuccessAtEpochSeconds: this.webDavConfig.lastSuccessAtEpochSeconds,
+      lastError: message,
+      lastEndpointUrl: this.webDavConfig.lastEndpointUrl,
+      lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
+      deviceId: this.ensureWebDavDeviceId(),
+    };
+  }
+
+  private normalizeWebDavUrl(value: string): string {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return '';
+    }
+    const withoutFragment = trimmed.split('#')[0].split('?')[0];
+    const schemeEnd = withoutFragment.indexOf('://');
+    if (schemeEnd < 0) {
+      throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头。');
+    }
+    const scheme = withoutFragment.substring(0, schemeEnd).toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头。');
+    }
+    const afterScheme = withoutFragment.substring(schemeEnd + 3);
+    const pathStart = afterScheme.indexOf('/');
+    const authority = pathStart < 0 ? afterScheme : afterScheme.substring(0, pathStart);
+    if (authority.length === 0) {
+      throw new Error('WebDAV 地址缺少主机名。');
+    }
+    const rawPath = pathStart < 0 ? '/' : afterScheme.substring(pathStart);
+    const trimmedPath = rawPath.replace(/\/+$/g, '');
+    const lastSegment = trimmedPath.substring(trimmedPath.lastIndexOf('/') + 1);
+    const rootPath = lastSegment === '2fa' ? `${trimmedPath}/` : `${trimmedPath.length === 0 ? '' : trimmedPath}/2fa/`;
+    return `${scheme}://${authority}${rootPath.startsWith('/') ? rootPath : `/${rootPath}`}`;
+  }
+
+  private ensureWebDavDeviceId(): string {
+    if (this.webDavConfig.deviceId.length > 0) {
+      return this.webDavConfig.deviceId;
+    }
+    const deviceId = this.newId('device');
+    this.webDavConfig = {
+      externalUrl: this.webDavConfig.externalUrl,
+      internalUrl: this.webDavConfig.internalUrl,
+      username: this.webDavConfig.username,
+      password: this.webDavConfig.password,
+      syncPassword: this.webDavConfig.syncPassword,
+      enabled: this.webDavConfig.enabled,
+      allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
+      updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
+      lastSuccessAtEpochSeconds: this.webDavConfig.lastSuccessAtEpochSeconds,
+      lastError: this.webDavConfig.lastError,
+      lastEndpointUrl: this.webDavConfig.lastEndpointUrl,
+      lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
+      deviceId,
+    };
+    return deviceId;
+  }
+
+  private updateWebDavSuccess(endpointUrl: string, etag: string): void {
+    this.webDavConfig = {
+      externalUrl: this.webDavConfig.externalUrl,
+      internalUrl: this.webDavConfig.internalUrl,
+      username: this.webDavConfig.username,
+      password: this.webDavConfig.password,
+      syncPassword: this.webDavConfig.syncPassword,
+      enabled: this.webDavConfig.enabled,
+      allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
+      updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
+      lastSuccessAtEpochSeconds: this.now(),
+      lastError: '',
+      lastEndpointUrl: endpointUrl,
+      lastRemoteEtag: etag,
+      deviceId: this.ensureWebDavDeviceId(),
+    };
+  }
+
+  private copyAccount(account: OtpDisplayAccount, patch: Partial<OtpDisplayAccount>): OtpDisplayAccount {
     return {
       id: patch.id ?? account.id,
       issuer: patch.issuer ?? account.issuer,
@@ -268,18 +2335,49 @@ struct Index {
     };
   }
 
-  private copyCode(account: OtpDisplayAccount): void {
-    try {
-      const code = generateOtp(account, this.currentEpochSeconds).replace(' ', '');
-      const data = pasteboard.createPlainTextData(code);
-      pasteboard.getSystemPasteboard().setData(data).then(() => {
-        this.toast('验证码已复制。');
-      }).catch(() => {
-        this.toast('复制失败。');
-      });
-    } catch (error) {
-      this.toast((error as Error).message);
-    }
+  private copyGroup(group: VaultGroup, patch: Partial<VaultGroup>): VaultGroup {
+    return {
+      id: patch.id ?? group.id,
+      name: patch.name ?? group.name,
+      sortIndex: patch.sortIndex ?? group.sortIndex,
+      createdAtEpochSeconds: patch.createdAtEpochSeconds ?? group.createdAtEpochSeconds,
+      updatedAtEpochSeconds: patch.updatedAtEpochSeconds ?? group.updatedAtEpochSeconds,
+      deletedAtEpochSeconds: patch.deletedAtEpochSeconds ?? group.deletedAtEpochSeconds,
+    };
+  }
+
+  private copyGroupUrl(url: VaultGroupUrl, patch: Partial<VaultGroupUrl>): VaultGroupUrl {
+    return {
+      id: patch.id ?? url.id,
+      groupId: patch.groupId ?? url.groupId,
+      label: patch.label ?? url.label,
+      url: patch.url ?? url.url,
+      sortIndex: patch.sortIndex ?? url.sortIndex,
+    };
+  }
+
+  private copyLogin(login: VaultLogin, patch: Partial<VaultLogin>): VaultLogin {
+    return {
+      id: patch.id ?? login.id,
+      groupId: patch.groupId ?? login.groupId,
+      title: patch.title ?? login.title,
+      username: patch.username ?? login.username,
+      password: patch.password ?? login.password,
+      notes: patch.notes ?? login.notes,
+      linkedOtpAccountId: patch.linkedOtpAccountId ?? login.linkedOtpAccountId,
+      sortIndex: patch.sortIndex ?? login.sortIndex,
+      createdAtEpochSeconds: patch.createdAtEpochSeconds ?? login.createdAtEpochSeconds,
+      updatedAtEpochSeconds: patch.updatedAtEpochSeconds ?? login.updatedAtEpochSeconds,
+      deletedAtEpochSeconds: patch.deletedAtEpochSeconds ?? login.deletedAtEpochSeconds,
+    };
+  }
+
+  private now(): number {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  private newId(prefix: string): string {
+    return `${prefix}-${this.now()}-${Math.floor(Math.random() * 1000000)}`;
   }
 
   private toast(message: string): void {
@@ -290,8 +2388,13 @@ struct Index {
   private TabButton(tab: HomeTab, title: string, icon: string) {
     Column() {
       Text(icon)
-        .fontSize(18)
+        .fontSize(16)
         .fontColor(this.selectedTab === tab ? APP_BLUE : APP_MUTED)
+        .textAlign(TextAlign.Center)
+        .width(28)
+        .height(28)
+        .backgroundColor(this.selectedTab === tab ? '#EAF1FF' : Color.Transparent)
+        .borderRadius(14)
       Text(title)
         .fontSize(12)
         .fontWeight(this.selectedTab === tab ? FontWeight.Bold : FontWeight.Medium)
@@ -300,9 +2403,8 @@ struct Index {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .layoutWeight(1)
-    .height(52)
-    .backgroundColor(this.selectedTab === tab ? '#EAF1FF' : CARD_BACKGROUND)
-    .borderRadius(18)
+    .height(62)
+    .backgroundColor(CARD_BACKGROUND)
     .onClick(() => {
       this.selectedTab = tab;
     })
@@ -312,6 +2414,17 @@ struct Index {
   private CodeCard(account: OtpDisplayAccount) {
     Column() {
       Row() {
+        Text(this.avatarLabel(account.issuer))
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_BLUE)
+          .textAlign(TextAlign.Center)
+          .width(44)
+          .height(44)
+          .backgroundColor('#EFF6FF')
+          .borderRadius(22)
+          .margin({ right: 14 })
+
         Column() {
           Text(account.issuer)
             .fontSize(18)
@@ -323,6 +2436,12 @@ struct Index {
             .fontSize(13)
             .fontColor(APP_MUTED)
             .margin({ top: 4 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.accountTypeSummary(account))
+            .fontSize(12)
+            .fontColor(APP_MUTED)
+            .margin({ top: 3 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
@@ -347,58 +2466,62 @@ struct Index {
       }
       .width('100%')
 
-      Text(generateOtp(account, this.currentEpochSeconds))
-        .fontSize(account.type === OtpType.STEAM ? 34 : 38)
+      Text(this.displayOtp(account))
+        .fontSize(account.type === OtpType.STEAM ? 32 : 36)
         .fontWeight(FontWeight.Bold)
-        .letterSpacing(2)
-        .fontColor(APP_TEXT)
-        .margin({ top: 18 })
+        .letterSpacing(1)
+        .fontColor(APP_BLUE)
+        .margin({ top: 14 })
         .width('100%')
 
       Row() {
-        Button('复制')
-          .height(36)
-          .backgroundColor(APP_BLUE)
-          .fontColor(Color.White)
-          .borderRadius(18)
-          .onClick(() => this.copyCode(account))
-        Button('二维码')
-          .height(36)
-          .backgroundColor('#EFF6FF')
+        Button('复制验证码')
+          .height(32)
+          .backgroundColor(Color.Transparent)
           .fontColor(APP_BLUE)
-          .borderRadius(18)
-          .margin({ left: 10 })
-          .onClick(() => {
-            this.showQrAccountId = account.id;
-          })
-        Button('编辑')
-          .height(36)
-          .backgroundColor('#F3F4F6')
-          .fontColor(APP_TEXT)
-          .borderRadius(18)
-          .margin({ left: 10 })
-          .onClick(() => this.openEditForm(account))
-        Button('删除')
-          .height(36)
-          .backgroundColor('#FEF2F2')
-          .fontColor(APP_RED)
-          .borderRadius(18)
-          .margin({ left: 10 })
-          .onClick(() => this.moveToTrash(account))
+          .padding({ left: 0, right: 12 })
+          .onClick(() => this.copyCode(account))
         if (account.type === OtpType.HOTP) {
-          Button('+1')
-            .height(36)
-            .backgroundColor('#ECFDF5')
-            .fontColor(APP_GREEN)
-            .borderRadius(18)
-            .margin({ left: 10 })
+          Button('下一个 HOTP')
+            .height(32)
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_AMBER)
+            .padding({ left: 0, right: 12 })
             .onClick(() => this.incrementHotp(account))
         }
       }
-      .margin({ top: 16 })
+      .margin({ top: 8 })
+      .width('100%')
+
+      Row() {
+        Button('编辑')
+          .height(34)
+          .layoutWeight(1)
+          .backgroundColor('#F3F4F6')
+          .fontColor(APP_TEXT)
+          .borderRadius(17)
+          .onClick(() => this.openEditForm(account))
+        Button('显示二维码')
+          .height(34)
+          .layoutWeight(1)
+          .backgroundColor('#EFF6FF')
+          .fontColor(APP_BLUE)
+          .borderRadius(17)
+          .margin({ left: 8 })
+          .onClick(() => this.requestShowQr(account))
+        Button('删除')
+          .height(34)
+          .layoutWeight(1)
+          .backgroundColor('#FEF2F2')
+          .fontColor(APP_RED)
+          .borderRadius(17)
+          .margin({ left: 8 })
+          .onClick(() => this.requestDeleteAccount(account))
+      }
+      .margin({ top: 10 })
       .width('100%')
     }
-    .padding(18)
+    .padding(16)
     .backgroundColor(CARD_BACKGROUND)
     .borderRadius(8)
     .border({ width: 1, color: APP_BORDER })
@@ -412,11 +2535,11 @@ struct Index {
       Column() {
         Row() {
           Column() {
-            Text('验证码')
+            Text('2FA')
               .fontSize(30)
               .fontWeight(FontWeight.Bold)
               .fontColor(APP_TEXT)
-            Text(`${this.visibleAccounts().length} / ${this.accounts.filter((item: OtpDisplayAccount) => item.deletedAtEpochSeconds === 0).length} 个账号`)
+            Text(this.activeOtpCount() === 0 ? '还没有保存的验证码' : `${this.activeOtpCount()} 个验证码账号`)
               .fontSize(14)
               .fontColor(APP_MUTED)
               .margin({ top: 6 })
@@ -424,29 +2547,65 @@ struct Index {
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
 
-          Button('+')
-            .width(46)
-            .height(46)
-            .fontSize(26)
-            .fontColor(Color.White)
-            .backgroundColor(APP_BLUE)
-            .borderRadius(23)
-            .onClick(() => this.openAddForm())
+          Text('2A')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_BLUE)
+            .textAlign(TextAlign.Center)
+            .width(44)
+            .height(44)
+            .backgroundColor(CARD_BACKGROUND)
+            .border({ width: 1, color: APP_BORDER })
+            .borderRadius(22)
         }
         .width('100%')
-        .margin({ bottom: 16 })
+        .margin({ bottom: 18 })
 
-        TextInput({ text: this.searchQuery, placeholder: '搜索发行方或账号' })
-          .height(44)
+        TextInput({ text: this.searchQuery, placeholder: '搜索账号或服务' })
+          .height(52)
           .backgroundColor(CARD_BACKGROUND)
-          .borderRadius(8)
+          .borderRadius(26)
+          .border({ width: 1, color: APP_BORDER })
           .margin({ bottom: 16 })
           .onChange((value: string) => {
             this.searchQuery = value;
           })
 
+        Button('扫描二维码添加账号')
+          .height(52)
+          .width('100%')
+          .backgroundColor(CARD_BACKGROUND)
+          .fontColor(APP_BLUE)
+          .borderRadius(26)
+          .border({ width: 1, color: '#93C5FD' })
+          .margin({ bottom: 10 })
+          .onClick(() => this.startCameraScan())
+
+        Row() {
+          Button('从相册识别')
+            .height(40)
+            .layoutWeight(1)
+            .backgroundColor('#EFF6FF')
+            .fontColor(APP_BLUE)
+            .borderRadius(20)
+            .onClick(() => this.startGalleryScan())
+          Button('添加账号')
+            .height(40)
+            .layoutWeight(1)
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .borderRadius(20)
+            .margin({ left: 10 })
+            .onClick(() => this.openAddForm())
+        }
+        .margin({ bottom: 16 })
+        .width('100%')
+
         if (this.visibleAccounts().length === 0) {
-          this.EmptyState('还没有令牌', '点击右上角 + 添加 TOTP、HOTP 或 Steam 令牌。')
+          this.EmptyState(
+            this.activeOtpCount() === 0 ? '还没有验证码' : '没有匹配账号',
+            this.activeOtpCount() === 0 ? '点击添加账号，粘贴 otpauth:// 或迁移链接，扫描二维码，或手动输入 issuer、账号和 Base32 secret。' : '换一个 issuer 或账号关键词再试。'
+          )
         } else {
           ForEach(this.visibleAccounts(), (account: OtpDisplayAccount) => {
             this.CodeCard(account)
@@ -455,13 +2614,274 @@ struct Index {
       }
       .padding({ left: 22, right: 22, top: 24, bottom: 24 })
       .width('100%')
+      .constraintSize({ minHeight: '100%' })
+      .justifyContent(FlexAlign.Start)
+      .alignItems(HorizontalAlign.Start)
     }
+    .width('100%')
+    .height('100%')
+    .align(Alignment.TopStart)
     .layoutWeight(1)
   }
 
   @Builder
   private VaultPage() {
-    this.PlaceholderPage('密码库', 'Harmony 版下一批接入分组、账号密码、2FA 关联和回收站同步。')
+    Scroll() {
+      Column() {
+        Row() {
+          Column() {
+            Text('账号')
+              .fontSize(30)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(APP_TEXT)
+            Text(this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '还没有账号分组' : `${this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length} 个账号分组`)
+              .fontSize(14)
+              .fontColor(APP_MUTED)
+              .margin({ top: 6 })
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          Button('新分组')
+            .height(42)
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .borderRadius(21)
+            .onClick(() => this.openGroupForm())
+          Button('新账号')
+            .height(42)
+            .backgroundColor('#ECFDF5')
+            .fontColor(APP_GREEN)
+            .borderRadius(21)
+            .margin({ left: 8 })
+            .onClick(() => this.openLoginForm())
+        }
+        .width('100%')
+        .margin({ bottom: 16 })
+
+        TextInput({ text: this.vaultSearchQuery, placeholder: '搜索分组或账号' })
+          .height(52)
+          .backgroundColor(CARD_BACKGROUND)
+          .borderRadius(26)
+          .border({ width: 1, color: APP_BORDER })
+          .margin({ bottom: 16 })
+          .onChange((value: string) => {
+            this.vaultSearchQuery = value;
+          })
+
+        if (this.visibleGroups().length === 0) {
+          this.EmptyState(
+            this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '还没有账号分组' : '没有匹配分组',
+            this.vaultGroups.filter((item: VaultGroup): boolean => item.deletedAtEpochSeconds === 0).length === 0 ? '点击右上角新分组，创建 Apple ID、Google、GitHub 等分组。' : '换一个分组名称、账号或用户名再试。'
+          )
+        } else {
+          Row() {
+            ForEach(this.visibleGroups(), (group: VaultGroup) => {
+              Button(group.name)
+                .height(36)
+                .backgroundColor(this.selectedVaultGroupId === group.id ? APP_BLUE : '#F3F4F6')
+                .fontColor(this.selectedVaultGroupId === group.id ? Color.White : APP_TEXT)
+                .borderRadius(18)
+                .margin({ right: 8 })
+                .onClick(() => {
+                  this.selectedVaultGroupId = group.id;
+                })
+            }, (group: VaultGroup) => group.id)
+          }
+          .margin({ top: 16, bottom: 12 })
+          .width('100%')
+
+          ForEach(this.visibleGroups().filter((group: VaultGroup): boolean => group.id === this.selectedVaultGroupId), (group: VaultGroup) => {
+            this.GroupHeader(group)
+            this.GroupUrlsSection(group)
+          }, (group: VaultGroup) => group.id)
+
+          if (this.visibleLogins(this.selectedVaultGroupId).length === 0) {
+            this.EmptyState('当前分组没有账号', '点击新账号添加登录信息。')
+          } else {
+            ForEach(this.visibleLogins(this.selectedVaultGroupId), (login: VaultLogin) => {
+              this.LoginCard(login)
+            }, (login: VaultLogin) => login.id)
+          }
+        }
+      }
+      .padding({ left: 22, right: 22, top: 24, bottom: 24 })
+      .width('100%')
+      .constraintSize({ minHeight: '100%' })
+      .justifyContent(FlexAlign.Start)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height('100%')
+    .align(Alignment.TopStart)
+    .layoutWeight(1)
+  }
+
+  @Builder
+  private GroupHeader(group: VaultGroup) {
+    Row() {
+      Column() {
+        Text(group.name)
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+        Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.visibleLogins(group.id).length} 个账号`)
+          .fontSize(13)
+          .fontColor(APP_MUTED)
+          .margin({ top: 4 })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      Button('添加网站')
+        .height(34)
+        .backgroundColor('#EFF6FF')
+        .fontColor(APP_BLUE)
+        .borderRadius(17)
+        .onClick(() => this.openUrlForm(group))
+      Button('编辑')
+        .height(34)
+        .backgroundColor('#F3F4F6')
+        .fontColor(APP_TEXT)
+        .borderRadius(17)
+        .margin({ left: 8 })
+        .onClick(() => this.openGroupForm(group))
+      Button('删除')
+        .height(34)
+        .backgroundColor('#FEF2F2')
+        .fontColor(APP_RED)
+        .borderRadius(17)
+        .margin({ left: 8 })
+        .onClick(() => this.requestDeleteGroup(group))
+    }
+    .padding(14)
+    .margin({ bottom: 12 })
+    .backgroundColor(CARD_BACKGROUND)
+    .borderRadius(8)
+    .border({ width: 1, color: APP_BORDER })
+    .width('100%')
+  }
+
+  @Builder
+  private GroupUrlsSection(group: VaultGroup) {
+    Column() {
+      Text('网站')
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(APP_TEXT)
+      if (this.visibleUrls(group.id).length === 0) {
+        Text('还没有网站地址。')
+          .fontSize(13)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+      } else {
+        ForEach(this.visibleUrls(group.id), (url: VaultGroupUrl) => {
+          Row() {
+            Column() {
+              Text(url.label.length === 0 ? group.name : url.label)
+                .fontSize(14)
+                .fontColor(APP_TEXT)
+              Text(url.url)
+                .fontSize(12)
+                .fontColor(APP_MUTED)
+                .margin({ top: 3 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            Button('复制')
+              .height(30)
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .borderRadius(15)
+              .onClick(() => this.copySensitiveText(url.url, '网址'))
+          }
+          .margin({ top: 10 })
+          .width('100%')
+        }, (url: VaultGroupUrl) => url.id)
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .padding(14)
+    .margin({ bottom: 12 })
+    .backgroundColor(CARD_BACKGROUND)
+    .borderRadius(8)
+    .border({ width: 1, color: APP_BORDER })
+    .width('100%')
+  }
+
+  @Builder
+  private LoginCard(login: VaultLogin) {
+    Column() {
+      Row() {
+        Column() {
+          Text(login.title)
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+          Text(login.username.length === 0 ? '未填写用户名' : login.username)
+            .fontSize(13)
+            .fontColor(APP_MUTED)
+            .margin({ top: 4 })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Button('编辑')
+          .height(34)
+          .backgroundColor('#F3F4F6')
+          .fontColor(APP_TEXT)
+          .borderRadius(17)
+          .onClick(() => this.openLoginForm(login))
+        Button('删除')
+          .height(34)
+          .backgroundColor('#FEF2F2')
+          .fontColor(APP_RED)
+          .borderRadius(17)
+          .margin({ left: 8 })
+          .onClick(() => this.moveLoginToTrash(login))
+      }
+      Row() {
+        Button('复制用户名')
+          .height(34)
+          .backgroundColor('#EFF6FF')
+          .fontColor(APP_BLUE)
+          .borderRadius(17)
+          .onClick(() => this.copySensitiveText(login.username, '用户名'))
+        Button('复制密码')
+          .height(34)
+          .backgroundColor('#ECFDF5')
+          .fontColor(APP_GREEN)
+          .borderRadius(17)
+          .margin({ left: 8 })
+          .onClick(() => this.copySensitiveText(login.password, '密码'))
+        if (login.linkedOtpAccountId.length > 0) {
+          Button('复制验证码')
+            .height(34)
+            .backgroundColor('#FEF3C7')
+            .fontColor(APP_AMBER)
+            .borderRadius(17)
+            .margin({ left: 8 })
+            .onClick(() => {
+              const account = this.accounts.find((item: OtpDisplayAccount): boolean => item.id === login.linkedOtpAccountId);
+              if (account !== undefined) {
+                this.copyCode(account);
+              }
+            })
+        }
+      }
+      .margin({ top: 12 })
+      .width('100%')
+      if (login.notes.length > 0) {
+        Text(login.notes)
+          .fontSize(13)
+          .fontColor(APP_MUTED)
+          .margin({ top: 10 })
+          .width('100%')
+      }
+    }
+    .padding(18)
+    .backgroundColor(CARD_BACKGROUND)
+    .borderRadius(8)
+    .border({ width: 1, color: APP_BORDER })
+    .margin({ bottom: 12 })
+    .width('100%')
   }
 
   @Builder
@@ -473,26 +2893,153 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
           .width('100%')
-        this.SettingsCard('备份导入导出', '下一批接入 Android 当前的明文/密文备份、2FAS 导入和 WebDAV 同步。')
+        Text('备份、恢复和回收站')
+          .fontSize(14)
+          .fontColor(APP_MUTED)
+          .margin({ top: 6 })
+          .width('100%')
+        this.BackupCard()
+        this.WebDavCard()
         this.TrashCard()
       }
       .padding({ left: 22, right: 22, top: 24, bottom: 24 })
       .width('100%')
+      .constraintSize({ minHeight: '100%' })
+      .justifyContent(FlexAlign.Start)
+      .alignItems(HorizontalAlign.Start)
     }
+    .width('100%')
+    .height('100%')
+    .align(Alignment.TopStart)
     .layoutWeight(1)
   }
 
   @Builder
-  private SettingsCard(title: string, subtitle: string) {
+  private BackupCard() {
     Column() {
-      Text(title)
+      Text('备份')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
         .fontColor(APP_TEXT)
-      Text(subtitle)
+      Text('导出和导入备份；导入会自动识别加密 JSON、明文 JSON、otpauth 文本和 2FAS JSON。')
         .fontSize(14)
         .fontColor(APP_MUTED)
         .margin({ top: 8 })
+      Row() {
+        Button('导出备份')
+          .height(38)
+          .backgroundColor(APP_BLUE)
+          .fontColor(Color.White)
+          .borderRadius(19)
+          .onClick(() => this.openBackupDialog('export'))
+        Button('导入备份')
+          .height(38)
+          .backgroundColor('#ECFDF5')
+          .fontColor(APP_GREEN)
+          .borderRadius(19)
+          .margin({ left: 10 })
+          .onClick(() => this.openBackupDialog('import'))
+      }
+      .margin({ top: 14 })
+    }
+    .alignItems(HorizontalAlign.Start)
+    .padding(18)
+    .margin({ top: 16 })
+    .backgroundColor(CARD_BACKGROUND)
+    .borderRadius(8)
+    .border({ width: 1, color: APP_BORDER })
+    .width('100%')
+  }
+
+  @Builder
+  private WebDavCard() {
+    Column() {
+      Text('WebDAV 同步')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(APP_TEXT)
+      Text(this.webDavConfig.enabled ? `已配置：${this.webDavConfig.username}` : '尚未配置 WebDAV')
+        .fontSize(14)
+        .fontColor(APP_MUTED)
+        .margin({ top: 8 })
+      Text(this.webDavConfig.enabled ? this.webDavEndpointSummary() : '自动同步使用加密快照；内网明文备份只在手动确认后执行。')
+        .fontSize(13)
+        .fontColor(APP_MUTED)
+        .margin({ top: 6 })
+      Text(`待同步 ${this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.status === 'PENDING').length} 条`)
+        .fontSize(13)
+        .fontColor(APP_AMBER)
+        .margin({ top: 8 })
+      if (this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.lastError.length > 0).length > 0) {
+        Text(`最近错误：${this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.lastError.length > 0)[0].lastError}`)
+          .fontSize(12)
+          .fontColor(APP_RED)
+          .margin({ top: 6 })
+      }
+      Row() {
+        Button('配置')
+          .height(38)
+          .backgroundColor(APP_BLUE)
+          .fontColor(Color.White)
+          .borderRadius(19)
+          .onClick(() => this.openWebDavDialog())
+        Button('同步到远端')
+          .height(38)
+          .backgroundColor('#EFF6FF')
+          .fontColor(APP_BLUE)
+          .borderRadius(19)
+          .margin({ left: 10 })
+          .enabled(!this.isWebDavSyncing)
+          .onClick(() => this.triggerWebDavPush())
+        Button('从远端恢复')
+          .height(38)
+          .backgroundColor('#F3F4F6')
+          .fontColor(APP_TEXT)
+          .borderRadius(19)
+          .margin({ left: 10 })
+          .enabled(!this.isWebDavSyncing)
+          .onClick(() => this.triggerWebDavPull())
+      }
+      .margin({ top: 14 })
+      if (this.webDavDiagnosticLines.length > 0) {
+        Column() {
+          Row() {
+            Text('诊断日志')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(APP_TEXT)
+              .layoutWeight(1)
+            Button('清空')
+              .height(30)
+              .backgroundColor('#F3F4F6')
+              .fontColor(APP_MUTED)
+              .borderRadius(15)
+              .onClick(() => this.webDavDiagnosticLines = [])
+          }
+          .width('100%')
+          Scroll() {
+            Column() {
+              ForEach(this.webDavDiagnosticLines, (line: WebDavDiagnosticLine) => {
+                Text(line.text)
+                  .fontSize(12)
+                  .fontColor(APP_MUTED)
+                  .width('100%')
+                  .margin({ top: 6 })
+              }, (line: WebDavDiagnosticLine) => line.id)
+            }
+            .width('100%')
+          }
+          .height(180)
+          .margin({ top: 8 })
+          .width('100%')
+        }
+        .padding(12)
+        .margin({ top: 14 })
+        .backgroundColor('#F9FAFB')
+        .borderRadius(8)
+        .border({ width: 1, color: APP_BORDER })
+        .width('100%')
+      }
     }
     .alignItems(HorizontalAlign.Start)
     .padding(18)
@@ -510,46 +3057,21 @@ struct Index {
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
         .fontColor(APP_TEXT)
-      Text(`${this.deletedAccounts().length} 个已删除令牌`)
+      Text(this.deletedAccounts().length + this.deletedGroups().length + this.deletedLogins().length === 0 ? '回收站为空' : `${this.deletedAccounts().length + this.deletedGroups().length + this.deletedLogins().length} 项已删除内容`)
         .fontSize(14)
         .fontColor(APP_MUTED)
-        .margin({ top: 8, bottom: 12 })
-      if (this.deletedAccounts().length === 0) {
-        Text('暂无已删除内容。')
-          .fontSize(14)
-          .fontColor(APP_MUTED)
-      } else {
-        ForEach(this.deletedAccounts(), (account: OtpDisplayAccount) => {
-          Row() {
-            Column() {
-              Text(account.issuer)
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(APP_TEXT)
-              Text(account.accountName)
-                .fontSize(12)
-                .fontColor(APP_MUTED)
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-            Button('恢复')
-              .height(34)
-              .backgroundColor('#ECFDF5')
-              .fontColor(APP_GREEN)
-              .borderRadius(17)
-              .onClick(() => this.restoreAccount(account))
-            Button('彻底删除')
-              .height(34)
-              .backgroundColor('#FEF2F2')
-              .fontColor(APP_RED)
-              .borderRadius(17)
-              .margin({ left: 8 })
-              .onClick(() => this.permanentlyDelete(account))
-          }
-          .width('100%')
-          .margin({ top: 10 })
-        }, (account: OtpDisplayAccount) => account.id)
-      }
+        .margin({ top: 8 })
+      Text('已删除内容默认保留 30 天；点击进入后可以恢复或彻底删除。')
+        .fontSize(13)
+        .fontColor(APP_MUTED)
+        .margin({ top: 6 })
+      Button('进入回收站')
+        .height(38)
+        .backgroundColor('#F3F4F6')
+        .fontColor(APP_TEXT)
+        .borderRadius(19)
+        .margin({ top: 14 })
+        .onClick(() => this.showTrashDialog = true)
     }
     .alignItems(HorizontalAlign.Start)
     .padding(18)
@@ -561,35 +3083,139 @@ struct Index {
   }
 
   @Builder
-  private PlaceholderPage(title: string, message: string) {
-    Column() {
-      Text(title)
-        .fontSize(30)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(APP_TEXT)
-        .width('100%')
+  private TrashDialog() {
+    Stack() {
+      this.ModalScrim()
       Column() {
-        Text('功能开发中')
-          .fontSize(20)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(APP_TEXT)
-        Text(message)
-          .fontSize(14)
+        Row() {
+          Text('回收站')
+            .fontSize(22)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(APP_TEXT)
+            .layoutWeight(1)
+          Button('关闭')
+            .height(34)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .borderRadius(17)
+            .onClick(() => this.showTrashDialog = false)
+        }
+        .width('100%')
+
+        Text('已删除内容默认保留 30 天。')
+          .fontSize(13)
           .fontColor(APP_MUTED)
           .margin({ top: 8 })
-          .textAlign(TextAlign.Center)
+          .width('100%')
+
+        Scroll() {
+          Column() {
+            ForEach(this.deletedAccounts(), (account: OtpDisplayAccount) => {
+              this.TrashOtpRow(account)
+            }, (account: OtpDisplayAccount) => account.id)
+            ForEach(this.deletedGroups(), (group: VaultGroup) => {
+              this.TrashGroupRow(group)
+            }, (group: VaultGroup) => group.id)
+            ForEach(this.deletedLogins(), (login: VaultLogin) => {
+              this.TrashLoginRow(login)
+            }, (login: VaultLogin) => login.id)
+            if (this.deletedAccounts().length === 0 && this.deletedGroups().length === 0 && this.deletedLogins().length === 0) {
+              Text('回收站为空。')
+                .fontSize(14)
+                .fontColor(APP_MUTED)
+                .margin({ top: 16 })
+                .width('100%')
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+        }
+        .height(420)
+        .margin({ top: 10 })
+        .width('100%')
       }
-      .padding(24)
-      .margin({ top: 20 })
+      .padding(20)
       .backgroundColor(CARD_BACKGROUND)
-      .borderRadius(8)
-      .border({ width: 1, color: APP_BORDER })
-      .width('100%')
-      .layoutWeight(1)
-      .justifyContent(FlexAlign.Center)
+      .borderRadius(12)
+      .margin({ left: 22, right: 22 })
+      .width('90%')
     }
-    .padding({ left: 22, right: 22, top: 24, bottom: 24 })
-    .layoutWeight(1)
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private TrashOtpRow(account: OtpDisplayAccount) {
+    Row() {
+      Text(`${account.issuer} / ${account.accountName}`)
+        .fontSize(14)
+        .fontColor(APP_TEXT)
+        .layoutWeight(1)
+      Button('恢复')
+        .height(32)
+        .backgroundColor('#ECFDF5')
+        .fontColor(APP_GREEN)
+        .borderRadius(16)
+        .onClick(() => this.restoreAccount(account))
+      Button('彻底删除')
+        .height(32)
+        .backgroundColor('#FEF2F2')
+        .fontColor(APP_RED)
+        .borderRadius(16)
+        .margin({ left: 8 })
+        .onClick(() => this.permanentlyDelete(account))
+    }
+    .margin({ top: 8 })
+    .width('100%')
+  }
+
+  @Builder
+  private TrashGroupRow(group: VaultGroup) {
+    Row() {
+      Column() {
+        Text(`密码库分组：${group.name}`)
+          .fontSize(14)
+          .fontColor(APP_TEXT)
+        Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === group.id).length} 个账号`)
+          .fontSize(12)
+          .fontColor(APP_MUTED)
+          .margin({ top: 3 })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      Button('恢复')
+        .height(32)
+        .backgroundColor('#ECFDF5')
+        .fontColor(APP_GREEN)
+        .borderRadius(16)
+        .onClick(() => this.restoreGroup(group))
+    }
+    .margin({ top: 8 })
+    .width('100%')
+  }
+
+  @Builder
+  private TrashLoginRow(login: VaultLogin) {
+    Row() {
+      Text(`${login.title} / ${login.username}`)
+        .fontSize(14)
+        .fontColor(APP_TEXT)
+        .layoutWeight(1)
+      Button('恢复')
+        .height(32)
+        .backgroundColor('#ECFDF5')
+        .fontColor(APP_GREEN)
+        .borderRadius(16)
+        .onClick(() => this.restoreLogin(login))
+      Button('彻底删除')
+        .height(32)
+        .backgroundColor('#FEF2F2')
+        .fontColor(APP_RED)
+        .borderRadius(16)
+        .margin({ left: 8 })
+        .onClick(() => this.permanentlyDeleteLogin(login))
+    }
+    .margin({ top: 8 })
     .width('100%')
   }
 
@@ -604,28 +3230,23 @@ struct Index {
         .fontSize(14)
         .fontColor(APP_MUTED)
         .margin({ top: 8 })
-        .textAlign(TextAlign.Center)
+        .textAlign(TextAlign.Start)
     }
+    .alignItems(HorizontalAlign.Start)
     .padding(28)
     .backgroundColor(CARD_BACKGROUND)
     .borderRadius(8)
     .border({ width: 1, color: APP_BORDER })
     .width('100%')
+    .margin({ top: 16 })
   }
 
   @Builder
   private AccountFormOverlay() {
     Stack() {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#66000000')
-        .onClick(() => {
-          this.showAccountForm = false;
-          this.resetForm();
-        })
+      this.ModalScrim()
       Column() {
-        Text(this.editingAccountId.length > 0 ? '编辑令牌' : '添加令牌')
+        Text(this.editingAccountId.length > 0 ? '编辑账号' : '添加验证码')
           .fontSize(22)
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
@@ -642,7 +3263,7 @@ struct Index {
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.formAccountName = value)
-        TextInput({ text: this.formSecret, placeholder: 'Base32 密钥' })
+        TextInput({ text: this.formSecret, placeholder: this.editingAccountId.length > 0 ? '新 Base32 secret（留空则不修改）' : 'Base32 secret' })
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.formSecret = value)
@@ -654,12 +3275,19 @@ struct Index {
         .margin({ top: 12 })
         .width('100%')
         Row() {
+          this.AlgorithmChip(OtpAlgorithm.SHA1)
+          this.AlgorithmChip(OtpAlgorithm.SHA256)
+          this.AlgorithmChip(OtpAlgorithm.SHA512)
+        }
+        .margin({ top: 10 })
+        .width('100%')
+        Row() {
           TextInput({ text: this.formDigits, placeholder: '位数' })
             .height(44)
             .layoutWeight(1)
             .enabled(this.formType !== OtpType.STEAM)
             .onChange((value: string) => this.formDigits = value)
-          TextInput({ text: this.formPeriod, placeholder: '周期' })
+          TextInput({ text: this.formPeriod, placeholder: '周期秒' })
             .height(44)
             .layoutWeight(1)
             .margin({ left: 10 })
@@ -716,77 +3344,235 @@ struct Index {
         this.formType = type;
         if (type === OtpType.STEAM) {
           this.formDigits = '5';
+          this.formAlgorithm = OtpAlgorithm.SHA1;
         }
       })
   }
 
   @Builder
-  private DuplicateOverlay() {
+  private AlgorithmChip(algorithm: OtpAlgorithm) {
+    Button(algorithm)
+      .height(34)
+      .layoutWeight(1)
+      .backgroundColor(this.formAlgorithm === algorithm ? APP_BLUE : '#F3F4F6')
+      .fontColor(this.formAlgorithm === algorithm ? Color.White : APP_TEXT)
+      .borderRadius(17)
+      .margin({ right: 8 })
+      .enabled(this.formType !== OtpType.STEAM && algorithm !== OtpAlgorithm.SHA512)
+      .onClick(() => {
+        this.formAlgorithm = algorithm;
+      })
+  }
+
+  @Builder
+  private GroupFormOverlay() {
     Stack() {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#66000000')
+      this.ModalScrim()
       Column() {
-        Text('此密钥已存在，是否覆盖')
-          .fontSize(20)
+        Text(this.editingGroupId.length > 0 ? '编辑分组' : '新建分组')
+          .fontSize(22)
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
-        Text('覆盖会更新已有令牌的信息。')
-          .fontSize(14)
-          .fontColor(APP_MUTED)
-          .margin({ top: 8 })
+          .width('100%')
+        TextInput({ text: this.groupNameInput, placeholder: '分组名称' })
+          .height(44)
+          .margin({ top: 16 })
+          .onChange((value: string) => this.groupNameInput = value)
+        TextInput({ text: this.groupUrlInput, placeholder: '网站地址（可选）' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.groupUrlInput = value)
         Row() {
           Button('取消')
-            .height(40)
+            .height(42)
             .layoutWeight(1)
             .backgroundColor('#F3F4F6')
             .fontColor(APP_TEXT)
-            .onClick(() => this.pendingDuplicateId = '')
-          Button('覆盖')
-            .height(40)
+            .onClick(() => this.showGroupForm = false)
+          Button('保存')
+            .height(42)
             .layoutWeight(1)
             .margin({ left: 12 })
             .backgroundColor(APP_BLUE)
             .fontColor(Color.White)
-            .onClick(() => this.submitForm(true))
+            .onClick(() => this.submitGroup())
         }
         .margin({ top: 18 })
       }
       .padding(20)
       .backgroundColor(CARD_BACKGROUND)
       .borderRadius(12)
-      .margin({ left: 24, right: 24 })
-      .width('86%')
+      .width('84%')
     }
     .width('100%')
     .height('100%')
   }
 
   @Builder
+  private UrlFormOverlay() {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text('添加网站')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .width('100%')
+        TextInput({ text: this.urlLabelInput, placeholder: '名称' })
+          .height(44)
+          .margin({ top: 16 })
+          .onChange((value: string) => this.urlLabelInput = value)
+        TextInput({ text: this.urlValueInput, placeholder: 'URL，例如 https://example.com' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.urlValueInput = value)
+        Row() {
+          Button('取消')
+            .height(42)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => this.showUrlForm = false)
+          Button('添加')
+            .height(42)
+            .layoutWeight(1)
+            .margin({ left: 12 })
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .onClick(() => this.submitGroupUrl())
+        }
+        .margin({ top: 18 })
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('84%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private LoginFormOverlay() {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text(this.editingLoginId.length > 0 ? '编辑账号' : '添加账号')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .width('100%')
+        TextInput({ text: this.loginTitle, placeholder: '标题，例如 OpenAI' })
+          .height(44)
+          .margin({ top: 14 })
+          .onChange((value: string) => this.loginTitle = value)
+        TextInput({ text: this.loginUsername, placeholder: '用户名' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.loginUsername = value)
+        TextInput({ text: this.loginPassword, placeholder: '密码' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.loginPassword = value)
+        TextInput({ text: this.loginOtpId, placeholder: '关联 2FA ID，可留空' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.loginOtpId = value)
+        TextArea({ text: this.loginNotes, placeholder: '备注' })
+          .height(88)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.loginNotes = value)
+        Row() {
+          Button('取消')
+            .height(42)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => this.showLoginForm = false)
+          Button('保存')
+            .height(42)
+            .layoutWeight(1)
+            .margin({ left: 12 })
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .onClick(() => this.submitLogin())
+        }
+        .margin({ top: 18 })
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('88%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private DuplicateOverlay() {
+    this.ConfirmOverlay('此密钥已存在，是否覆盖', '覆盖会更新已有账号的信息。', '覆盖', () => this.submitForm(true), () => this.pendingDuplicateId = '')
+  }
+
+  @Builder
+  private DeleteAccountOverlay() {
+    ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === this.pendingDeleteAccountId), (account: OtpDisplayAccount) => {
+      this.ConfirmOverlay(
+        '删除账号',
+        `确认将“${account.issuer} / ${account.accountName}”移入回收站？30 天内可以恢复。`,
+        '删除',
+        () => {
+          this.moveToTrash(account);
+          this.pendingDeleteAccountId = '';
+        },
+        () => this.pendingDeleteAccountId = '',
+      )
+    }, (account: OtpDisplayAccount) => account.id)
+  }
+
+  @Builder
+  private DeleteGroupOverlay() {
+    ForEach(this.vaultGroups.filter((group: VaultGroup): boolean => group.id === this.pendingDeleteGroupId), (group: VaultGroup) => {
+      this.ConfirmOverlay(
+        '删除分组',
+        this.visibleLogins(group.id).length > 0 ?
+          `“${group.name}”包含 ${this.visibleLogins(group.id).length} 个账号密码。继续后会将该分组和组内账号移入回收站，并同步到 WebDAV。30 天内可以恢复。` :
+          `确认将空分组“${group.name}”移入回收站？将同步到 WebDAV。`,
+        '删除',
+        () => this.confirmDeleteGroup(),
+        () => this.pendingDeleteGroupId = '',
+      )
+    }, (group: VaultGroup) => group.id)
+  }
+
+  @Builder
   private QrOverlay(account: OtpDisplayAccount) {
     Stack() {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#66000000')
-        .onClick(() => this.showQrAccountId = '')
+      this.ModalScrim()
       Column() {
-        Text(account.issuer)
+        Text('账号二维码')
           .fontSize(20)
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
+          .width('100%')
+        Text(account.issuer)
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .margin({ top: 14 })
         Text(account.accountName)
           .fontSize(13)
           .fontColor(APP_MUTED)
-          .margin({ top: 4, bottom: 16 })
+          .margin({ top: 4, bottom: 14 })
         QRCode(formatOtpAuthUri(account))
-          .width(240)
-          .height(240)
+          .width(260)
+          .height(260)
           .backgroundColor(Color.White)
-        Text('二维码包含 secret，请只在可信环境展示。')
+          .padding(14)
+          .border({ width: 1, color: APP_BORDER })
+          .borderRadius(8)
+        Text('二维码包含完整 secret，其他验证器扫描后可导入该账号。只分享给可信设备或可信的人。')
           .fontSize(12)
-          .fontColor(APP_MUTED)
+          .fontColor(APP_AMBER)
           .margin({ top: 16 })
         Button('关闭')
           .height(42)
@@ -805,38 +3591,455 @@ struct Index {
     .height('100%')
   }
 
+  @Builder
+  private BackupDialog() {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text(this.backupMode === 'export' ? '导出备份' : '导入备份')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .width('100%')
+        TextInput({ text: this.backupPassword, placeholder: '备份密码；留空将进行明文导出' })
+          .height(44)
+          .margin({ top: 14 })
+          .onChange((value: string) => this.backupPassword = value)
+        TextArea({ text: this.backupText, placeholder: '备份 JSON 或 otpauth 文本' })
+          .height(220)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.backupText = value)
+        Row() {
+          Button('取消')
+            .height(42)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => this.showBackupDialog = false)
+          if (this.backupMode === 'export') {
+            Button('复制导出')
+              .height(42)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor(APP_BLUE)
+              .fontColor(Color.White)
+              .onClick(() => this.exportBackupToClipboard())
+          } else {
+            Button('导入')
+              .height(42)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor(APP_BLUE)
+              .fontColor(Color.White)
+              .onClick(() => this.importBackupText())
+          }
+        }
+        .margin({ top: 18 })
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('90%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private WebDavDialog() {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text('WebDAV 同步')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .width('100%')
+        Text('外网和内网地址至少填写一个；地址末尾不是 2fa 时会自动使用 2fa/ 目录。')
+          .fontSize(12)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+          .width('100%')
+        TextInput({ text: this.webDavExternalUrl, placeholder: 'WebDAV 外网地址' })
+          .height(44)
+          .margin({ top: 14 })
+          .onChange((value: string) => this.webDavExternalUrl = value)
+        TextInput({ text: this.webDavInternalUrl, placeholder: 'WebDAV 内网地址' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.webDavInternalUrl = value)
+        TextInput({ text: this.webDavUsername, placeholder: '用户名' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.webDavUsername = value)
+        TextInput({ text: this.webDavPassword, placeholder: 'WebDAV 密码' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.webDavPassword = value)
+        TextInput({ text: this.webDavSyncPassword, placeholder: '同步加密密码' })
+          .height(44)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.webDavSyncPassword = value)
+        Button(this.webDavAllowUntrustedHttps ? '允许不受信任 HTTPS 证书' : '不允许不受信任 HTTPS 证书')
+          .height(38)
+          .margin({ top: 12 })
+          .backgroundColor(this.webDavAllowUntrustedHttps ? '#FEF3C7' : '#F3F4F6')
+          .fontColor(this.webDavAllowUntrustedHttps ? APP_AMBER : APP_TEXT)
+          .borderRadius(19)
+          .onClick(() => this.webDavAllowUntrustedHttps = !this.webDavAllowUntrustedHttps)
+        Text('对内网和外网 WebDAV 地址都生效；开启后会跳过证书链和主机名校验。')
+          .fontSize(12)
+          .fontColor(this.webDavAllowUntrustedHttps ? APP_RED : APP_MUTED)
+          .margin({ top: 6 })
+        Text('自动同步只上传加密快照；内网明文备份需手动确认。')
+          .fontSize(12)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+        Button(this.webDavEnabled ? '同步已启用' : '同步未启用')
+          .height(38)
+          .margin({ top: 12 })
+          .backgroundColor(this.webDavEnabled ? '#ECFDF5' : '#F3F4F6')
+          .fontColor(this.webDavEnabled ? APP_GREEN : APP_TEXT)
+          .borderRadius(19)
+          .onClick(() => this.webDavEnabled = !this.webDavEnabled)
+        Row() {
+          Button('取消')
+            .height(42)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => this.showWebDavDialog = false)
+          Button('保存')
+            .height(42)
+            .layoutWeight(1)
+            .margin({ left: 12 })
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .onClick(() => this.submitWebDavConfig())
+        }
+        .margin({ top: 18 })
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('90%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private ConflictDialog() {
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+      Column() {
+        Text('同步冲突确认')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .width('100%')
+        Text(`仅展示本地和远端同时变更的 ${this.conflictItems.length} 项，默认选择更新时间较晚的一侧。`)
+          .fontSize(13)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+          .width('100%')
+        Row() {
+          Button('全部选本地')
+            .height(36)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .borderRadius(18)
+            .onClick(() => this.selectAllConflicts('LOCAL'))
+          Button('全部选远端')
+            .height(36)
+            .layoutWeight(1)
+            .margin({ left: 10 })
+            .backgroundColor('#EFF6FF')
+            .fontColor(APP_BLUE)
+            .borderRadius(18)
+            .onClick(() => this.selectAllConflicts('REMOTE'))
+        }
+        .margin({ top: 14 })
+        .width('100%')
+        Scroll() {
+          Column() {
+            ForEach(this.conflictItems, (item: SyncConflictItem) => {
+              this.ConflictRow(item)
+            }, (item: SyncConflictItem) => item.key)
+          }
+          .width('100%')
+        }
+        .height(360)
+        .margin({ top: 12 })
+        .width('100%')
+        Row() {
+          Button('取消')
+            .height(42)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => {
+              this.showConflictDialog = false;
+              this.conflictItems = [];
+              this.pendingRemoteAccounts = [];
+              this.pendingRemoteGroups = [];
+              this.pendingRemoteUrls = [];
+              this.pendingRemoteLogins = [];
+              this.pendingRemoteOtpTombstones = [];
+              this.pendingRemoteVaultTombstones = [];
+              this.pendingPullEndpointUrl = '';
+              this.pendingPullEtag = '';
+            })
+          Button('确认同步')
+            .height(42)
+            .layoutWeight(1)
+            .margin({ left: 12 })
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .onClick(() => this.confirmConflictChoices())
+        }
+        .margin({ top: 16 })
+        .width('100%')
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('92%')
+      .height('82%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private ConflictRow(item: SyncConflictItem) {
+    Column() {
+      Row() {
+        Text(item.title)
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(item.entityType)
+          .fontSize(12)
+          .fontColor(APP_MUTED)
+      }
+      .width('100%')
+      Text(`本地：${item.localSummary}`)
+        .fontSize(12)
+        .fontColor(item.choice === 'LOCAL' ? APP_BLUE : APP_MUTED)
+        .margin({ top: 8 })
+        .width('100%')
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(`远端：${item.remoteSummary}`)
+        .fontSize(12)
+        .fontColor(item.choice === 'REMOTE' ? APP_BLUE : APP_MUTED)
+        .margin({ top: 6 })
+        .width('100%')
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row() {
+        Button('选本地')
+          .height(34)
+          .layoutWeight(1)
+          .backgroundColor(item.choice === 'LOCAL' ? APP_BLUE : '#F3F4F6')
+          .fontColor(item.choice === 'LOCAL' ? Color.White : APP_TEXT)
+          .borderRadius(17)
+          .onClick(() => this.selectConflict(item.key, 'LOCAL'))
+        Button('选远端')
+          .height(34)
+          .layoutWeight(1)
+          .margin({ left: 10 })
+          .backgroundColor(item.choice === 'REMOTE' ? APP_BLUE : '#F3F4F6')
+          .fontColor(item.choice === 'REMOTE' ? Color.White : APP_TEXT)
+          .borderRadius(17)
+          .onClick(() => this.selectConflict(item.key, 'REMOTE'))
+      }
+      .margin({ top: 10 })
+      .width('100%')
+    }
+    .padding(14)
+    .margin({ bottom: 10 })
+    .backgroundColor('#F9FAFB')
+    .borderRadius(8)
+    .border({ width: 1, color: APP_BORDER })
+    .width('100%')
+  }
+
+  @Builder
+  private UnlockOverlay() {
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(APP_BACKGROUND)
+      Column() {
+        Text('2FA')
+          .fontSize(34)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+        Text('需要系统密码或生物识别解锁')
+          .fontSize(14)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+        if (this.authMessage.length > 0) {
+          Text(this.authMessage)
+            .fontSize(12)
+            .fontColor(this.isAuthPromptVisible ? APP_MUTED : APP_RED)
+            .margin({ top: 10 })
+            .textAlign(TextAlign.Center)
+            .width('100%')
+        }
+        Button(this.isAuthPromptVisible ? '等待验证' : '验证身份')
+          .height(44)
+          .width('100%')
+          .margin({ top: 18 })
+          .backgroundColor(APP_BLUE)
+          .fontColor(Color.White)
+          .borderRadius(22)
+          .enabled(!this.isAuthPromptVisible)
+          .onClick(() => this.requestAppUnlock())
+      }
+      .padding(24)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .border({ width: 1, color: APP_BORDER })
+      .width('84%')
+    }
+    .width('100%')
+    .height('100%')
+    .onAppear(() => this.scheduleAppUnlock())
+  }
+
+  @Builder
+  private ConfirmOverlay(title: string, message: string, confirmText: string, onConfirm: () => void, onCancel: () => void) {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text(title)
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+        Text(message)
+          .fontSize(14)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+        Row() {
+          Button('取消')
+            .height(40)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(onCancel)
+          Button(confirmText)
+            .height(40)
+            .layoutWeight(1)
+            .margin({ left: 12 })
+            .backgroundColor(APP_RED)
+            .fontColor(Color.White)
+            .onClick(onConfirm)
+        }
+        .margin({ top: 18 })
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .margin({ left: 24, right: 24 })
+      .width('86%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private ModalScrim() {
+    Column()
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#66000000')
+      .onClick(() => {
+        this.showAccountForm = false;
+        this.showGroupForm = false;
+        this.showUrlForm = false;
+        this.showLoginForm = false;
+        this.showBackupDialog = false;
+        this.showTrashDialog = false;
+        this.showWebDavDialog = false;
+        this.pendingDuplicateId = '';
+        this.pendingDeleteAccountId = '';
+        this.pendingDeleteGroupId = '';
+        this.showQrAccountId = '';
+      })
+  }
+
   build() {
     Stack() {
       Column() {
-        if (this.selectedTab === HomeTab.Codes) {
-          this.CodesPage()
-        } else if (this.selectedTab === HomeTab.Vault) {
+        if (this.selectedTab === HomeTab.Accounts) {
           this.VaultPage()
+        } else if (this.selectedTab === HomeTab.Codes) {
+          this.CodesPage()
         } else {
           this.SettingsPage()
         }
 
         Row() {
-          this.TabButton(HomeTab.Codes, '验证码', '◉')
-          this.TabButton(HomeTab.Vault, '密码库', '▣')
+          this.TabButton(HomeTab.Accounts, '账号', '▦')
+          this.TabButton(HomeTab.Codes, '验证码', '◈')
           this.TabButton(HomeTab.Settings, '设置', '⚙')
         }
-        .padding(6)
-        .margin({ left: 18, right: 18, bottom: 14 })
-        .height(64)
+        .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+        .height(70)
         .backgroundColor(CARD_BACKGROUND)
-        .borderRadius(22)
         .border({ width: 1, color: APP_BORDER })
       }
       .width('100%')
       .height('100%')
+      .justifyContent(FlexAlign.Start)
       .backgroundColor(APP_BACKGROUND)
 
+      if (!this.isUnlocked) {
+        this.UnlockOverlay()
+      }
       if (this.showAccountForm) {
         this.AccountFormOverlay()
       }
+      if (this.showGroupForm) {
+        this.GroupFormOverlay()
+      }
+      if (this.showUrlForm) {
+        this.UrlFormOverlay()
+      }
+      if (this.showLoginForm) {
+        this.LoginFormOverlay()
+      }
       if (this.pendingDuplicateId.length > 0) {
         this.DuplicateOverlay()
+      }
+      if (this.pendingDeleteAccountId.length > 0) {
+        this.DeleteAccountOverlay()
+      }
+      if (this.pendingDeleteGroupId.length > 0) {
+        this.DeleteGroupOverlay()
+      }
+      if (this.showBackupDialog) {
+        this.BackupDialog()
+      }
+      if (this.showTrashDialog) {
+        this.TrashDialog()
+      }
+      if (this.showWebDavDialog) {
+        this.WebDavDialog()
+      }
+      if (this.showConflictDialog) {
+        this.ConflictDialog()
       }
       if (this.showQrAccountId.length > 0) {
         ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === this.showQrAccountId), (account: OtpDisplayAccount) => {
@@ -845,4 +4048,15 @@ struct Index {
       }
     }
   }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  const alphabet = '0123456789abcdef';
+  let output = '';
+  for (let index = 0; index < bytes.length; index += 1) {
+    const value = bytes[index];
+    output += alphabet.charAt((value >> 4) & 0x0f);
+    output += alphabet.charAt(value & 0x0f);
+  }
+  return output;
 }

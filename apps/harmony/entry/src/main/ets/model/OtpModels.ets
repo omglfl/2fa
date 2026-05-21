@@ -41,3 +41,79 @@ export interface OtpDisplayAccount {
   updatedAtEpochSeconds: number;
   deletedAtEpochSeconds: number;
 }
+
+export interface VaultGroup {
+  id: string;
+  name: string;
+  sortIndex: number;
+  createdAtEpochSeconds: number;
+  updatedAtEpochSeconds: number;
+  deletedAtEpochSeconds: number;
+}
+
+export interface VaultGroupUrl {
+  id: string;
+  groupId: string;
+  label: string;
+  url: string;
+  sortIndex: number;
+}
+
+export interface VaultLogin {
+  id: string;
+  groupId: string;
+  title: string;
+  username: string;
+  password: string;
+  notes: string;
+  linkedOtpAccountId: string;
+  sortIndex: number;
+  createdAtEpochSeconds: number;
+  updatedAtEpochSeconds: number;
+  deletedAtEpochSeconds: number;
+}
+
+export interface WebDavConfig {
+  externalUrl: string;
+  internalUrl: string;
+  username: string;
+  password: string;
+  syncPassword: string;
+  enabled: boolean;
+  allowUntrustedHttps: boolean;
+  updatedAtEpochSeconds: number;
+  lastSuccessAtEpochSeconds: number;
+  lastError: string;
+  lastEndpointUrl: string;
+  lastRemoteEtag: string;
+  deviceId: string;
+}
+
+export interface SyncOutboxItem {
+  id: string;
+  operation: string;
+  operationLabel: string;
+  entityType: string;
+  entityId: string;
+  status: string;
+  createdAtEpochSeconds: number;
+  updatedAtEpochSeconds: number;
+  attempts: number;
+  lastError: string;
+}
+
+export interface AppSecuritySettings {
+  unlockEnabled: boolean;
+  unlockPassword: string;
+  useBiometric: boolean;
+}
+
+export interface HarmonyAppData {
+  otpAccounts: OtpDisplayAccount[];
+  vaultGroups: VaultGroup[];
+  vaultUrls: VaultGroupUrl[];
+  vaultLogins: VaultLogin[];
+  webDavConfig: WebDavConfig;
+  syncOutbox: SyncOutboxItem[];
+  security: AppSecuritySettings;
+}
