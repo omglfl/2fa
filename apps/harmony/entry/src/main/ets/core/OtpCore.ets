@@ -205,11 +205,11 @@ function parseNumber(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim().length === 0) {
     return fallback;
   }
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed)) {
-    return fallback;
+  const trimmed = value.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error('数字参数不合法。');
   }
-  return parsed;
+  return Number.parseInt(trimmed, 10);
 }
 
 function validateAccountFields(
@@ -248,7 +248,7 @@ function hotp(secret: number[], counter: number, digits: number, algorithm: OtpA
   } else if (algorithm === OtpAlgorithm.SHA256) {
     digest = hmacSha256(secret, counterToBytes(counter));
   } else {
-    throw new Error('Harmony 当前批次暂不支持 SHA512，本地加密模块接入后补齐。');
+    digest = hmacSha512(secret, counterToBytes(counter));
   }
   const offset = digest[digest.length - 1] & 0x0f;
   const binary = ((digest[offset] & 0x7f) << 24) |
@@ -318,6 +318,24 @@ function hmacSha256(key: number[], message: number[]): number[] {
     innerPad.push(normalizedKey[index] ^ 0x36);
   }
   return sha256(outerPad.concat(sha256(innerPad.concat(message))));
+}
+
+function hmacSha512(key: number[], message: number[]): number[] {
+  const blockSize = 128;
+  let normalizedKey = key.slice();
+  if (normalizedKey.length > blockSize) {
+    normalizedKey = sha512(normalizedKey);
+  }
+  while (normalizedKey.length < blockSize) {
+    normalizedKey.push(0);
+  }
+  const outerPad: number[] = [];
+  const innerPad: number[] = [];
+  for (let index = 0; index < blockSize; index += 1) {
+    outerPad.push(normalizedKey[index] ^ 0x5c);
+    innerPad.push(normalizedKey[index] ^ 0x36);
+  }
+  return sha512(outerPad.concat(sha512(innerPad.concat(message))));
 }
 
 function sha1(bytes: number[]): number[] {
@@ -499,6 +517,133 @@ function sha256(bytes: number[]): number[] {
 
 function rotateRight(value: number, shift: number): number {
   return ((value >>> shift) | (value << (32 - shift))) >>> 0;
+}
+
+function sha512(bytes: number[]): number[] {
+  const constants: bigint[] = [
+    BigInt('0x428a2f98d728ae22'), BigInt('0x7137449123ef65cd'), BigInt('0xb5c0fbcfec4d3b2f'),
+    BigInt('0xe9b5dba58189dbbc'), BigInt('0x3956c25bf348b538'), BigInt('0x59f111f1b605d019'),
+    BigInt('0x923f82a4af194f9b'), BigInt('0xab1c5ed5da6d8118'), BigInt('0xd807aa98a3030242'),
+    BigInt('0x12835b0145706fbe'), BigInt('0x243185be4ee4b28c'), BigInt('0x550c7dc3d5ffb4e2'),
+    BigInt('0x72be5d74f27b896f'), BigInt('0x80deb1fe3b1696b1'), BigInt('0x9bdc06a725c71235'),
+    BigInt('0xc19bf174cf692694'), BigInt('0xe49b69c19ef14ad2'), BigInt('0xefbe4786384f25e3'),
+    BigInt('0x0fc19dc68b8cd5b5'), BigInt('0x240ca1cc77ac9c65'), BigInt('0x2de92c6f592b0275'),
+    BigInt('0x4a7484aa6ea6e483'), BigInt('0x5cb0a9dcbd41fbd4'), BigInt('0x76f988da831153b5'),
+    BigInt('0x983e5152ee66dfab'), BigInt('0xa831c66d2db43210'), BigInt('0xb00327c898fb213f'),
+    BigInt('0xbf597fc7beef0ee4'), BigInt('0xc6e00bf33da88fc2'), BigInt('0xd5a79147930aa725'),
+    BigInt('0x06ca6351e003826f'), BigInt('0x142929670a0e6e70'), BigInt('0x27b70a8546d22ffc'),
+    BigInt('0x2e1b21385c26c926'), BigInt('0x4d2c6dfc5ac42aed'), BigInt('0x53380d139d95b3df'),
+    BigInt('0x650a73548baf63de'), BigInt('0x766a0abb3c77b2a8'), BigInt('0x81c2c92e47edaee6'),
+    BigInt('0x92722c851482353b'), BigInt('0xa2bfe8a14cf10364'), BigInt('0xa81a664bbc423001'),
+    BigInt('0xc24b8b70d0f89791'), BigInt('0xc76c51a30654be30'), BigInt('0xd192e819d6ef5218'),
+    BigInt('0xd69906245565a910'), BigInt('0xf40e35855771202a'), BigInt('0x106aa07032bbd1b8'),
+    BigInt('0x19a4c116b8d2d0c8'), BigInt('0x1e376c085141ab53'), BigInt('0x2748774cdf8eeb99'),
+    BigInt('0x34b0bcb5e19b48a8'), BigInt('0x391c0cb3c5c95a63'), BigInt('0x4ed8aa4ae3418acb'),
+    BigInt('0x5b9cca4f7763e373'), BigInt('0x682e6ff3d6b2b8a3'), BigInt('0x748f82ee5defb2fc'),
+    BigInt('0x78a5636f43172f60'), BigInt('0x84c87814a1f0ab72'), BigInt('0x8cc702081a6439ec'),
+    BigInt('0x90befffa23631e28'), BigInt('0xa4506cebde82bde9'), BigInt('0xbef9a3f7b2c67915'),
+    BigInt('0xc67178f2e372532b'), BigInt('0xca273eceea26619c'), BigInt('0xd186b8c721c0c207'),
+    BigInt('0xeada7dd6cde0eb1e'), BigInt('0xf57d4f7fee6ed178'), BigInt('0x06f067aa72176fba'),
+    BigInt('0x0a637dc5a2c898a6'), BigInt('0x113f9804bef90dae'), BigInt('0x1b710b35131c471b'),
+    BigInt('0x28db77f523047d84'), BigInt('0x32caab7b40c72493'), BigInt('0x3c9ebe0a15c9bebc'),
+    BigInt('0x431d67c49c100d4c'), BigInt('0x4cc5d4becb3e42b6'), BigInt('0x597f299cfc657e2a'),
+    BigInt('0x5fcb6fab3ad6faec'), BigInt('0x6c44198c4a475817'),
+  ];
+  const message = bytes.slice();
+  const bitLength = BigInt(message.length) * BigInt(8);
+  message.push(0x80);
+  while ((message.length % 128) !== 112) {
+    message.push(0);
+  }
+  for (let index = 15; index >= 0; index -= 1) {
+    message.push(Number((bitLength >> BigInt(index * 8)) & BigInt(0xff)));
+  }
+
+  let h0 = BigInt('0x6a09e667f3bcc908');
+  let h1 = BigInt('0xbb67ae8584caa73b');
+  let h2 = BigInt('0x3c6ef372fe94f82b');
+  let h3 = BigInt('0xa54ff53a5f1d36f1');
+  let h4 = BigInt('0x510e527fade682d1');
+  let h5 = BigInt('0x9b05688c2b3e6c1f');
+  let h6 = BigInt('0x1f83d9abfb41bd6b');
+  let h7 = BigInt('0x5be0cd19137e2179');
+
+  for (let chunk = 0; chunk < message.length; chunk += 128) {
+    const words: bigint[] = new Array<bigint>(80).fill(BigInt(0));
+    for (let index = 0; index < 16; index += 1) {
+      const base = chunk + index * 8;
+      let word = BigInt(0);
+      for (let byteIndex = 0; byteIndex < 8; byteIndex += 1) {
+        word = ((word << BigInt(8)) | BigInt(message[base + byteIndex] & 0xff)) & SHA512_MASK;
+      }
+      words[index] = word;
+    }
+    for (let index = 16; index < 80; index += 1) {
+      const s0 = rotateRight64(words[index - 15], 1) ^ rotateRight64(words[index - 15], 8) ^ (words[index - 15] >> BigInt(7));
+      const s1 = rotateRight64(words[index - 2], 19) ^ rotateRight64(words[index - 2], 61) ^ (words[index - 2] >> BigInt(6));
+      words[index] = (words[index - 16] + s0 + words[index - 7] + s1) & SHA512_MASK;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let index = 0; index < 80; index += 1) {
+      const s1 = rotateRight64(e, 14) ^ rotateRight64(e, 18) ^ rotateRight64(e, 41);
+      const ch = (e & f) ^ ((~e) & g);
+      const temp1 = (h + s1 + ch + constants[index] + words[index]) & SHA512_MASK;
+      const s0 = rotateRight64(a, 28) ^ rotateRight64(a, 34) ^ rotateRight64(a, 39);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) & SHA512_MASK;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) & SHA512_MASK;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) & SHA512_MASK;
+    }
+
+    h0 = (h0 + a) & SHA512_MASK;
+    h1 = (h1 + b) & SHA512_MASK;
+    h2 = (h2 + c) & SHA512_MASK;
+    h3 = (h3 + d) & SHA512_MASK;
+    h4 = (h4 + e) & SHA512_MASK;
+    h5 = (h5 + f) & SHA512_MASK;
+    h6 = (h6 + g) & SHA512_MASK;
+    h7 = (h7 + h) & SHA512_MASK;
+  }
+
+  return word64ToBytes(h0)
+    .concat(word64ToBytes(h1))
+    .concat(word64ToBytes(h2))
+    .concat(word64ToBytes(h3))
+    .concat(word64ToBytes(h4))
+    .concat(word64ToBytes(h5))
+    .concat(word64ToBytes(h6))
+    .concat(word64ToBytes(h7));
+}
+
+const SHA512_MASK = BigInt('0xffffffffffffffff');
+
+function rotateRight64(value: bigint, shift: number): bigint {
+  const right = value >> BigInt(shift);
+  const left = (value << BigInt(64 - shift)) & SHA512_MASK;
+  return (right | left) & SHA512_MASK;
+}
+
+function word64ToBytes(value: bigint): number[] {
+  const bytes: number[] = [];
+  for (let index = 7; index >= 0; index -= 1) {
+    bytes.push(Number((value >> BigInt(index * 8)) & BigInt(0xff)));
+  }
+  return bytes;
 }
 
 function wordToBytes(value: number): number[] {

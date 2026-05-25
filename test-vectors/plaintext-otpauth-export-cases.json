@@ -55,6 +55,11 @@
       "name": "google authenticator migration uri",
       "input": "otpauth-migration://offline?data=CjYKCkhlbGxvId6tvu8SGUV4YW1wbGU6YWxpY2VAZXhhbXBsZS5jb20aB0V4YW1wbGUgASgBMAIKNgoKSGVsbG8h3q2%2B7xIXRXhhbXBsZTpib2JAZXhhbXBsZS5jb20aB0V4YW1wbGUgASgBMAE4Bw",
       "expected_account_count": 2
+    },
+    {
+      "name": "mixed otpauth text file with comments",
+      "input": "# exported from another authenticator\n\notpauth://totp/Example:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA512&digits=8&period=30\notpauth://hotp/Example:bob%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&counter=42",
+      "expected_account_count": 2
     }
   ],
   "twofas_json_cases": [
@@ -81,6 +86,61 @@
         "appOrigin": "android"
       },
       "expected_account_count": 1
+    },
+    {
+      "name": "2fas hotp service without otpauth link",
+      "input": {
+        "services": [
+          {
+            "name": "Legacy HOTP",
+            "secret": "JBSWY3DPEHPK3PXP",
+            "otp": {
+              "label": "legacy@example.com",
+              "account": "legacy@example.com",
+              "issuer": "Legacy",
+              "tokenType": "HOTP",
+              "counter": 42,
+              "source": "Manual"
+            }
+          }
+        ],
+        "groups": [],
+        "schemaVersion": 4,
+        "appVersionName": "5.5.3",
+        "appOrigin": "android"
+      },
+      "expected_account_count": 1,
+      "expected": {
+        "token_type": "HOTP",
+        "counter": 42
+      }
+    },
+    {
+      "name": "2fas steam service without otpauth link",
+      "input": {
+        "services": [
+          {
+            "name": "Steam",
+            "secret": "JBSWY3DPEHPK3PXP",
+            "otp": {
+              "label": "steam@example.com",
+              "account": "steam@example.com",
+              "issuer": "Steam",
+              "tokenType": "STEAM",
+              "source": "Manual"
+            }
+          }
+        ],
+        "groups": [],
+        "schemaVersion": 4,
+        "appVersionName": "5.5.3",
+        "appOrigin": "android"
+      },
+      "expected_account_count": 1,
+      "expected": {
+        "token_type": "STEAM",
+        "digits": 5
+      }
     }
   ],
   "invalid_cases": [

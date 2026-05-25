@@ -80,6 +80,21 @@ class OtpAuthUriParserTest {
     }
 
     @Test
+    fun parsesHotpSha512Uri() {
+        val account = OtpAuthUriParser.parse(
+            "otpauth://hotp/Example:alice@example.com" +
+                "?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA512&digits=8&counter=42",
+        )
+
+        assertEquals("Example", account.issuer)
+        assertEquals("alice@example.com", account.accountName)
+        assertEquals(OtpType.HOTP, account.type)
+        assertEquals(TotpAlgorithm.SHA512, account.algorithm)
+        assertEquals(8, account.digits)
+        assertEquals(42L, account.counter)
+    }
+
+    @Test
     fun parsesSteamUri() {
         val account = OtpAuthUriParser.parse(
             "otpauth://steam/Steam:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Steam",
@@ -110,6 +125,28 @@ class OtpAuthUriParserTest {
         }
 
         assertEquals(OtpAuthUriError.MISSING_COUNTER, error.error)
+    }
+
+    @Test
+    fun rejectsInvalidDigits() {
+        val error = assertThrows(OtpAuthUriParseException::class.java) {
+            OtpAuthUriParser.parse(
+                "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&digits=9",
+            )
+        }
+
+        assertEquals(OtpAuthUriError.INVALID_DIGITS, error.error)
+    }
+
+    @Test
+    fun rejectsInvalidPeriod() {
+        val error = assertThrows(OtpAuthUriParseException::class.java) {
+            OtpAuthUriParser.parse(
+                "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&period=5",
+            )
+        }
+
+        assertEquals(OtpAuthUriError.INVALID_PERIOD, error.error)
     }
 
     @Test

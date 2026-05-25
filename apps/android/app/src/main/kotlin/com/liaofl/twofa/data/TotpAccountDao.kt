@@ -67,6 +67,9 @@ interface TotpAccountDao {
     @Query("DELETE FROM totp_accounts WHERE id = :id")
     suspend fun deleteById(id: String)
 
+    @Query("DELETE FROM totp_accounts")
+    suspend fun clearAll()
+
     @Query("DELETE FROM totp_accounts WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteDeletedBefore(cutoffEpochSeconds: Long)
 

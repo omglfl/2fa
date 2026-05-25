@@ -62,6 +62,9 @@ interface WebDavSyncDao {
     @Query("DELETE FROM sync_outbox WHERE status = 'PENDING'")
     suspend fun clearPendingOutbox()
 
+    @Query("DELETE FROM sync_outbox")
+    suspend fun clearAllOutbox()
+
     @Query("DELETE FROM sync_outbox WHERE status = 'EXPIRED'")
     suspend fun clearExpiredOutbox()
 
@@ -88,6 +91,9 @@ interface WebDavSyncDao {
     @Query("DELETE FROM deleted_otp_tombstones WHERE deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteTombstonesBefore(cutoffEpochSeconds: Long)
 
+    @Query("DELETE FROM deleted_otp_tombstones")
+    suspend fun clearDeletedOtpTombstones()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDeletedVaultTombstone(tombstone: DeletedVaultTombstoneEntity)
 
@@ -99,4 +105,7 @@ interface WebDavSyncDao {
 
     @Query("DELETE FROM deleted_vault_tombstones WHERE deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteVaultTombstonesBefore(cutoffEpochSeconds: Long)
+
+    @Query("DELETE FROM deleted_vault_tombstones")
+    suspend fun clearDeletedVaultTombstones()
 }

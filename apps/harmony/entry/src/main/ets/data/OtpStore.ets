@@ -1,6 +1,8 @@
 import { preferences } from '@kit.ArkData';
 import {
   AppSecuritySettings,
+  DeletedOtpTombstone,
+  DeletedVaultTombstone,
   HarmonyAppData,
   OtpAlgorithm,
   OtpDisplayAccount,
@@ -11,10 +13,13 @@ import {
   VaultLogin,
   WebDavConfig,
 } from '../model/OtpModels';
+import { LocalStoreCrypto } from './LocalStoreCrypto';
 
 const STORE_NAME = 'twofa_store';
 const ACCOUNTS_KEY = 'otp_accounts';
+const APP_DATA_ENCRYPTED_KEY = 'app_data_v3_encrypted';
 const APP_DATA_KEY = 'app_data_v2';
+const LOCAL_STORE_KEY = 'local_store_key_v1';
 
 interface StoredOtpAccount {
   id: string;
@@ -36,44 +41,56 @@ interface StoredOtpAccount {
 export class OtpStore {
   static async loadAppData(context: Context): Promise<HarmonyAppData> {
     const store = await preferences.getPreferences(context, { name: STORE_NAME });
+    const keyBytes = await getOrCreateLocalStoreKey(store);
+    const encryptedValue = await store.get(APP_DATA_ENCRYPTED_KEY, '');
+    let encryptedError: Error | undefined = undefined;
+    if (typeof encryptedValue === 'string' && encryptedValue.trim().length > 0) {
+      try {
+        return parseAppData(await LocalStoreCrypto.decrypt(encryptedValue, keyBytes));
+      } catch (error) {
+        encryptedError = error as Error;
+      }
+    }
+
     const rawValue = await store.get(APP_DATA_KEY, '');
     if (typeof rawValue === 'string' && rawValue.trim().length > 0) {
       try {
-        return parseAppData(rawValue);
+        const data = parseAppData(rawValue);
+        await persistEncryptedAppData(store, keyBytes, data);
+        return data;
       } catch (_) {
         return defaultAppData();
       }
     }
 
-    const accounts = await OtpStore.load(context);
+    const accounts = await loadLegacyAccounts(store);
     const migrated = defaultAppData();
     migrated.otpAccounts = accounts;
+    if (accounts.length > 0) {
+      await persistEncryptedAppData(store, keyBytes, migrated);
+    } else if (encryptedError !== undefined) {
+      throw encryptedError;
+    }
     return migrated;
   }
 
   static async saveAppData(context: Context, data: HarmonyAppData): Promise<void> {
     const store = await preferences.getPreferences(context, { name: STORE_NAME });
-    await store.put(APP_DATA_KEY, JSON.stringify(data));
-    await store.put(ACCOUNTS_KEY, JSON.stringify(data.otpAccounts.map((account: OtpDisplayAccount): StoredOtpAccount => {
-      return toStoredOtpAccount(account);
-    })));
-    await store.flush();
+    const keyBytes = await getOrCreateLocalStoreKey(store);
+    await persistEncryptedAppData(store, keyBytes, data);
   }
 
   static async load(context: Context): Promise<OtpDisplayAccount[]> {
     const store = await preferences.getPreferences(context, { name: STORE_NAME });
-    const rawValue = await store.get(ACCOUNTS_KEY, '[]');
-    if (typeof rawValue !== 'string') {
-      return [];
+    const keyBytes = await getOrCreateLocalStoreKey(store);
+    const encryptedValue = await store.get(APP_DATA_ENCRYPTED_KEY, '');
+    if (typeof encryptedValue === 'string' && encryptedValue.trim().length > 0) {
+      try {
+        return parseAppData(await LocalStoreCrypto.decrypt(encryptedValue, keyBytes)).otpAccounts;
+      } catch (_) {
+      }
     }
-    try {
-      const parsed = JSON.parse(rawValue) as StoredOtpAccount[];
-      return parsed.map((item: StoredOtpAccount): OtpDisplayAccount => {
-        return parseStoredOtpAccount(item);
-      });
-    } catch (_) {
-      return [];
-    }
+    return loadLegacyAccounts(store);
   }
 
   static async save(context: Context, accounts: OtpDisplayAccount[]): Promise<void> {
@@ -83,12 +100,55 @@ export class OtpStore {
   }
 }
 
+async function getOrCreateLocalStoreKey(store: preferences.Preferences): Promise<Uint8Array> {
+  const stored = await store.get(LOCAL_STORE_KEY, '');
+  if (typeof stored === 'string' && stored.trim().length > 0) {
+    try {
+      return LocalStoreCrypto.decodeKey(stored);
+    } catch (_) {
+    }
+  }
+  const keyBytes = LocalStoreCrypto.randomKey();
+  await store.put(LOCAL_STORE_KEY, LocalStoreCrypto.encodeKey(keyBytes));
+  await store.flush();
+  return keyBytes;
+}
+
+async function persistEncryptedAppData(
+  store: preferences.Preferences,
+  keyBytes: Uint8Array,
+  data: HarmonyAppData,
+): Promise<void> {
+  const encrypted = await LocalStoreCrypto.encrypt(JSON.stringify(data), keyBytes);
+  await store.put(APP_DATA_ENCRYPTED_KEY, encrypted);
+  await store.delete(APP_DATA_KEY);
+  await store.delete(ACCOUNTS_KEY);
+  await store.flush();
+}
+
+async function loadLegacyAccounts(store: preferences.Preferences): Promise<OtpDisplayAccount[]> {
+  const rawValue = await store.get(ACCOUNTS_KEY, '[]');
+  if (typeof rawValue !== 'string') {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(rawValue) as StoredOtpAccount[];
+    return parsed.map((item: StoredOtpAccount): OtpDisplayAccount => {
+      return parseStoredOtpAccount(item);
+    });
+  } catch (_) {
+    return [];
+  }
+}
+
 export function defaultAppData(): HarmonyAppData {
   return {
     otpAccounts: [],
     vaultGroups: [],
     vaultUrls: [],
     vaultLogins: [],
+    deletedOtpTombstones: [],
+    deletedVaultTombstones: [],
     webDavConfig: defaultWebDavConfig(),
     syncOutbox: [],
     security: defaultSecuritySettings(),
@@ -110,6 +170,10 @@ function parseAppData(rawValue: string): HarmonyAppData {
   data.vaultLogins = ((parsed.vaultLogins ?? []) as VaultLogin[]).map((item: VaultLogin): VaultLogin => {
     return normalizeVaultLogin(item);
   });
+  data.deletedOtpTombstones = ((parsed.deletedOtpTombstones ?? []) as DeletedOtpTombstone[])
+    .map((item: DeletedOtpTombstone): DeletedOtpTombstone => normalizeDeletedOtpTombstone(item));
+  data.deletedVaultTombstones = ((parsed.deletedVaultTombstones ?? []) as DeletedVaultTombstone[])
+    .map((item: DeletedVaultTombstone): DeletedVaultTombstone => normalizeDeletedVaultTombstone(item));
   data.webDavConfig = normalizeWebDavConfig(parsed.webDavConfig);
   data.syncOutbox = ((parsed.syncOutbox ?? []) as SyncOutboxItem[]).map((item: SyncOutboxItem): SyncOutboxItem => {
     return normalizeSyncOutboxItem(item);
@@ -134,25 +198,6 @@ function parseStoredOtpAccount(item: StoredOtpAccount): OtpDisplayAccount {
     createdAtEpochSeconds: item.createdAtEpochSeconds,
     updatedAtEpochSeconds: item.updatedAtEpochSeconds,
     deletedAtEpochSeconds: item.deletedAtEpochSeconds ?? 0,
-  };
-}
-
-function toStoredOtpAccount(account: OtpDisplayAccount): StoredOtpAccount {
-  return {
-    id: account.id,
-    issuer: account.issuer,
-    accountName: account.accountName,
-    secretBase32: account.secretBase32,
-    algorithm: account.algorithm,
-    digits: account.digits,
-    counter: account.counter,
-    periodSeconds: account.periodSeconds,
-    type: account.type,
-    favorite: account.favorite,
-    sortIndex: account.sortIndex,
-    createdAtEpochSeconds: account.createdAtEpochSeconds,
-    updatedAtEpochSeconds: account.updatedAtEpochSeconds,
-    deletedAtEpochSeconds: account.deletedAtEpochSeconds,
   };
 }
 
@@ -208,6 +253,22 @@ function normalizeVaultLogin(item: VaultLogin): VaultLogin {
     sortIndex: item.sortIndex,
     createdAtEpochSeconds: item.createdAtEpochSeconds,
     updatedAtEpochSeconds: item.updatedAtEpochSeconds,
+    deletedAtEpochSeconds: item.deletedAtEpochSeconds ?? 0,
+  };
+}
+
+function normalizeDeletedOtpTombstone(item: DeletedOtpTombstone): DeletedOtpTombstone {
+  return {
+    accountId: item.accountId ?? '',
+    secretHash: item.secretHash ?? '',
+    deletedAtEpochSeconds: item.deletedAtEpochSeconds ?? 0,
+  };
+}
+
+function normalizeDeletedVaultTombstone(item: DeletedVaultTombstone): DeletedVaultTombstone {
+  return {
+    entityType: item.entityType ?? '',
+    entityId: item.entityId ?? '',
     deletedAtEpochSeconds: item.deletedAtEpochSeconds ?? 0,
   };
 }

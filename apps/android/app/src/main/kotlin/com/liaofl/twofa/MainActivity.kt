@@ -150,6 +150,7 @@ import com.liaofl.twofa.data.VaultLogin
 import com.liaofl.twofa.data.VaultRepository
 import com.liaofl.twofa.data.WebDavConflictChoice
 import com.liaofl.twofa.data.WebDavConflictItem
+import com.liaofl.twofa.data.WebDavPlaintextBackupFolder
 import com.liaofl.twofa.data.WebDavPullPreview
 import com.liaofl.twofa.data.WebDavSyncConfig
 import com.liaofl.twofa.data.WebDavSyncSecrets
@@ -257,6 +258,9 @@ private fun TwoFaApp() {
     var showWebDavFailureDetails by rememberSaveable { mutableStateOf(false) }
     var pendingWebDavPullPreview by remember { mutableStateOf<WebDavPullPreview?>(null) }
     var showPlaintextWebDavBackupConfirm by rememberSaveable { mutableStateOf(false) }
+    var showPlaintextWebDavRestoreFolders by rememberSaveable { mutableStateOf(false) }
+    var plaintextWebDavRestoreFolders by remember { mutableStateOf(emptyList<WebDavPlaintextBackupFolder>()) }
+    var pendingPlaintextWebDavRestoreFolder by remember { mutableStateOf<WebDavPlaintextBackupFolder?>(null) }
     var isWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
     var isAutoWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
     var backupAction by rememberSaveable { mutableStateOf<BackupAction?>(null) }
@@ -329,9 +333,9 @@ private fun TwoFaApp() {
         scope.launch {
             try {
                 val backup = if (password.isBlank()) {
-                    repository.exportPlaintextBackup(appVersion = appVersion)
+                    webDavSyncRepository.exportLocalPlaintextBackup(appVersion = appVersion)
                 } else {
-                    repository.exportEncryptedBackup(
+                    webDavSyncRepository.exportLocalEncryptedBackup(
                         password = password,
                         appVersion = appVersion,
                     )
@@ -362,16 +366,18 @@ private fun TwoFaApp() {
             try {
                 val backupText = context.readText(uri)
                 when (repository.detectBackupFormat(backupText)) {
-                    BackupImportFormat.EncryptedJson -> {
+                    BackupImportFormat.EncryptedJson,
+                    BackupImportFormat.FullEncryptedJson -> {
                         pendingImportText = backupText
                         backupAction = BackupAction.ImportEncrypted
                     }
 
+                    BackupImportFormat.FullPlaintextJson,
                     BackupImportFormat.PlaintextJson,
                     BackupImportFormat.OtpAuthText,
                     BackupImportFormat.TwoFasJson -> {
-                        val importedCount = repository.importDetectedBackup(backupText)
-                        snackbarHostState.showLatestSnackbar("已导入 $importedCount 个账号。")
+                        val importedCount = webDavSyncRepository.importLocalDetectedBackup(backupText)
+                        snackbarHostState.showLatestSnackbar("已导入 $importedCount 条数据。")
                     }
                 }
             } catch (duplicate: DuplicateOtpSecretException) {
@@ -855,8 +861,12 @@ private fun TwoFaApp() {
                                     isWebDavSyncRunning = isWebDavSyncRunning,
                                     hasWebDavFailureDetails = webDavOutboxItems.isNotEmpty(),
                                     onExportBackup = {
-                                        if (accounts.isEmpty()) {
-                                            scope.launch { snackbarHostState.showLatestSnackbar("还没有令牌，无法导出备份。") }
+                                        if (
+                                            accounts.isEmpty() &&
+                                            vaultGroups.isEmpty() &&
+                                            allVaultLogins.isEmpty()
+                                        ) {
+                                            scope.launch { snackbarHostState.showLatestSnackbar("没有可备份的数据。") }
                                         } else {
                                             backupAction = BackupAction.Export
                                         }
@@ -922,6 +932,25 @@ private fun TwoFaApp() {
                                     },
                                     onPlaintextWebDavBackup = {
                                         showPlaintextWebDavBackupConfirm = true
+                                    },
+                                    onPlaintextWebDavRestore = {
+                                        scope.launch {
+                                            isWebDavSyncRunning = true
+                                            try {
+                                                plaintextWebDavRestoreFolders = webDavSyncRepository.listPlaintextBackupFolders()
+                                                if (plaintextWebDavRestoreFolders.isEmpty()) {
+                                                    snackbarHostState.showLatestSnackbar("未找到 WebDAV 明文备份目录。")
+                                                } else {
+                                                    showPlaintextWebDavRestoreFolders = true
+                                                }
+                                            } catch (error: IllegalArgumentException) {
+                                                snackbarHostState.showLatestSnackbar(error.message ?: "加载明文备份目录失败。")
+                                            } catch (error: IOException) {
+                                                snackbarHostState.showLatestSnackbar(error.message ?: "加载明文备份目录失败。")
+                                            } finally {
+                                                isWebDavSyncRunning = false
+                                            }
+                                        }
                                     },
                                     onOpenWebDavFailureDetails = {
                                         showWebDavFailureDetails = true
@@ -1564,6 +1593,42 @@ private fun TwoFaApp() {
                 )
             }
 
+            if (showPlaintextWebDavRestoreFolders) {
+                PlaintextWebDavRestoreFolderDialog(
+                    folders = plaintextWebDavRestoreFolders,
+                    onDismiss = { showPlaintextWebDavRestoreFolders = false },
+                    onSelect = { folder ->
+                        showPlaintextWebDavRestoreFolders = false
+                        pendingPlaintextWebDavRestoreFolder = folder
+                    },
+                )
+            }
+
+            pendingPlaintextWebDavRestoreFolder?.let { folder ->
+                PlaintextWebDavRestoreConfirmDialog(
+                    folder = folder,
+                    onDismiss = { pendingPlaintextWebDavRestoreFolder = null },
+                    onConfirm = {
+                        pendingPlaintextWebDavRestoreFolder = null
+                        scope.launch {
+                            isWebDavSyncRunning = true
+                            try {
+                                val result = webDavSyncRepository.restorePlaintextBackupFolder(folder)
+                                snackbarHostState.showLatestSnackbar(
+                                    "已从 ${result.folderName} 覆盖恢复：${result.otpCount} 个验证码，${result.vaultLoginCount} 个账号。",
+                                )
+                            } catch (error: IllegalArgumentException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "恢复明文备份失败。")
+                            } catch (error: IOException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "恢复明文备份失败。")
+                            } finally {
+                                isWebDavSyncRunning = false
+                            }
+                        }
+                    },
+                )
+            }
+
             backupAction?.let { action ->
                 BackupPasswordDialog(
                     action = action,
@@ -1590,8 +1655,8 @@ private fun TwoFaApp() {
                                 } else {
                                     scope.launch {
                                         try {
-                                            val importedCount = repository.importDetectedBackup(backupText, password)
-                                            snackbarHostState.showLatestSnackbar("已导入 $importedCount 个账号。")
+                                            val importedCount = webDavSyncRepository.importLocalDetectedBackup(backupText, password)
+                                            snackbarHostState.showLatestSnackbar("已导入 $importedCount 条数据。")
                                         } catch (duplicate: DuplicateOtpSecretException) {
                                             pendingDuplicateImport = duplicate.toPendingImport()
                                         } catch (error: IllegalArgumentException) {
@@ -2295,6 +2360,7 @@ private fun SettingsContent(
     onPushWebDav: () -> Unit,
     onPullWebDav: () -> Unit,
     onPlaintextWebDavBackup: () -> Unit,
+    onPlaintextWebDavRestore: () -> Unit,
     onOpenWebDavFailureDetails: () -> Unit,
     onOpenTrash: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2462,6 +2528,16 @@ private fun SettingsContent(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(text = "内网明文备份")
+                    }
+                    OutlinedButton(
+                        onClick = onPlaintextWebDavRestore,
+                        enabled = !isWebDavSyncRunning && webDavConfig?.internalUrl?.isNotBlank() == true,
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, AppBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(text = "WebDAV 备份恢复")
                     }
                 }
             }
@@ -4237,6 +4313,100 @@ private fun PlaintextWebDavBackupConfirmDialog(
         confirmButton = {
             Button(onClick = onConfirm) {
                 Text(text = "继续备份")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun PlaintextWebDavRestoreFolderDialog(
+    folders: List<WebDavPlaintextBackupFolder>,
+    onDismiss: () -> Unit,
+    onSelect: (WebDavPlaintextBackupFolder) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "选择明文备份目录") },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(folders, key = { folder -> folder.url }) { folder ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(folder) },
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.White,
+                        border = BorderStroke(1.dp, AppBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = folder.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AppText,
+                            )
+                            Text(
+                                text = folder.url,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AppMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun PlaintextWebDavRestoreConfirmDialog(
+    folder: WebDavPlaintextBackupFolder,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "覆盖恢复本机数据") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "将从“${folder.name}”恢复明文备份，并覆盖本机全部验证码、密码库、回收站和删除同步记录。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = "WebDAV 配置会保留。此操作不能撤销，请确认已经选中正确目录。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+            ) {
+                Text(text = "覆盖恢复")
             }
         },
         dismissButton = {

@@ -37,6 +37,8 @@ object PlaintextBackupCodec {
         return when {
             root.optString("format") == ENCRYPTED_FORMAT -> BackupImportFormat.EncryptedJson
             root.optString("format") == PLAINTEXT_FORMAT -> BackupImportFormat.PlaintextJson
+            root.optString("format") == WEBDAV_SYNC_FORMAT -> BackupImportFormat.FullEncryptedJson
+            root.optString("format") == WEBDAV_SYNC_PLAINTEXT_FORMAT -> BackupImportFormat.FullPlaintextJson
             root.has("services") -> BackupImportFormat.TwoFasJson
             root.has("accounts") -> BackupImportFormat.PlaintextJson
             else -> throw IllegalArgumentException("备份文件格式不受支持。")
@@ -219,12 +221,16 @@ object PlaintextBackupCodec {
 
     private const val ENCRYPTED_FORMAT = "com.liaofl.2fa.backup"
     private const val PLAINTEXT_FORMAT = "com.liaofl.2fa.backup.plaintext"
+    private const val WEBDAV_SYNC_FORMAT = "com.liaofl.2fa.webdav-sync"
+    private const val WEBDAV_SYNC_PLAINTEXT_FORMAT = "com.liaofl.2fa.webdav-sync.plaintext"
     private const val VERSION = 1
 }
 
 enum class BackupImportFormat {
     EncryptedJson,
     PlaintextJson,
+    FullEncryptedJson,
+    FullPlaintextJson,
     OtpAuthText,
     TwoFasJson,
 }

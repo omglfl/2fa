@@ -1,5 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { detectBarcode, scanBarcode } from '@kit.ScanKit';
 import { promptAction } from '@kit.ArkUI';
@@ -14,8 +15,10 @@ import {
   parseOtpAuthUri,
   secondsRemaining,
 } from '../core/OtpCore';
+import { parseGoogleAuthenticatorMigrationUri } from '../core/GoogleAuthenticatorMigrationParser';
 import { defaultAppData, OtpStore } from '../data/OtpStore';
-import { WebDavPullResult, WebDavSyncResult, WebDavSyncService } from '../data/WebDavSyncService';
+import { WebDavSyncCrypto } from '../data/WebDavSyncCrypto';
+import { WebDavPlaintextBackupFolder, WebDavPullResult, WebDavSyncResult, WebDavSyncService } from '../data/WebDavSyncService';
 import {
   HarmonyAppData,
   OtpAlgorithm,
@@ -179,6 +182,13 @@ interface WebDavManifestJson {
   vaultLoginCount: number;
 }
 
+interface WebDavPlaintextDocumentJson {
+  format: string;
+  version: number;
+  created_at: string;
+  payload: WebDavSyncPayloadJson;
+}
+
 interface WebDavDiagnosticLine {
   id: string;
   text: string;
@@ -192,6 +202,8 @@ struct Index {
   @State private vaultGroups: VaultGroup[] = [];
   @State private vaultUrls: VaultGroupUrl[] = [];
   @State private vaultLogins: VaultLogin[] = [];
+  @State private deletedOtpTombstones: DeletedOtpTombstonePayload[] = [];
+  @State private deletedVaultTombstones: DeletedVaultTombstonePayload[] = [];
   @State private webDavConfig: WebDavConfig = defaultAppData().webDavConfig;
   @State private syncOutbox: SyncOutboxItem[] = [];
   @State private searchQuery: string = '';
@@ -252,6 +264,10 @@ struct Index {
   @State private webDavAllowUntrustedHttps: boolean = false;
   @State private isWebDavSyncing: boolean = false;
   @State private webDavDiagnosticLines: WebDavDiagnosticLine[] = [];
+  @State private showWebDavRestoreDialog: boolean = false;
+  @State private webDavRestoreFolders: WebDavPlaintextBackupFolder[] = [];
+  @State private pendingWebDavRestoreFolderName: string = '';
+  @State private pendingWebDavRestoreFolderUrl: string = '';
   @State private showConflictDialog: boolean = false;
   @State private conflictItems: SyncConflictItem[] = [];
   @State private pendingRemoteAccounts: OtpDisplayAccount[] = [];
@@ -291,6 +307,8 @@ struct Index {
       this.vaultGroups = this.sortGroups(data.vaultGroups);
       this.vaultUrls = this.sortUrls(data.vaultUrls);
       this.vaultLogins = this.sortLogins(data.vaultLogins);
+      this.deletedOtpTombstones = data.deletedOtpTombstones;
+      this.deletedVaultTombstones = data.deletedVaultTombstones;
       this.webDavConfig = data.webDavConfig;
       this.syncOutbox = data.syncOutbox;
       this.isUnlocked = false;
@@ -307,6 +325,8 @@ struct Index {
       vaultGroups: this.vaultGroups,
       vaultUrls: this.vaultUrls,
       vaultLogins: this.vaultLogins,
+      deletedOtpTombstones: this.deletedOtpTombstones,
+      deletedVaultTombstones: this.deletedVaultTombstones,
       webDavConfig: this.webDavConfig,
       syncOutbox: this.syncOutbox,
       security: defaultAppData().security,
@@ -483,6 +503,10 @@ struct Index {
 
   private groupForLogin(login: VaultLogin): VaultGroup | undefined {
     return this.vaultGroups.find((group: VaultGroup): boolean => group.id === login.groupId);
+  }
+
+  private primaryUrlForGroup(groupId: string): VaultGroupUrl | undefined {
+    return this.vaultUrls.find((url: VaultGroupUrl): boolean => url.groupId === groupId);
   }
 
   private visibleLogins(groupId: string): VaultLogin[] {
@@ -710,6 +734,7 @@ struct Index {
 
   private restoreAccount(account: OtpDisplayAccount): void {
     const now = this.now();
+    this.deletedOtpTombstones = this.removeOtpTombstone(this.deletedOtpTombstones, account);
     this.saveAccounts(this.accounts.map((item: OtpDisplayAccount): OtpDisplayAccount => {
       if (item.id !== account.id) {
         return item;
@@ -720,7 +745,16 @@ struct Index {
   }
 
   private permanentlyDelete(account: OtpDisplayAccount): void {
+    const deletedAt = account.deletedAtEpochSeconds > 0 ? account.deletedAtEpochSeconds : this.now();
+    this.deletedOtpTombstones = this.upsertOtpTombstone(this.deletedOtpTombstones, account, deletedAt);
     this.accounts = this.accounts.filter((item: OtpDisplayAccount): boolean => item.id !== account.id);
+    this.vaultLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+      if (login.linkedOtpAccountId !== account.id) {
+        return login;
+      }
+      return this.copyLogin(login, { linkedOtpAccountId: '', updatedAtEpochSeconds: this.now() });
+    });
+    this.enqueueSync('OTP_DELETE', '验证码账号已彻底删除', 'OTP', account.id);
     this.saveAll();
     this.toast(`已彻底删除：${account.issuer}`);
   }
@@ -1028,12 +1062,33 @@ struct Index {
 
   private restoreGroup(group: VaultGroup): void {
     const now = this.now();
+    this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'GROUP', group.id);
     this.saveVault(this.vaultGroups.map((item: VaultGroup): VaultGroup => {
       if (item.id !== group.id) {
         return item;
       }
       return this.copyGroup(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
     }), this.vaultLogins);
+  }
+
+  private permanentlyDeleteGroup(group: VaultGroup): void {
+    const deletedAt = group.deletedAtEpochSeconds > 0 ? group.deletedAtEpochSeconds : this.now();
+    this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'GROUP', group.id, deletedAt);
+    this.vaultLogins
+      .filter((login: VaultLogin): boolean => login.groupId === group.id)
+      .forEach((login: VaultLogin) => {
+        const loginDeletedAt = login.deletedAtEpochSeconds > 0 ? login.deletedAtEpochSeconds : deletedAt;
+        this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id, loginDeletedAt);
+      });
+    this.vaultGroups = this.vaultGroups.filter((item: VaultGroup): boolean => item.id !== group.id);
+    this.vaultUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId !== group.id);
+    this.vaultLogins = this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId !== group.id);
+    if (this.selectedVaultGroupId === group.id) {
+      this.selectedVaultGroupId = '';
+    }
+    this.enqueueSync('VAULT_GROUP_DELETE', '密码分组已彻底删除', 'VAULT_GROUP', group.id);
+    this.saveAll();
+    this.toast(`已彻底删除分组：${group.name}`);
   }
 
   private openLoginForm(login: VaultLogin | undefined = undefined): void {
@@ -1159,6 +1214,10 @@ struct Index {
 
   private restoreLogin(login: VaultLogin, restoreGroup: boolean): void {
     const now = this.now();
+    this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id);
+    if (restoreGroup) {
+      this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'GROUP', login.groupId);
+    }
     const nextGroups = restoreGroup ? this.vaultGroups.map((group: VaultGroup): VaultGroup => {
       if (group.id !== login.groupId) {
         return group;
@@ -1176,7 +1235,10 @@ struct Index {
   }
 
   private permanentlyDeleteLogin(login: VaultLogin): void {
+    const deletedAt = login.deletedAtEpochSeconds > 0 ? login.deletedAtEpochSeconds : this.now();
+    this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id, deletedAt);
     this.vaultLogins = this.vaultLogins.filter((item: VaultLogin): boolean => item.id !== login.id);
+    this.enqueueSync('VAULT_LOGIN_DELETE', '密码账号已彻底删除', 'VAULT_LOGIN', login.id);
     this.saveAll();
   }
 
@@ -1245,20 +1307,118 @@ struct Index {
   }
 
   private exportBackupToClipboard(): void {
-    if (this.activeOtpCount() === 0 && this.vaultGroups.length === 0 && this.vaultUrls.length === 0 && this.vaultLogins.length === 0) {
-      this.toast('还没有令牌，无法导出备份。');
+    if (!this.hasActiveBackupData()) {
+      this.toast('没有可备份的数据。');
       return;
     }
+    const plainText = this.backupText.trim().length > 0 ? this.backupText : this.createExportJson();
     if (this.backupPassword.trim().length === 0) {
+      this.backupText = plainText;
       this.toast('将进行明文导出。');
-    } else {
-      this.toast('Harmony 当前批次暂未启用加密导出，已输出明文 JSON。');
+      this.copySensitiveText(this.backupText, '备份文本');
+      return;
     }
-    this.copySensitiveText(this.backupText, '备份文本');
+    WebDavSyncCrypto.encrypt(plainText, this.backupPassword).then((encryptedText: string) => {
+      this.backupText = encryptedText;
+      this.copySensitiveText(encryptedText, '加密备份文本');
+      this.toast('已输出加密 JSON 备份。');
+    }).catch((error: Error) => {
+      this.toast(error.message);
+    });
+  }
+
+  private exportBackupToFile(): void {
+    if (!this.hasActiveBackupData()) {
+      this.toast('没有可备份的数据。');
+      return;
+    }
+    const plainText = this.backupText.trim().length > 0 ? this.backupText : this.createExportJson();
+    if (this.backupPassword.trim().length === 0) {
+      this.backupText = plainText;
+      this.toast('将进行明文导出。');
+      this.saveBackupTextToFile(this.backupText);
+      return;
+    }
+    WebDavSyncCrypto.encrypt(plainText, this.backupPassword).then((encryptedText: string) => {
+      this.backupText = encryptedText;
+      this.saveBackupTextToFile(encryptedText);
+    }).catch((error: Error) => {
+      this.toast(error.message);
+    });
+  }
+
+  private saveBackupTextToFile(text: string): void {
+    const saveOptions = new picker.DocumentSaveOptions();
+    saveOptions.newFileNames = [this.createBackupFileName()];
+    const documentPicker = new picker.DocumentViewPicker(getContext(this));
+    documentPicker.save(saveOptions).then((uris: string[]) => {
+      if (uris.length === 0) {
+        return;
+      }
+      const file = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(file.fd, text);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      this.showBackupDialog = false;
+      this.toast(this.backupPassword.trim().length === 0 ? '备份文件已保存。' : '加密备份文件已保存。');
+    }).catch((error: Error) => {
+      this.toast(`保存备份失败：${error.message}`);
+    });
+  }
+
+  private importBackupFromFile(): void {
+    const selectOptions = new picker.DocumentSelectOptions();
+    selectOptions.maxSelectNumber = 1;
+    selectOptions.fileSuffixFilters = ['备份文件|.json,.txt'];
+    const documentPicker = new picker.DocumentViewPicker(getContext(this));
+    documentPicker.select(selectOptions).then((uris: string[]) => {
+      if (uris.length === 0) {
+        return;
+      }
+      fileIo.readText(uris[0]).then((text: string) => {
+        this.backupText = text;
+        this.importBackupText();
+      }).catch((error: Error) => {
+        this.toast(`读取备份失败：${error.message}`);
+      });
+    }).catch((error: Error) => {
+      this.toast(`选择备份失败：${error.message}`);
+    });
+  }
+
+  private createBackupFileName(): string {
+    const date = new Date();
+    const year = date.getFullYear();
+    const month = `${date.getMonth() + 1}`.padStart(2, '0');
+    const day = `${date.getDate()}`.padStart(2, '0');
+    const hour = `${date.getHours()}`.padStart(2, '0');
+    const minute = `${date.getMinutes()}`.padStart(2, '0');
+    const second = `${date.getSeconds()}`.padStart(2, '0');
+    return `2fa-backup-${year}${month}${day}-${hour}${minute}${second}.json`;
   }
 
   private importBackupText(): void {
     try {
+      const trimmed = this.backupText.trim();
+      if (this.isEncryptedWebDavBackup(trimmed)) {
+        if (this.backupPassword.trim().length < 8) {
+          this.toast('加密备份需要输入至少 8 位备份密码。');
+          return;
+        }
+        WebDavSyncCrypto.decrypt(trimmed, this.backupPassword).then((plainText: string) => {
+          if (this.tryImportHarmonyBackup(plainText)) {
+            this.showBackupDialog = false;
+            return;
+          }
+          this.importOtpText(plainText);
+          this.showBackupDialog = false;
+        }).catch((error: Error) => {
+          this.toast(error.message);
+        });
+        return;
+      }
       if (this.tryImportHarmonyBackup(this.backupText)) {
         this.showBackupDialog = false;
         return;
@@ -1270,13 +1430,26 @@ struct Index {
     }
   }
 
+  private isEncryptedWebDavBackup(text: string): boolean {
+    if (!text.startsWith('{')) {
+      return false;
+    }
+    try {
+      const root = JSON.parse(text) as Record<string, Object>;
+      return `${root['format'] ?? ''}` === 'com.liaofl.2fa.webdav-sync';
+    } catch (_error) {
+      return false;
+    }
+  }
+
   private tryImportHarmonyBackup(text: string): boolean {
     const trimmed = text.trim();
     if (!trimmed.startsWith('{')) {
       return false;
     }
     const root = JSON.parse(trimmed) as Record<string, Object>;
-    if (`${root['format'] ?? ''}` !== 'com.liaofl.2fa.harmony.plaintext') {
+    const format = `${root['format'] ?? ''}`;
+    if (format !== 'com.liaofl.2fa.harmony.plaintext' && format !== 'com.liaofl.2fa.webdav-sync.plaintext') {
       return false;
     }
     const payload = this.parseHarmonyBackupPayload(text);
@@ -1302,6 +1475,8 @@ struct Index {
       const groupObjects = (payload['vaultGroups'] ?? []) as VaultGroup[];
       const urlObjects = (payload['vaultUrls'] ?? []) as VaultGroupUrl[];
       const loginObjects = (payload['vaultLogins'] ?? []) as VaultLogin[];
+      const otpTombstoneObjects = (payload['deletedOtpTombstones'] ?? []) as DeletedOtpTombstonePayload[];
+      const vaultTombstoneObjects = (payload['deletedVaultTombstones'] ?? []) as DeletedVaultTombstonePayload[];
       return {
         accounts: accountObjects.map((item: Object): OtpDisplayAccount => {
           return this.accountFromJson(item as Record<string, Object>);
@@ -1315,11 +1490,22 @@ struct Index {
         vaultLogins: loginObjects.map((item: VaultLogin): VaultLogin => {
           return this.copyLogin(item, {});
         }),
-        deletedOtpTombstones: [],
-        deletedVaultTombstones: [],
+        deletedOtpTombstones: otpTombstoneObjects.map((item: DeletedOtpTombstonePayload): DeletedOtpTombstonePayload => {
+          return this.copyDeletedOtpTombstone(item);
+        }),
+        deletedVaultTombstones: vaultTombstoneObjects.map((item: DeletedVaultTombstonePayload): DeletedVaultTombstonePayload => {
+          return this.copyDeletedVaultTombstone(item);
+        }),
         deviceId: `${payload['deviceId'] ?? ''}`,
       };
     }
+    if (`${root['format'] ?? ''}` === 'com.liaofl.2fa.webdav-sync.plaintext') {
+      return this.parseWebDavPayload(root['payload'] as Record<string, Object>);
+    }
+    return this.parseWebDavPayload(root);
+  }
+
+  private parseWebDavPayload(root: Record<string, Object>): HarmonyBackupPayload {
     if (Number.parseInt(`${root['schema_version'] ?? 1}`, 10) !== 1 || root['accounts'] === undefined) {
       throw new Error('远端备份格式不受支持。');
     }
@@ -1426,7 +1612,7 @@ struct Index {
     const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
     WebDavSyncService.push(
       this.webDavConfig,
-      this.createWebDavSyncPayload(),
+      this.createWebDavSyncPayload(true, this.ensureWebDavDeviceId()),
       this.createWebDavManifest(activeAccountCount, activeLoginCount),
     ).then((result: WebDavSyncResult) => {
       this.completePendingSync();
@@ -1501,6 +1687,126 @@ struct Index {
     });
   }
 
+  private triggerWebDavInternalPlaintextBackup(): void {
+    if (this.webDavConfig.internalUrl.trim().length === 0) {
+      this.toast('请先配置 WebDAV 内网地址。');
+      return;
+    }
+    if (!this.hasActiveBackupData()) {
+      this.toast('没有可备份的数据。');
+      return;
+    }
+    this.isWebDavSyncing = true;
+    const activeAccountCount = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0).length;
+    const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
+    const folderName = this.createInternalPlaintextBackupFolderName();
+    WebDavSyncService.pushInternalPlaintextBackup(
+      this.webDavConfig,
+      this.createWebDavPlaintextBackupText(),
+      this.createWebDavPlaintextManifest(activeAccountCount, activeLoginCount),
+      folderName,
+    ).then((result: WebDavSyncResult) => {
+      this.webDavConfig = {
+        externalUrl: this.webDavConfig.externalUrl,
+        internalUrl: this.webDavConfig.internalUrl,
+        username: this.webDavConfig.username,
+        password: this.webDavConfig.password,
+        syncPassword: this.webDavConfig.syncPassword,
+        enabled: this.webDavConfig.enabled,
+        allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
+        updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
+        lastSuccessAtEpochSeconds: this.now(),
+        lastError: '',
+        lastEndpointUrl: result.endpointUrl,
+        lastRemoteEtag: result.etag,
+        deviceId: this.webDavConfig.deviceId,
+      };
+      this.saveAll();
+      this.toast(`${result.message} ${result.endpointUrl}`);
+    }).catch((error: Error) => {
+      this.webDavConfig = {
+        externalUrl: this.webDavConfig.externalUrl,
+        internalUrl: this.webDavConfig.internalUrl,
+        username: this.webDavConfig.username,
+        password: this.webDavConfig.password,
+        syncPassword: this.webDavConfig.syncPassword,
+        enabled: this.webDavConfig.enabled,
+        allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
+        updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
+        lastSuccessAtEpochSeconds: this.webDavConfig.lastSuccessAtEpochSeconds,
+        lastError: error.message,
+        lastEndpointUrl: this.webDavConfig.lastEndpointUrl,
+        lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
+        deviceId: this.webDavConfig.deviceId,
+      };
+      this.saveAll();
+      this.toast(error.message);
+    }).finally(() => {
+      this.isWebDavSyncing = false;
+    });
+  }
+
+  private triggerWebDavPlaintextRestorePicker(): void {
+    if (this.webDavConfig.internalUrl.trim().length === 0) {
+      this.toast('请先配置 WebDAV 内网地址。');
+      return;
+    }
+    this.isWebDavSyncing = true;
+    WebDavSyncService.listInternalPlaintextBackupFolders(this.webDavConfig).then((folders: WebDavPlaintextBackupFolder[]) => {
+      if (folders.length === 0) {
+        this.toast('未找到 WebDAV 明文备份目录。');
+        return;
+      }
+      this.webDavRestoreFolders = folders;
+      this.pendingWebDavRestoreFolderName = '';
+      this.pendingWebDavRestoreFolderUrl = '';
+      this.showWebDavRestoreDialog = true;
+    }).catch((error: Error) => {
+      this.toast(error.message);
+    }).finally(() => {
+      this.isWebDavSyncing = false;
+    });
+  }
+
+  private selectWebDavPlaintextRestoreFolder(folder: WebDavPlaintextBackupFolder): void {
+    this.pendingWebDavRestoreFolderName = folder.name;
+    this.pendingWebDavRestoreFolderUrl = folder.url;
+  }
+
+  private confirmWebDavPlaintextRestore(): void {
+    const folder = this.webDavRestoreFolders.find((item: WebDavPlaintextBackupFolder): boolean => {
+      return item.url === this.pendingWebDavRestoreFolderUrl;
+    });
+    if (folder === undefined) {
+      this.toast('请先选择备份目录。');
+      return;
+    }
+    this.isWebDavSyncing = true;
+    this.reportWebDavStep(`开始恢复明文备份：${folder.name}`);
+    WebDavSyncService.pullInternalPlaintextBackup(
+      this.webDavConfig,
+      folder,
+      (message: string) => this.reportWebDavStep(message),
+    ).then((result: WebDavPullResult) => {
+      this.reportWebDavStep('步骤3 指令：解析明文备份。提示：开始。');
+      const payload = this.parseHarmonyBackupPayload(result.backupText);
+      this.reportWebDavStep(`步骤3 提示：解析成功，验证码 ${payload.accounts.length} 个，密码账号 ${payload.vaultLogins.length} 个。`);
+      this.replaceLocalPayload(payload);
+      this.updateWebDavSuccess(result.endpointUrl, result.etag);
+      this.syncOutbox = [];
+      this.saveAll();
+      this.showWebDavRestoreDialog = false;
+      this.pendingWebDavRestoreFolderName = '';
+      this.pendingWebDavRestoreFolderUrl = '';
+      this.toast(`已从 ${folder.name} 覆盖恢复：${payload.accounts.length} 个验证码，${payload.vaultLogins.length} 个账号。`);
+    }).catch((error: Error) => {
+      this.reportWebDavStep(`停止：${error.message}`);
+      this.toast(error.message);
+    }).finally(() => {
+      this.isWebDavSyncing = false;
+    });
+  }
+
   private reportWebDavStep(message: string): void {
     const timestamp = new Date().toLocaleTimeString();
     const nextLines = this.webDavDiagnosticLines.concat([{
@@ -1511,28 +1817,19 @@ struct Index {
   }
 
   private createExportJson(): string {
-    const payload: HarmonyBackupPayload = {
-      accounts: this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0),
-      vaultGroups: this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0),
-      vaultUrls: this.vaultUrls.filter((url: VaultGroupUrl): boolean => {
-        return this.vaultGroups.some((group: VaultGroup): boolean => group.id === url.groupId && group.deletedAtEpochSeconds === 0);
-      }),
-      vaultLogins: this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0),
-      deletedOtpTombstones: [],
-      deletedVaultTombstones: [],
-      deviceId: this.ensureWebDavDeviceId(),
-    };
-    const document: HarmonyBackupDocument = {
-      format: 'com.liaofl.2fa.harmony.plaintext',
-      version: 1,
-      created_at_epoch_seconds: this.now(),
-      payload,
-    };
-    return JSON.stringify(document, null, 2);
+    return this.createWebDavPlaintextBackupText();
   }
 
-  private createWebDavSyncPayload(): string {
-    const deviceId = this.ensureWebDavDeviceId();
+  private hasActiveBackupData(): boolean {
+    const activeGroups = this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0);
+    const activeGroupIds = activeGroups.map((group: VaultGroup): string => group.id);
+    return this.activeOtpCount() > 0 ||
+      activeGroups.length > 0 ||
+      this.vaultUrls.some((url: VaultGroupUrl): boolean => activeGroupIds.indexOf(url.groupId) >= 0) ||
+      this.vaultLogins.some((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0 && activeGroupIds.indexOf(login.groupId) >= 0);
+  }
+
+  private createWebDavSyncPayload(includeDeletedRecords: boolean, deviceId: string): string {
     const activeAccounts = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0);
     const activeGroups = this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0);
     const activeGroupIds = activeGroups.map((group: VaultGroup): string => group.id);
@@ -1542,21 +1839,16 @@ struct Index {
       schema_version: 1,
       device_id: deviceId,
       accounts: activeAccounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
-      deleted_otp_tombstones: this.accounts
-        .filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds > 0)
-        .map((account: OtpDisplayAccount): WebDavOtpTombstoneJson => {
-          const tombstone: WebDavOtpTombstoneJson = {
-            account_id: account.id,
-            secret_hash: this.accountSecretHash(account),
-            deleted_at: this.epochToIso(account.deletedAtEpochSeconds),
-          };
-          return tombstone;
-        }),
+      deleted_otp_tombstones: includeDeletedRecords ? this.currentOtpTombstones().map((tombstone: DeletedOtpTombstonePayload): WebDavOtpTombstoneJson => {
+        return this.otpTombstoneToWebDavJson(tombstone);
+      }) : [],
       vault: {
         groups: activeGroups.map((group: VaultGroup): WebDavGroupJson => this.groupToWebDavJson(group)),
         urls: activeUrls.map((url: VaultGroupUrl): WebDavGroupUrlJson => this.groupUrlToWebDavJson(url)),
         logins: activeLogins.map((login: VaultLogin): WebDavLoginJson => this.loginToWebDavJson(login)),
-        deleted_vault_tombstones: this.createDeletedVaultTombstoneJson(),
+        deleted_vault_tombstones: includeDeletedRecords ? this.currentVaultTombstones().map((tombstone: DeletedVaultTombstonePayload): WebDavVaultTombstoneJson => {
+          return this.vaultTombstoneToWebDavJson(tombstone);
+        }) : [],
       },
       exported_by: {
         platform: 'harmony',
@@ -1564,6 +1856,17 @@ struct Index {
       },
     };
     return JSON.stringify(payload, null, 2);
+  }
+
+  private createWebDavPlaintextBackupText(): string {
+    const payload = JSON.parse(this.createWebDavSyncPayload(false, '')) as WebDavSyncPayloadJson;
+    const document: WebDavPlaintextDocumentJson = {
+      format: 'com.liaofl.2fa.webdav-sync.plaintext',
+      version: 1,
+      created_at: new Date().toISOString(),
+      payload,
+    };
+    return JSON.stringify(document, null, 2);
   }
 
   private createWebDavManifest(accountCount: number, vaultLoginCount: number): string {
@@ -1580,16 +1883,38 @@ struct Index {
     return JSON.stringify(manifest, null, 2);
   }
 
+  private createWebDavPlaintextManifest(accountCount: number, vaultLoginCount: number): string {
+    const manifest: WebDavManifestJson = {
+      schemaVersion: 1,
+      app: '2FA App',
+      updatedAt: new Date().toISOString(),
+      deviceId: this.ensureWebDavDeviceId(),
+      appVersion: '0.1.0',
+      backupFile: 'twofa-plaintext.json',
+      accountCount,
+      vaultLoginCount,
+    };
+    return JSON.stringify(manifest, null, 2);
+  }
+
+  private createInternalPlaintextBackupFolderName(): string {
+    const date = new Date();
+    const year = date.getFullYear();
+    const month = `${date.getMonth() + 1}`.padStart(2, '0');
+    const day = `${date.getDate()}`.padStart(2, '0');
+    const hour = `${date.getHours()}`.padStart(2, '0');
+    const minute = `${date.getMinutes()}`.padStart(2, '0');
+    const second = `${date.getSeconds()}`.padStart(2, '0');
+    return `${year}${month}${day}-${hour}${minute}${second}_bak`;
+  }
+
   private parseImportText(text: string): OtpDisplayAccount[] {
     const trimmed = text.trim();
     if (trimmed.length === 0) {
       throw new Error('导入内容为空。');
     }
-    if (trimmed.startsWith('otpauth://')) {
-      return this.parseOtpLines(trimmed);
-    }
-    if (trimmed.includes('\notpauth://')) {
-      return this.parseOtpLines(trimmed);
+    if (this.isOtpImportText(trimmed)) {
+      return this.parseOtpImportLines(trimmed);
     }
     const root = JSON.parse(trimmed) as Record<string, Object>;
     if (root['services'] !== undefined) {
@@ -1605,12 +1930,26 @@ struct Index {
     });
   }
 
-  private parseOtpLines(text: string): OtpDisplayAccount[] {
+  private isOtpImportText(text: string): boolean {
+    const lines = text.split('\n')
+      .map((line: string): string => line.trim())
+      .filter((line: string): boolean => line.length > 0 && !line.startsWith('#'));
+    return lines.length > 0 && lines.every((line: string): boolean => {
+      const lower = line.toLowerCase();
+      return lower.startsWith('otpauth://') || lower.startsWith('otpauth-migration://');
+    });
+  }
+
+  private parseOtpImportLines(text: string): OtpDisplayAccount[] {
     const result: OtpDisplayAccount[] = [];
     text.split('\n').forEach((line: string) => {
       const value = line.trim();
       if (value.length > 0 && !value.startsWith('#')) {
-        result.push(parseOtpAuthUri(value));
+        if (value.toLowerCase().startsWith('otpauth-migration://')) {
+          result.push(...parseGoogleAuthenticatorMigrationUri(value));
+        } else {
+          result.push(parseOtpAuthUri(value));
+        }
       }
     });
     return result;
@@ -1624,16 +1963,25 @@ struct Index {
       const otp = service['otp'] as Record<string, Object>;
       if (otp !== undefined && otp['link'] !== undefined) {
         result.push(parseOtpAuthUri(`${otp['link']}`));
-      } else if (service['secret'] !== undefined) {
+      } else if (service['secret'] !== undefined || otp !== undefined) {
+        const tokenType = `${otp?.['tokenType'] ?? ''}`.trim().toUpperCase();
+        const type = tokenType.length === 0 || tokenType === OtpType.TOTP ? OtpType.TOTP :
+          tokenType === OtpType.HOTP ? OtpType.HOTP :
+            tokenType === OtpType.STEAM ? OtpType.STEAM : undefined;
+        if (type === undefined || service['secret'] === undefined) {
+          return;
+        }
+        const issuer = `${otp?.['issuer'] ?? service['name'] ?? ''}`.trim();
+        const accountName = `${otp?.['account'] ?? otp?.['label'] ?? service['name'] ?? ''}`.trim();
         result.push(createOtpAccount({
-          issuer: `${service['name'] ?? '未命名'}`,
-          accountName: `${service['name'] ?? 'account'}`,
+          issuer: issuer.length > 0 ? issuer : '未命名',
+          accountName: accountName.length > 0 ? accountName : 'account',
           secretBase32: `${service['secret']}`,
-          type: OtpType.TOTP,
+          type,
           algorithm: OtpAlgorithm.SHA1,
-          digits: 6,
+          digits: type === OtpType.STEAM ? 5 : 6,
           periodSeconds: 30,
-          counter: 0,
+          counter: type === OtpType.HOTP ? Number.parseInt(`${otp?.['counter'] ?? service['counter'] ?? 0}`, 10) : 0,
         }));
       }
     });
@@ -1779,29 +2127,20 @@ struct Index {
     };
   }
 
-  private createDeletedVaultTombstoneJson(): WebDavVaultTombstoneJson[] {
-    let tombstones: WebDavVaultTombstoneJson[] = [];
-    this.vaultGroups
-      .filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds > 0)
-      .forEach((group: VaultGroup) => {
-        const tombstone: WebDavVaultTombstoneJson = {
-          entity_type: 'GROUP',
-          entity_id: group.id,
-          deleted_at: this.epochToIso(group.deletedAtEpochSeconds),
-        };
-        tombstones = tombstones.concat([tombstone]);
-      });
-    this.vaultLogins
-      .filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds > 0)
-      .forEach((login: VaultLogin) => {
-        const tombstone: WebDavVaultTombstoneJson = {
-          entity_type: 'LOGIN',
-          entity_id: login.id,
-          deleted_at: this.epochToIso(login.deletedAtEpochSeconds),
-        };
-        tombstones = tombstones.concat([tombstone]);
-      });
-    return tombstones;
+  private otpTombstoneToWebDavJson(tombstone: DeletedOtpTombstonePayload): WebDavOtpTombstoneJson {
+    return {
+      account_id: tombstone.accountId,
+      secret_hash: tombstone.secretHash,
+      deleted_at: this.epochToIso(tombstone.deletedAtEpochSeconds),
+    };
+  }
+
+  private vaultTombstoneToWebDavJson(tombstone: DeletedVaultTombstonePayload): WebDavVaultTombstoneJson {
+    return {
+      entity_type: tombstone.entityType,
+      entity_id: tombstone.entityId,
+      deleted_at: this.epochToIso(tombstone.deletedAtEpochSeconds),
+    };
   }
 
   private parseEpochSeconds(value: Object | undefined, fallback: number): number {
@@ -1829,6 +2168,131 @@ struct Index {
     } catch (_) {
       return normalizeSecret(account.secretBase32);
     }
+  }
+
+  private currentOtpTombstones(): DeletedOtpTombstonePayload[] {
+    let tombstones = this.deletedOtpTombstones.slice();
+    this.accounts
+      .filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds > 0)
+      .forEach((account: OtpDisplayAccount) => {
+        tombstones = this.upsertOtpTombstone(tombstones, account, account.deletedAtEpochSeconds);
+      });
+    return tombstones;
+  }
+
+  private currentVaultTombstones(): DeletedVaultTombstonePayload[] {
+    let tombstones = this.deletedVaultTombstones.slice();
+    this.vaultGroups
+      .filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds > 0)
+      .forEach((group: VaultGroup) => {
+        tombstones = this.upsertVaultTombstone(tombstones, 'GROUP', group.id, group.deletedAtEpochSeconds);
+      });
+    this.vaultLogins
+      .filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds > 0)
+      .forEach((login: VaultLogin) => {
+        tombstones = this.upsertVaultTombstone(tombstones, 'LOGIN', login.id, login.deletedAtEpochSeconds);
+      });
+    return tombstones;
+  }
+
+  private upsertOtpTombstone(
+    tombstones: DeletedOtpTombstonePayload[],
+    account: OtpDisplayAccount,
+    deletedAtEpochSeconds: number,
+  ): DeletedOtpTombstonePayload[] {
+    const nextTombstone: DeletedOtpTombstonePayload = {
+      accountId: account.id,
+      secretHash: this.accountSecretHash(account),
+      deletedAtEpochSeconds,
+    };
+    let found = false;
+    const next = tombstones.map((item: DeletedOtpTombstonePayload): DeletedOtpTombstonePayload => {
+      if (item.accountId !== account.id && item.secretHash !== nextTombstone.secretHash) {
+        return item;
+      }
+      found = true;
+      return item.deletedAtEpochSeconds >= deletedAtEpochSeconds ? item : nextTombstone;
+    });
+    return found ? next : next.concat([nextTombstone]);
+  }
+
+  private removeOtpTombstone(tombstones: DeletedOtpTombstonePayload[], account: OtpDisplayAccount): DeletedOtpTombstonePayload[] {
+    const secretHash = this.accountSecretHash(account);
+    return tombstones.filter((item: DeletedOtpTombstonePayload): boolean => {
+      return item.accountId !== account.id && item.secretHash !== secretHash;
+    });
+  }
+
+  private upsertVaultTombstone(
+    tombstones: DeletedVaultTombstonePayload[],
+    entityType: string,
+    entityId: string,
+    deletedAtEpochSeconds: number,
+  ): DeletedVaultTombstonePayload[] {
+    const nextTombstone: DeletedVaultTombstonePayload = { entityType, entityId, deletedAtEpochSeconds };
+    let found = false;
+    const next = tombstones.map((item: DeletedVaultTombstonePayload): DeletedVaultTombstonePayload => {
+      if (item.entityType !== entityType || item.entityId !== entityId) {
+        return item;
+      }
+      found = true;
+      return item.deletedAtEpochSeconds >= deletedAtEpochSeconds ? item : nextTombstone;
+    });
+    return found ? next : next.concat([nextTombstone]);
+  }
+
+  private removeVaultTombstone(
+    tombstones: DeletedVaultTombstonePayload[],
+    entityType: string,
+    entityId: string,
+  ): DeletedVaultTombstonePayload[] {
+    return tombstones.filter((item: DeletedVaultTombstonePayload): boolean => {
+      return item.entityType !== entityType || item.entityId !== entityId;
+    });
+  }
+
+  private mergeOtpTombstones(
+    local: DeletedOtpTombstonePayload[],
+    remote: DeletedOtpTombstonePayload[],
+  ): DeletedOtpTombstonePayload[] {
+    let next = local.slice();
+    remote.forEach((item: DeletedOtpTombstonePayload) => {
+      const fakeAccount = this.accounts.find((account: OtpDisplayAccount): boolean => {
+        return account.id === item.accountId || this.accountSecretHash(account) === item.secretHash;
+      });
+      if (fakeAccount === undefined) {
+        next = this.upsertRawOtpTombstone(next, item);
+      } else {
+        next = this.upsertOtpTombstone(next, fakeAccount, item.deletedAtEpochSeconds);
+      }
+    });
+    return next;
+  }
+
+  private upsertRawOtpTombstone(
+    tombstones: DeletedOtpTombstonePayload[],
+    tombstone: DeletedOtpTombstonePayload,
+  ): DeletedOtpTombstonePayload[] {
+    let found = false;
+    const next = tombstones.map((item: DeletedOtpTombstonePayload): DeletedOtpTombstonePayload => {
+      if (item.accountId !== tombstone.accountId && item.secretHash !== tombstone.secretHash) {
+        return item;
+      }
+      found = true;
+      return item.deletedAtEpochSeconds >= tombstone.deletedAtEpochSeconds ? item : this.copyDeletedOtpTombstone(tombstone);
+    });
+    return found ? next : next.concat([this.copyDeletedOtpTombstone(tombstone)]);
+  }
+
+  private mergeVaultTombstones(
+    local: DeletedVaultTombstonePayload[],
+    remote: DeletedVaultTombstonePayload[],
+  ): DeletedVaultTombstonePayload[] {
+    let next = local.slice();
+    remote.forEach((item: DeletedVaultTombstonePayload) => {
+      next = this.upsertVaultTombstone(next, item.entityType, item.entityId, item.deletedAtEpochSeconds);
+    });
+    return next;
   }
 
   private accountContentEquals(left: OtpDisplayAccount, right: OtpDisplayAccount): boolean {
@@ -2022,22 +2486,84 @@ struct Index {
   }
 
   private applyRemotePayload(payload: HarmonyBackupPayload, conflicts: SyncConflictItem[]): void {
+    const remoteAccounts = this.filterAccountsByLocalTombstones(payload.accounts);
+    const remoteGroups = this.filterGroupsByLocalTombstones(payload.vaultGroups);
+    const remoteGroupIds = remoteGroups.map((group: VaultGroup): string => group.id);
+    const remoteUrls = payload.vaultUrls.filter((url: VaultGroupUrl): boolean => remoteGroupIds.indexOf(url.groupId) >= 0);
+    const remoteLogins = this.filterLoginsByLocalTombstones(payload.vaultLogins);
     const mergedAccounts = this.applyOtpTombstones(
-      this.mergeAccountsWithChoices(this.accounts, payload.accounts, conflicts, 'OTP'),
+      this.mergeAccountsWithChoices(this.accounts, remoteAccounts, conflicts, 'OTP'),
       payload.deletedOtpTombstones,
       conflicts,
     );
-    const remoteLogins = this.sanitizeLoginOtpLinks(payload.vaultLogins, payload.accounts, mergedAccounts);
+    const sanitizedRemoteLogins = this.sanitizeLoginOtpLinks(remoteLogins, remoteAccounts, mergedAccounts);
     this.accounts = mergedAccounts;
-    this.vaultGroups = this.mergeGroupsWithChoices(this.vaultGroups, payload.vaultGroups, conflicts);
-    this.vaultUrls = this.mergeUrls(this.vaultUrls, payload.vaultUrls);
+    this.vaultGroups = this.mergeGroupsWithChoices(this.vaultGroups, remoteGroups, conflicts);
+    this.vaultUrls = this.mergeUrls(this.vaultUrls, remoteUrls);
     this.vaultLogins = this.sanitizeLoginOtpLinks(
-      this.mergeLoginsWithChoices(this.vaultLogins, remoteLogins, conflicts),
-      payload.accounts,
+      this.mergeLoginsWithChoices(this.vaultLogins, sanitizedRemoteLogins, conflicts),
+      remoteAccounts,
       this.accounts,
     );
     this.applyVaultTombstones(payload.deletedVaultTombstones, conflicts);
-    this.vaultLogins = this.sanitizeLoginOtpLinks(this.vaultLogins, payload.accounts, this.accounts);
+    this.deletedOtpTombstones = this.mergeOtpTombstones(this.deletedOtpTombstones, payload.deletedOtpTombstones);
+    this.deletedVaultTombstones = this.mergeVaultTombstones(this.deletedVaultTombstones, payload.deletedVaultTombstones);
+    this.vaultLogins = this.sanitizeLoginOtpLinks(this.vaultLogins, remoteAccounts, this.accounts);
+  }
+
+  private replaceLocalPayload(payload: HarmonyBackupPayload): void {
+    const activeAccounts = this.sortAccounts(payload.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+      return this.copyAccount(account, { deletedAtEpochSeconds: 0 });
+    }));
+    const activeGroups = this.sortGroups(payload.vaultGroups.map((group: VaultGroup): VaultGroup => {
+      return this.copyGroup(group, { deletedAtEpochSeconds: 0 });
+    }));
+    const activeGroupIds = activeGroups.map((group: VaultGroup): string => group.id);
+    const activeUrls = payload.vaultUrls.filter((url: VaultGroupUrl): boolean => activeGroupIds.indexOf(url.groupId) >= 0)
+      .map((url: VaultGroupUrl): VaultGroupUrl => this.copyGroupUrl(url, {}));
+    const activeLogins = payload.vaultLogins.filter((login: VaultLogin): boolean => activeGroupIds.indexOf(login.groupId) >= 0)
+      .map((login: VaultLogin): VaultLogin => this.copyLogin(login, { deletedAtEpochSeconds: 0 }));
+    this.accounts = activeAccounts;
+    this.vaultGroups = activeGroups;
+    this.vaultUrls = activeUrls;
+    this.vaultLogins = this.sanitizeLoginOtpLinks(this.sortLogins(activeLogins), activeAccounts, activeAccounts);
+    this.deletedOtpTombstones = payload.deletedOtpTombstones.map((tombstone: DeletedOtpTombstonePayload): DeletedOtpTombstonePayload => {
+      return this.copyDeletedOtpTombstone(tombstone);
+    });
+    this.deletedVaultTombstones = payload.deletedVaultTombstones.map((tombstone: DeletedVaultTombstonePayload): DeletedVaultTombstonePayload => {
+      return this.copyDeletedVaultTombstone(tombstone);
+    });
+  }
+
+  private filterAccountsByLocalTombstones(accounts: OtpDisplayAccount[]): OtpDisplayAccount[] {
+    const tombstones = this.currentOtpTombstones();
+    return accounts.filter((account: OtpDisplayAccount): boolean => {
+      return tombstones.every((tombstone: DeletedOtpTombstonePayload): boolean => {
+        const match = tombstone.accountId === account.id || tombstone.secretHash === this.accountSecretHash(account);
+        return !match || tombstone.deletedAtEpochSeconds < account.updatedAtEpochSeconds;
+      });
+    });
+  }
+
+  private filterGroupsByLocalTombstones(groups: VaultGroup[]): VaultGroup[] {
+    const tombstones = this.currentVaultTombstones();
+    return groups.filter((group: VaultGroup): boolean => {
+      return tombstones.every((tombstone: DeletedVaultTombstonePayload): boolean => {
+        const match = tombstone.entityType === 'GROUP' && tombstone.entityId === group.id;
+        return !match || tombstone.deletedAtEpochSeconds < group.updatedAtEpochSeconds;
+      });
+    });
+  }
+
+  private filterLoginsByLocalTombstones(logins: VaultLogin[]): VaultLogin[] {
+    const tombstones = this.currentVaultTombstones();
+    return logins.filter((login: VaultLogin): boolean => {
+      return tombstones.every((tombstone: DeletedVaultTombstonePayload): boolean => {
+        const groupMatch = tombstone.entityType === 'GROUP' && tombstone.entityId === login.groupId;
+        const loginMatch = tombstone.entityType === 'LOGIN' && tombstone.entityId === login.id;
+        return (!groupMatch && !loginMatch) || tombstone.deletedAtEpochSeconds < login.updatedAtEpochSeconds;
+      });
+    });
   }
 
   private normalizeRemotePayloadOtpLinks(payload: HarmonyBackupPayload): HarmonyBackupPayload {
@@ -2588,6 +3114,22 @@ struct Index {
     };
   }
 
+  private copyDeletedOtpTombstone(tombstone: DeletedOtpTombstonePayload): DeletedOtpTombstonePayload {
+    return {
+      accountId: tombstone.accountId,
+      secretHash: tombstone.secretHash,
+      deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+    };
+  }
+
+  private copyDeletedVaultTombstone(tombstone: DeletedVaultTombstonePayload): DeletedVaultTombstonePayload {
+    return {
+      entityType: tombstone.entityType,
+      entityId: tombstone.entityId,
+      deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
+    };
+  }
+
   private now(): number {
     return Math.floor(Date.now() / 1000);
   }
@@ -3130,6 +3672,12 @@ struct Index {
             .margin({ top: 4 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`${this.groupForLogin(login)?.name ?? '未知分组'}${this.primaryUrlForGroup(login.groupId) === undefined ? '' : ` · ${this.primaryUrlForGroup(login.groupId)?.url ?? ''}`}`)
+            .fontSize(12)
+            .fontColor(APP_MUTED)
+            .margin({ top: 3 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -3159,8 +3707,17 @@ struct Index {
           ])
       }
       Row() {
+        if (login.username.length > 0) {
+          Button('复制用户名')
+            .height(30)
+            .backgroundColor(Color.Transparent)
+            .fontColor(APP_BLUE)
+            .borderRadius(15)
+            .onClick(() => this.copySensitiveText(login.username, '用户名'))
+        }
         Button('复制密码')
           .height(30)
+          .margin({ left: login.username.length > 0 ? 16 : 0 })
           .backgroundColor(Color.Transparent)
           .fontColor(APP_BLUE)
           .borderRadius(15)
@@ -3176,6 +3733,8 @@ struct Index {
               const account = this.linkedOtpAccount(login);
               if (account !== undefined) {
                 this.copyCode(account);
+              } else {
+                this.toast('关联的验证码不存在。');
               }
             })
         }
@@ -3188,6 +3747,13 @@ struct Index {
           .fontColor(APP_AMBER)
           .margin({ top: 4 })
           .width('100%')
+      } else if (this.linkedOtpAccount(login) === undefined) {
+        Text('2FA：关联的验证码不存在')
+          .fontSize(12)
+          .fontColor(APP_AMBER)
+          .margin({ top: 4 })
+          .width('100%')
+          .textAlign(TextAlign.Start)
       } else {
         Text(`2FA：${this.linkedOtpAccount(login)?.issuer ?? '未知服务'} / ${this.linkedOtpAccount(login)?.accountName ?? '未知账号'}`)
           .fontSize(12)
@@ -3338,6 +3904,22 @@ struct Index {
           .onClick(() => this.triggerWebDavPull())
       }
       .margin({ top: 14 })
+      Button('内网明文备份')
+        .height(38)
+        .backgroundColor('#ECFDF5')
+        .fontColor(APP_GREEN)
+        .borderRadius(19)
+        .margin({ top: 10 })
+        .enabled(!this.isWebDavSyncing)
+        .onClick(() => this.triggerWebDavInternalPlaintextBackup())
+      Button('WebDAV 备份恢复')
+        .height(38)
+        .backgroundColor('#FEF2F2')
+        .fontColor(APP_RED)
+        .borderRadius(19)
+        .margin({ top: 10 })
+        .enabled(!this.isWebDavSyncing)
+        .onClick(() => this.triggerWebDavPlaintextRestorePicker())
       if (this.webDavDiagnosticLines.length > 0) {
         Column() {
           Row() {
@@ -3509,6 +4091,13 @@ struct Index {
         .fontColor(APP_GREEN)
         .borderRadius(16)
         .onClick(() => this.restoreGroup(group))
+      Button('彻底删除')
+        .height(32)
+        .backgroundColor('#FEF2F2')
+        .fontColor(APP_RED)
+        .borderRadius(16)
+        .margin({ left: 8 })
+        .onClick(() => this.permanentlyDeleteGroup(group))
     }
     .margin({ top: 8 })
     .width('100%')
@@ -3678,7 +4267,7 @@ struct Index {
       .fontColor(this.formAlgorithm === algorithm ? Color.White : APP_TEXT)
       .borderRadius(17)
       .margin({ right: 8 })
-      .enabled(this.formType !== OtpType.STEAM && algorithm !== OtpAlgorithm.SHA512)
+      .enabled(this.formType !== OtpType.STEAM)
       .onClick(() => {
         this.formAlgorithm = algorithm;
       })
@@ -4061,6 +4650,31 @@ struct Index {
           .border({ width: 1, color: APP_BORDER })
           .width('100%')
 
+          Column() {
+            Text('所属分组')
+              .fontSize(12)
+              .fontColor(APP_MUTED)
+            Text(this.groupForLogin(login)?.name ?? '未知分组')
+              .fontSize(16)
+              .fontColor(APP_TEXT)
+              .margin({ top: 4 })
+            if (this.primaryUrlForGroup(login.groupId) !== undefined) {
+              Text(this.primaryUrlForGroup(login.groupId)?.url ?? '')
+                .fontSize(13)
+                .fontColor(APP_MUTED)
+                .margin({ top: 4 })
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .padding(12)
+          .margin({ top: 10 })
+          .backgroundColor('#F9FAFB')
+          .borderRadius(8)
+          .border({ width: 1, color: APP_BORDER })
+          .width('100%')
+
           Row() {
             Column() {
               Text('密码')
@@ -4089,7 +4703,41 @@ struct Index {
           .border({ width: 1, color: APP_BORDER })
           .width('100%')
 
-          if (login.linkedOtpAccountId.length > 0) {
+          Row() {
+            if (login.username.length > 0) {
+              Button('复制用户名')
+                .height(36)
+                .layoutWeight(1)
+                .backgroundColor('#EFF6FF')
+                .fontColor(APP_BLUE)
+                .borderRadius(18)
+                .onClick(() => this.copySensitiveText(login.username, '用户名'))
+            }
+            Button('复制密码')
+              .height(36)
+              .layoutWeight(1)
+              .margin({ left: login.username.length > 0 ? 10 : 0 })
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .borderRadius(18)
+              .onClick(() => this.copySensitiveText(login.password, '密码'))
+          }
+          .margin({ top: 10 })
+          .width('100%')
+
+          if (login.linkedOtpAccountId.length > 0 && this.linkedOtpAccount(login) === undefined) {
+            Text('关联 2FA')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(APP_TEXT)
+              .margin({ top: 14 })
+              .width('100%')
+            Text('关联的验证码不存在，可能已删除或尚未从远端恢复。')
+              .fontSize(13)
+              .fontColor(APP_AMBER)
+              .margin({ top: 8 })
+              .width('100%')
+          } else if (login.linkedOtpAccountId.length > 0) {
             Text('关联 2FA')
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
@@ -4164,6 +4812,34 @@ struct Index {
             .border({ width: 1, color: APP_BORDER })
             .width('100%')
           }
+
+          Row() {
+            Button('编辑')
+              .height(40)
+              .layoutWeight(1)
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .borderRadius(20)
+              .onClick(() => {
+                this.viewingLoginId = '';
+                this.viewingLoginPasswordVisible = false;
+                this.openLoginForm(login);
+              })
+            Button('删除')
+              .height(40)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor('#FEF2F2')
+              .fontColor(APP_RED)
+              .borderRadius(20)
+              .onClick(() => {
+                this.viewingLoginId = '';
+                this.viewingLoginPasswordVisible = false;
+                this.requestDeleteLogin(login);
+              })
+          }
+          .margin({ top: 16 })
+          .width('100%')
 
           Button('完成')
             .height(42)
@@ -4266,11 +4942,25 @@ struct Index {
               .height(42)
               .layoutWeight(1)
               .margin({ left: 12 })
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .onClick(() => this.exportBackupToClipboard())
+            Button('保存文件')
+              .height(42)
+              .layoutWeight(1)
+              .margin({ left: 12 })
               .backgroundColor(APP_BLUE)
               .fontColor(Color.White)
-              .onClick(() => this.exportBackupToClipboard())
+              .onClick(() => this.exportBackupToFile())
           } else {
-            Button('导入')
+            Button('选择文件')
+              .height(42)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .onClick(() => this.importBackupFromFile())
+            Button('导入文本')
               .height(42)
               .layoutWeight(1)
               .margin({ left: 12 })
@@ -4368,6 +5058,103 @@ struct Index {
       .backgroundColor(CARD_BACKGROUND)
       .borderRadius(12)
       .width('90%')
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private WebDavRestoreDialog() {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text(this.pendingWebDavRestoreFolderUrl.length === 0 ? '选择明文备份目录' : '覆盖恢复本机数据')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+          .width('100%')
+        if (this.pendingWebDavRestoreFolderUrl.length === 0) {
+          Text('选择 WebDAV 内网 2fa 目录下的备份文件夹。')
+            .fontSize(13)
+            .fontColor(APP_MUTED)
+            .margin({ top: 8 })
+            .width('100%')
+          Scroll() {
+            Column() {
+              ForEach(this.webDavRestoreFolders, (folder: WebDavPlaintextBackupFolder) => {
+                Column() {
+                  Text(folder.name)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(APP_TEXT)
+                    .width('100%')
+                  Text(folder.url)
+                    .fontSize(12)
+                    .fontColor(APP_MUTED)
+                    .margin({ top: 6 })
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+                .padding(14)
+                .backgroundColor(CARD_BACKGROUND)
+                .borderRadius(8)
+                .border({ width: 1, color: APP_BORDER })
+                .margin({ bottom: 10 })
+                .width('100%')
+                .onClick(() => this.selectWebDavPlaintextRestoreFolder(folder))
+              }, (folder: WebDavPlaintextBackupFolder) => folder.url)
+            }
+            .width('100%')
+          }
+          .height(360)
+          .margin({ top: 14 })
+          .width('100%')
+        } else {
+          Text(`将从“${this.pendingWebDavRestoreFolderName}”恢复明文备份，并覆盖本机全部验证码、密码库、回收站和删除同步记录。`)
+            .fontSize(14)
+            .fontColor(APP_TEXT)
+            .margin({ top: 12 })
+            .width('100%')
+          Text('WebDAV 配置会保留。此操作不能撤销，请确认已经选中正确目录。')
+            .fontSize(13)
+            .fontColor(APP_RED)
+            .margin({ top: 10 })
+            .width('100%')
+        }
+        Row() {
+          Button(this.pendingWebDavRestoreFolderUrl.length === 0 ? '取消' : '返回选择')
+            .height(42)
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => {
+              if (this.pendingWebDavRestoreFolderUrl.length === 0) {
+                this.showWebDavRestoreDialog = false;
+              } else {
+                this.pendingWebDavRestoreFolderName = '';
+                this.pendingWebDavRestoreFolderUrl = '';
+              }
+            })
+          if (this.pendingWebDavRestoreFolderUrl.length > 0) {
+            Button('覆盖恢复')
+              .height(42)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor(APP_RED)
+              .fontColor(Color.White)
+              .enabled(!this.isWebDavSyncing)
+              .onClick(() => this.confirmWebDavPlaintextRestore())
+          }
+        }
+        .margin({ top: 16 })
+        .width('100%')
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('92%')
+      .height(this.pendingWebDavRestoreFolderUrl.length === 0 ? '70%' : '38%')
     }
     .width('100%')
     .height('100%')
@@ -4618,6 +5405,9 @@ struct Index {
         this.showBackupDialog = false;
         this.showTrashDialog = false;
         this.showWebDavDialog = false;
+        this.showWebDavRestoreDialog = false;
+        this.pendingWebDavRestoreFolderName = '';
+        this.pendingWebDavRestoreFolderUrl = '';
         this.pendingDuplicateId = '';
         this.pendingDeleteAccountId = '';
         this.pendingDeleteGroupId = '';
@@ -4718,7 +5508,7 @@ struct Index {
       return true;
     }
     if (this.showAccountForm || this.showGroupForm || this.showUrlForm || this.showLoginForm ||
-      this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showConflictDialog ||
+      this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showWebDavRestoreDialog || this.showConflictDialog ||
       this.showQrAccountId.length > 0 || this.pendingDuplicateId.length > 0 ||
       this.pendingDeleteAccountId.length > 0 || this.pendingDeleteGroupId.length > 0 ||
       this.pendingDeleteLoginId.length > 0 || this.pendingRestoreLoginId.length > 0 ||
@@ -4730,6 +5520,7 @@ struct Index {
       this.showBackupDialog = false;
       this.showTrashDialog = false;
       this.showWebDavDialog = false;
+      this.showWebDavRestoreDialog = false;
       this.showConflictDialog = false;
       this.showQrAccountId = '';
       this.pendingDuplicateId = '';
@@ -4740,6 +5531,8 @@ struct Index {
       this.linkingAccountId = '';
       this.viewingLoginId = '';
       this.viewingLoginPasswordVisible = false;
+      this.pendingWebDavRestoreFolderName = '';
+      this.pendingWebDavRestoreFolderUrl = '';
       return true;
     }
     if (this.selectedTab === HomeTab.Settings && this.showTrashPage) {
@@ -4823,6 +5616,9 @@ struct Index {
       }
       if (this.showWebDavDialog) {
         this.WebDavDialog()
+      }
+      if (this.showWebDavRestoreDialog) {
+        this.WebDavRestoreDialog()
       }
       if (this.showConflictDialog) {
         this.ConflictDialog()

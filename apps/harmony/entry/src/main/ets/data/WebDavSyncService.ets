@@ -3,6 +3,8 @@ import { WebDavConfig } from '../model/OtpModels';
 import { WebDavSyncCrypto } from './WebDavSyncCrypto';
 
 const ENCRYPTED_BACKUP_FILE = 'backup.enc.json';
+const PLAINTEXT_BACKUP_FILE = 'twofa-plaintext.json';
+const LEGACY_PLAINTEXT_BACKUP_FILE = 'backup.json';
 const MANIFEST_FILE = 'manifest.json';
 
 interface WebDavHeader {
@@ -22,6 +24,11 @@ export interface WebDavPullResult {
   endpointUrl: string;
   backupText: string;
   etag: string;
+}
+
+export interface WebDavPlaintextBackupFolder {
+  name: string;
+  url: string;
 }
 
 export type WebDavStepReporter = (message: string) => void;
@@ -57,6 +64,101 @@ export class WebDavSyncService {
       }
     }
     throw new Error(lastError.length > 0 ? lastError : 'WebDAV 上传失败。');
+  }
+
+  static async pushInternalPlaintextBackup(
+    config: WebDavConfig,
+    backupText: string,
+    manifestText: string,
+    folderName: string,
+  ): Promise<WebDavSyncResult> {
+    const endpoint = normalizeEndpoint(config.internalUrl);
+    if (endpoint.length === 0) {
+      throw new Error('请先配置 WebDAV 内网地址。');
+    }
+    await WebDavSyncService.ensureCollection(endpoint, config);
+    const backupEndpoint = `${endpoint}${folderName}/`;
+    await WebDavSyncService.ensureCollection(backupEndpoint, config);
+    const backupResponse = await WebDavSyncService.putText(
+      `${backupEndpoint}${PLAINTEXT_BACKUP_FILE}`,
+      backupText,
+      config,
+      'application/json; charset=utf-8',
+    );
+    await WebDavSyncService.putText(
+      `${backupEndpoint}${MANIFEST_FILE}`,
+      manifestText,
+      config,
+      'application/json; charset=utf-8',
+    );
+    return {
+      endpointUrl: backupEndpoint,
+      message: 'WebDAV 内网明文备份成功。',
+      etag: extractEtag(backupResponse),
+    };
+  }
+
+  static async listInternalPlaintextBackupFolders(config: WebDavConfig): Promise<WebDavPlaintextBackupFolder[]> {
+    const endpoint = normalizeEndpoint(config.internalUrl);
+    if (endpoint.length === 0) {
+      throw new Error('请先配置 WebDAV 内网地址。');
+    }
+    const response = await WebDavSyncService.request(
+      endpoint,
+      'PROPFIND',
+      '',
+      config,
+      'application/xml; charset=utf-8',
+      { Depth: '1' },
+    );
+    if ([200, 207].indexOf(response.responseCode as number) < 0) {
+      throw new Error(`WebDAV 备份目录读取失败：HTTP ${response.responseCode}`);
+    }
+    return parseCollectionEntries(endpoint, `${response.result}`)
+      .filter((folder: WebDavPlaintextBackupFolder): boolean => folder.name.endsWith('_bak'))
+      .sort((left: WebDavPlaintextBackupFolder, right: WebDavPlaintextBackupFolder): number => right.name.localeCompare(left.name));
+  }
+
+  static async pullInternalPlaintextBackup(
+    config: WebDavConfig,
+    folder: WebDavPlaintextBackupFolder,
+    reportStep: WebDavStepReporter = (_message: string): void => {},
+  ): Promise<WebDavPullResult> {
+    const endpoint = normalizeEndpoint(config.internalUrl);
+    if (endpoint.length === 0) {
+      throw new Error('请先配置 WebDAV 内网地址。');
+    }
+    if (!folder.url.startsWith(endpoint)) {
+      throw new Error('只能恢复当前内网 WebDAV 地址下的备份目录。');
+    }
+    reportStep(`步骤1 指令：读取明文备份目录 ${folder.name}。提示：开始。`);
+    const backupUrl = `${folder.url}${PLAINTEXT_BACKUP_FILE}`;
+    try {
+      reportStep(`步骤2 指令：GET ${backupUrl}。提示：等待服务器响应。`);
+      const response = await WebDavSyncService.getText(backupUrl, config);
+      const backupText = `${response.result}`;
+      reportStep(`步骤2 提示：HTTP ${response.responseCode}，已下载 ${backupText.length} 字符。`);
+      return {
+        endpointUrl: folder.url,
+        backupText,
+        etag: extractEtag(response),
+      };
+    } catch (error) {
+      const message = (error as Error).message;
+      if (!message.includes('HTTP 404')) {
+        throw new Error(message);
+      }
+      const legacyUrl = `${folder.url}${LEGACY_PLAINTEXT_BACKUP_FILE}`;
+      reportStep(`步骤2 提示：未找到 ${PLAINTEXT_BACKUP_FILE}，尝试旧文件 ${LEGACY_PLAINTEXT_BACKUP_FILE}。`);
+      const response = await WebDavSyncService.getText(legacyUrl, config);
+      const backupText = `${response.result}`;
+      reportStep(`步骤2 提示：HTTP ${response.responseCode}，已下载 ${backupText.length} 字符。`);
+      return {
+        endpointUrl: folder.url,
+        backupText,
+        etag: extractEtag(response),
+      };
+    }
   }
 
   static async pull(config: WebDavConfig, reportStep: WebDavStepReporter = (_message: string): void => {}): Promise<WebDavPullResult> {
@@ -188,6 +290,50 @@ export class WebDavSyncService {
       request.destroy();
     }
   }
+}
+
+function parseCollectionEntries(rootUrl: string, body: string): WebDavPlaintextBackupFolder[] {
+  const responses = body.match(/<[^>]*response[\s\S]*?<\/[^>]*response>/gi) ?? [];
+  const folders: WebDavPlaintextBackupFolder[] = [];
+  responses.forEach((response: string) => {
+    if (!/<[^>]*collection[\s/>]/i.test(response)) {
+      return;
+    }
+    const hrefMatch = response.match(/<[^>]*href[^>]*>([\s\S]*?)<\/[^>]*href>/i);
+    if (hrefMatch === null || hrefMatch.length < 2) {
+      return;
+    }
+    const url = resolveWebDavHref(rootUrl, decodeXmlText(hrefMatch[1])).replace(/\/+$/g, '/');
+    if (url === rootUrl) {
+      return;
+    }
+    const name = decodeURIComponent(url.replace(/\/+$/g, '').substring(url.replace(/\/+$/g, '').lastIndexOf('/') + 1));
+    if (name.length > 0) {
+      folders.push({ name, url });
+    }
+  });
+  return folders;
+}
+
+function resolveWebDavHref(rootUrl: string, href: string): string {
+  if (href.startsWith('http://') || href.startsWith('https://')) {
+    return href.endsWith('/') ? href : `${href}/`;
+  }
+  const schemeEnd = rootUrl.indexOf('://');
+  const afterScheme = schemeEnd < 0 ? rootUrl : rootUrl.substring(schemeEnd + 3);
+  const authorityEnd = afterScheme.indexOf('/');
+  const origin = schemeEnd < 0 || authorityEnd < 0 ? '' : `${rootUrl.substring(0, schemeEnd + 3)}${afterScheme.substring(0, authorityEnd)}`;
+  const resolved = href.startsWith('/') ? `${origin}${href}` : `${rootUrl}${href}`;
+  return resolved.endsWith('/') ? resolved : `${resolved}/`;
+}
+
+function decodeXmlText(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
 }
 
 function normalizeEndpoint(value: string): string {

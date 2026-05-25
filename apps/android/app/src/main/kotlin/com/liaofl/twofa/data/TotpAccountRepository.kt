@@ -146,6 +146,8 @@ class TotpAccountRepository(
             }
 
             BackupImportFormat.PlaintextJson -> PlaintextBackupCodec.decodePlaintextJson(text)
+            BackupImportFormat.FullEncryptedJson,
+            BackupImportFormat.FullPlaintextJson -> throw IllegalArgumentException("完整备份请通过应用备份导入。")
             BackupImportFormat.OtpAuthText -> PlaintextBackupCodec.decodeOtpAuthText(text)
             BackupImportFormat.TwoFasJson -> PlaintextBackupCodec.decodeTwoFasJson(text)
         }
@@ -241,6 +243,28 @@ class TotpAccountRepository(
             enqueueSync = false,
             preserveImportedState = true,
         )
+    }
+
+    suspend fun replaceSyncSnapshot(
+        importedAccounts: List<TotpAccount>,
+        remoteTombstones: List<DeletedOtpTombstone>,
+    ): Int = withContext(Dispatchers.IO) {
+        dao.clearAll()
+        syncDao?.clearDeletedOtpTombstones()
+        remoteTombstones.forEach { tombstone ->
+            syncDao?.upsertDeletedOtpTombstone(tombstone.toEntity())
+        }
+        importedAccounts.forEach { account ->
+            val encrypted = secretCipher.encrypt(account.secret)
+            dao.upsert(
+                account.toEntity(
+                    encryptedSecret = encrypted.ciphertext,
+                    secretIv = encrypted.iv,
+                    sortIndex = account.sortIndex,
+                ),
+            )
+        }
+        importedAccounts.size
     }
 
     private suspend fun importAccountsInternal(

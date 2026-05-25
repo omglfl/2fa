@@ -245,6 +245,9 @@ interface VaultDao {
     @Query("DELETE FROM vault_login_otp_links WHERE login_id = :loginId AND totp_account_id = :totpAccountId")
     suspend fun deleteOtpLink(loginId: String, totpAccountId: String)
 
+    @Query("DELETE FROM vault_login_otp_links")
+    suspend fun clearAllOtpLinks()
+
     @Query(
         """
         UPDATE vault_logins
@@ -299,6 +302,15 @@ interface VaultDao {
 
     @Query("DELETE FROM vault_groups WHERE id = :groupId")
     suspend fun deleteGroupById(groupId: String)
+
+    @Query("DELETE FROM vault_logins")
+    suspend fun clearAllLogins()
+
+    @Query("DELETE FROM vault_group_urls")
+    suspend fun clearAllUrls()
+
+    @Query("DELETE FROM vault_groups")
+    suspend fun clearAllGroups()
 
     @Query("DELETE FROM vault_logins WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteDeletedLoginsBefore(cutoffEpochSeconds: Long)

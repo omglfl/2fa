@@ -120,6 +120,17 @@ data class WebDavPlaintextBackupResult(
     val fileCount: Int,
 )
 
+data class WebDavPlaintextBackupFolder(
+    val name: String,
+    val url: String,
+)
+
+data class WebDavPlaintextRestoreResult(
+    val folderName: String,
+    val otpCount: Int,
+    val vaultLoginCount: Int,
+)
+
 data class SyncOutboxItem(
     val id: String,
     val operation: String,

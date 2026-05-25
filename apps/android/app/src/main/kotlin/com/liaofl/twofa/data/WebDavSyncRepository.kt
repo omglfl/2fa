@@ -180,6 +180,57 @@ class WebDavSyncRepository(
         pushNow(appVersion)
     }
 
+    suspend fun exportLocalPlaintextBackup(appVersion: String): String = withContext(Dispatchers.IO) {
+        val snapshot = buildLocalBackupSnapshot()
+        require(hasBackupData(snapshot)) { "没有可备份的数据。" }
+        WebDavSyncBackupCodec.exportPlaintextJson(
+            snapshot = snapshot,
+            appVersion = appVersion,
+            deviceId = "",
+            includeDeletedRecords = false,
+        )
+    }
+
+    suspend fun exportLocalEncryptedBackup(password: String, appVersion: String): String = withContext(Dispatchers.IO) {
+        val snapshot = buildLocalBackupSnapshot()
+        require(hasBackupData(snapshot)) { "没有可备份的数据。" }
+        WebDavSyncBackupCodec.encrypt(
+            snapshot = snapshot,
+            password = password,
+            appVersion = appVersion,
+            deviceId = "",
+            includeDeletedRecords = false,
+        )
+    }
+
+    suspend fun importLocalDetectedBackup(
+        text: String,
+        password: String? = null,
+        overwriteExisting: Boolean = false,
+    ): Int = withContext(Dispatchers.IO) {
+        when (PlaintextBackupCodec.detect(text)) {
+            BackupImportFormat.FullEncryptedJson -> {
+                val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
+                importLocalSnapshot(WebDavSyncBackupCodec.decrypt(text, backupPassword))
+            }
+
+            BackupImportFormat.FullPlaintextJson -> {
+                importLocalSnapshot(WebDavSyncBackupCodec.decodePlaintextJson(text))
+            }
+
+            BackupImportFormat.EncryptedJson,
+            BackupImportFormat.PlaintextJson,
+            BackupImportFormat.OtpAuthText,
+            BackupImportFormat.TwoFasJson -> {
+                totpRepository.importDetectedBackup(
+                    text = text,
+                    password = password,
+                    overwriteExisting = overwriteExisting,
+                )
+            }
+        }
+    }
+
     suspend fun preparePullPreview(): WebDavPullPreview = withContext(Dispatchers.IO) {
         val config = requireActiveConfig()
         val remote = try {
@@ -284,11 +335,8 @@ class WebDavSyncRepository(
     suspend fun manualPlaintextBackupToIntranet(appVersion: String): WebDavPlaintextBackupResult = withContext(Dispatchers.IO) {
         val config = requireActiveConfig()
         require(config.internalUrl.isNotBlank()) { "未配置 WebDAV 内网地址。" }
-        val deviceId = getOrCreateDeviceId()
-        val snapshot = buildSnapshot()
-        require(snapshot.accounts.isNotEmpty() || snapshot.vault.logins.isNotEmpty()) {
-            "没有可备份的数据。"
-        }
+        val snapshot = buildLocalBackupSnapshot()
+        require(hasBackupData(snapshot)) { "没有可备份的数据。" }
 
         val folderName = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss")) + "_bak/"
         val folderUrl = appendWebDavPath(config.internalUrl, folderName)
@@ -310,15 +358,55 @@ class WebDavSyncRepository(
             contentType = "application/json; charset=utf-8",
         )
         client.putText(
-            url = appendWebDavPath(folderUrl, "twofa-plaintext.json"),
+            url = appendWebDavPath(folderUrl, PLAINTEXT_BACKUP_FILE),
             text = WebDavSyncBackupCodec.exportPlaintextJson(
                 snapshot = snapshot,
                 appVersion = appVersion,
-                deviceId = deviceId,
+                deviceId = "",
+                includeDeletedRecords = false,
             ),
             contentType = "application/json; charset=utf-8",
         )
         WebDavPlaintextBackupResult(folderUrl = folderUrl, fileCount = 3)
+    }
+
+    suspend fun listPlaintextBackupFolders(): List<WebDavPlaintextBackupFolder> = withContext(Dispatchers.IO) {
+        val config = requireActiveConfig()
+        require(config.internalUrl.isNotBlank()) { "未配置 WebDAV 内网地址。" }
+        val client = WebDavClient(
+            username = config.username,
+            password = config.password,
+            allowUntrustedHttps = config.allowUntrustedHttps,
+        )
+        client.listCollections(config.internalUrl)
+            .filter { entry -> entry.name.endsWith("_bak") }
+            .map { entry -> WebDavPlaintextBackupFolder(name = entry.name, url = entry.url) }
+            .sortedByDescending { folder -> folder.name }
+    }
+
+    suspend fun restorePlaintextBackupFolder(folder: WebDavPlaintextBackupFolder): WebDavPlaintextRestoreResult = withContext(Dispatchers.IO) {
+        val config = requireActiveConfig()
+        require(config.internalUrl.isNotBlank()) { "未配置 WebDAV 内网地址。" }
+        require(folder.url.startsWith(config.internalUrl)) { "只能恢复当前内网 WebDAV 地址下的备份目录。" }
+        val client = WebDavClient(
+            username = config.username,
+            password = config.password,
+            allowUntrustedHttps = config.allowUntrustedHttps,
+        )
+        val backup = client.getText(appendWebDavPath(folder.url, PLAINTEXT_BACKUP_FILE))
+        val snapshot = WebDavSyncBackupCodec.decodePlaintextJson(backup.text)
+        val otpCount = totpRepository.replaceSyncSnapshot(
+            importedAccounts = snapshot.accounts,
+            remoteTombstones = snapshot.deletedOtpTombstones,
+        )
+        val vaultLoginCount = vaultRepository.replaceSyncSnapshot(snapshot.vault)
+        dao.clearAllOutbox()
+        updateStateSuccess(folder.url, backup.etag)
+        WebDavPlaintextRestoreResult(
+            folderName = folder.name,
+            otpCount = otpCount,
+            vaultLoginCount = vaultLoginCount,
+        )
     }
 
     private fun buildConflicts(
@@ -516,6 +604,47 @@ class WebDavSyncRepository(
             vault = vaultRepository.exportSyncSnapshot(),
         )
 
+    private suspend fun buildLocalBackupSnapshot(): WebDavSyncSnapshot =
+        WebDavSyncSnapshot(
+            accounts = totpRepository.exportSyncAccounts(),
+            deletedOtpTombstones = emptyList(),
+            vault = vaultRepository.exportSyncSnapshot().copy(deletedTombstones = emptyList()),
+        )
+
+    private suspend fun importLocalSnapshot(snapshot: WebDavSyncSnapshot): Int {
+        val activeSnapshot = snapshot.copy(
+            deletedOtpTombstones = emptyList(),
+            vault = snapshot.vault.copy(deletedTombstones = emptyList()),
+        )
+        val importedOtpCount = totpRepository.importSyncSnapshot(
+            importedAccounts = activeSnapshot.accounts,
+            remoteTombstones = emptyList(),
+        )
+        vaultRepository.importSyncSnapshot(
+            snapshot = activeSnapshot.vault,
+            enqueueSync = false,
+        )
+        dao.insertOutbox(
+            SyncOutboxEntity(
+                id = UUID.randomUUID().toString(),
+                operation = "BACKUP_IMPORT",
+                operationLabel = "导入本地备份",
+                status = SyncOutboxStatus.PENDING.name,
+                createdAtEpochSeconds = currentEpochSeconds(),
+                updatedAtEpochSeconds = currentEpochSeconds(),
+                attempts = 0,
+                lastError = null,
+            ),
+        )
+        return importedOtpCount + activeSnapshot.vault.logins.size
+    }
+
+    private fun hasBackupData(snapshot: WebDavSyncSnapshot): Boolean =
+        snapshot.accounts.isNotEmpty() ||
+            snapshot.vault.groups.isNotEmpty() ||
+            snapshot.vault.urls.isNotEmpty() ||
+            snapshot.vault.logins.isNotEmpty()
+
     private suspend fun requireActiveConfig(): ActiveWebDavSyncConfig {
         val entity = dao.getConfig() ?: throw IllegalArgumentException("尚未配置 WebDAV 同步。")
         require(entity.enabled) { "WebDAV 同步未启用。" }
@@ -657,6 +786,7 @@ class WebDavSyncRepository(
     private companion object {
         const val BACKUP_FILE = "backup.enc.json"
         const val MANIFEST_FILE = "manifest.json"
+        const val PLAINTEXT_BACKUP_FILE = "twofa-plaintext.json"
         const val OUTBOX_RETRY_SECONDS = 7L * 24L * 60L * 60L
     }
 }

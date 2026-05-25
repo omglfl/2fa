@@ -23,6 +23,7 @@ object WebDavSyncBackupCodec {
         password: String,
         appVersion: String,
         deviceId: String,
+        includeDeletedRecords: Boolean = true,
     ): String {
         validatePassword(password)
 
@@ -33,6 +34,7 @@ object WebDavSyncBackupCodec {
             snapshot = snapshot,
             appVersion = appVersion,
             deviceId = deviceId,
+            includeDeletedRecords = includeDeletedRecords,
         ).toString().toByteArray(Charsets.UTF_8)
         val encrypted = encryptPayload(payload = payload, key = key, nonce = nonce)
 
@@ -97,6 +99,7 @@ object WebDavSyncBackupCodec {
         snapshot: WebDavSyncSnapshot,
         appVersion: String,
         deviceId: String,
+        includeDeletedRecords: Boolean = true,
     ): String =
         JSONObject()
             .put("format", PLAINTEXT_FORMAT)
@@ -108,9 +111,21 @@ object WebDavSyncBackupCodec {
                     snapshot = snapshot,
                     appVersion = appVersion,
                     deviceId = deviceId,
+                    includeDeletedRecords = includeDeletedRecords,
                 ),
             )
             .toString(2)
+
+    fun decodePlaintextJson(json: String): WebDavSyncSnapshot {
+        try {
+            val container = JSONObject(json)
+            require(container.getString("format") == PLAINTEXT_FORMAT) { "WebDAV 明文备份格式不受支持。" }
+            require(container.getInt("version") == VERSION) { "WebDAV 明文备份版本不受支持。" }
+            return parsePayload(container.getJSONObject("payload"))
+        } catch (error: JSONException) {
+            throw IllegalArgumentException("WebDAV 明文备份不是合法 JSON。", error)
+        }
+    }
 
     fun exportOtpAuthText(accounts: List<TotpAccount>): String =
         accounts.joinToString(separator = "\n") { account -> OtpAuthUriFormatter.format(account) } + "\n"
@@ -119,8 +134,9 @@ object WebDavSyncBackupCodec {
         snapshot: WebDavSyncSnapshot,
         appVersion: String,
         deviceId: String,
-    ): JSONObject =
-        JSONObject()
+        includeDeletedRecords: Boolean,
+    ): JSONObject {
+        val payload = JSONObject()
             .put("schema_version", 1)
             .put("device_id", deviceId)
             .put(
@@ -129,19 +145,23 @@ object WebDavSyncBackupCodec {
                     snapshot.accounts.forEach { account -> put(account.toJson()) }
                 },
             )
-            .put(
+        if (includeDeletedRecords) {
+            payload.put(
                 "deleted_otp_tombstones",
                 JSONArray().apply {
                     snapshot.deletedOtpTombstones.forEach { tombstone -> put(tombstone.toJson()) }
                 },
             )
-            .put("vault", snapshot.vault.toJson())
+        }
+        return payload
+            .put("vault", snapshot.vault.toJson(includeDeletedRecords = includeDeletedRecords))
             .put(
                 "exported_by",
                 JSONObject()
                     .put("platform", "android")
                     .put("app_version", appVersion),
             )
+    }
 
     private fun parsePayload(payload: JSONObject): WebDavSyncSnapshot {
         require(payload.optInt("schema_version", 1) == 1) { "WebDAV 同步备份数据版本不受支持。" }
@@ -206,8 +226,8 @@ object WebDavSyncBackupCodec {
             deletedAtEpochSeconds = optInstantEpochSeconds("deleted_at"),
         )
 
-    private fun VaultSyncSnapshot.toJson(): JSONObject =
-        JSONObject()
+    private fun VaultSyncSnapshot.toJson(includeDeletedRecords: Boolean): JSONObject {
+        val vault = JSONObject()
             .put(
                 "groups",
                 JSONArray().apply {
@@ -226,12 +246,16 @@ object WebDavSyncBackupCodec {
                     logins.forEach { login -> put(login.toJson()) }
                 },
             )
-            .put(
+        if (includeDeletedRecords) {
+            vault.put(
                 "deleted_vault_tombstones",
                 JSONArray().apply {
                     deletedTombstones.forEach { tombstone -> put(tombstone.toJson()) }
                 },
             )
+        }
+        return vault
+    }
 
     private fun JSONObject.toVaultSyncSnapshot(): VaultSyncSnapshot =
         VaultSyncSnapshot(

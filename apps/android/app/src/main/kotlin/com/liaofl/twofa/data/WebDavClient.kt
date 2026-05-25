@@ -1,10 +1,12 @@
 package com.liaofl.twofa.data
 
 import java.io.IOException
+import java.io.StringReader
 import java.net.URI
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.time.Duration
+import javax.xml.parsers.DocumentBuilderFactory
 import javax.net.ssl.SSLContext
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
@@ -13,6 +15,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.X509TrustManager
+import org.w3c.dom.Element
+import org.xml.sax.InputSource
 
 class WebDavClient(
     private val username: String,
@@ -84,6 +88,21 @@ class WebDavClient(
         )
     }
 
+    fun listCollections(rootUrl: String): List<WebDavCollectionEntry> {
+        val normalizedRoot = rootUrl.trimEnd('/') + "/"
+        val response = request(
+            url = normalizedRoot,
+            method = "PROPFIND",
+            contentType = "application/xml; charset=utf-8",
+            acceptedCodes = setOf(200, 207),
+            extraHeaders = mapOf("Depth" to "1"),
+        )
+        return parseCollectionEntries(
+            rootUrl = normalizedRoot,
+            body = response.body,
+        )
+    }
+
     private fun request(
         url: String,
         method: String,
@@ -143,6 +162,47 @@ class WebDavClient(
     }
 }
 
+private fun parseCollectionEntries(rootUrl: String, body: String): List<WebDavCollectionEntry> {
+    if (body.isBlank()) {
+        return emptyList()
+    }
+    val rootUri = URI(rootUrl)
+    val document = DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = true
+    }.newDocumentBuilder().parse(InputSource(StringReader(body)))
+    val responses = document.getElementsByTagNameNS("*", "response")
+    return buildList {
+        for (index in 0 until responses.length) {
+            val response = responses.item(index) as? Element ?: continue
+            val href = response.firstTextByLocalName("href") ?: continue
+            val entryUrl = rootUri.resolve(href).toString().trimEnd('/') + "/"
+            if (entryUrl == rootUrl) {
+                continue
+            }
+            if (!response.hasCollectionResourceType()) {
+                continue
+            }
+            val name = URI(entryUrl).path.trimEnd('/').substringAfterLast("/")
+            if (name.isNotBlank()) {
+                add(WebDavCollectionEntry(name = name, url = entryUrl))
+            }
+        }
+    }
+}
+
+private fun Element.firstTextByLocalName(localName: String): String? {
+    val items = getElementsByTagNameNS("*", localName)
+    if (items.length > 0) {
+        return items.item(0).textContent
+    }
+    val fallbackItems = getElementsByTagName(localName)
+    return if (fallbackItems.length > 0) fallbackItems.item(0).textContent else null
+}
+
+private fun Element.hasCollectionResourceType(): Boolean =
+    getElementsByTagNameNS("*", "collection").length > 0 ||
+        getElementsByTagName("collection").length > 0
+
 fun normalizeWebDavRootUrl(rawUrl: String): String {
     val trimmed = rawUrl.trim()
     require(trimmed.isNotEmpty()) { "WebDAV 地址不能为空。" }
@@ -188,4 +248,9 @@ data class WebDavResponse(
 data class WebDavTextResponse(
     val text: String,
     val etag: String?,
+)
+
+data class WebDavCollectionEntry(
+    val name: String,
+    val url: String,
 )

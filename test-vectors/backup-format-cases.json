@@ -42,5 +42,148 @@
       },
       "expected": "implementations must preserve all account fields after decrypting"
     }
+  ],
+  "full_sync_plaintext_cases": [
+    {
+      "name": "android style full plaintext backup omits deletion metadata",
+      "input": {
+        "format": "com.liaofl.2fa.webdav-sync.plaintext",
+        "version": 1,
+        "created_at": "2026-05-25T00:00:00Z",
+        "payload": {
+          "schema_version": 1,
+          "device_id": "",
+          "accounts": [
+            {
+              "id": "10000000-0000-4000-8000-000000000001",
+              "issuer": "Example TOTP",
+              "account_name": "sha512@example.com",
+              "secret_base32": "JBSWY3DPEHPK3PXP",
+              "token_type": "TOTP",
+              "algorithm": "SHA512",
+              "digits": 8,
+              "period_seconds": 30,
+              "counter": 0,
+              "favorite": true,
+              "sort_index": 0,
+              "created_at": "2026-05-25T00:00:00Z",
+              "updated_at": "2026-05-25T00:00:00Z"
+            },
+            {
+              "id": "10000000-0000-4000-8000-000000000002",
+              "issuer": "Example HOTP",
+              "account_name": "counter@example.com",
+              "secret_base32": "JBSWY3DPEHPK3PXP",
+              "token_type": "HOTP",
+              "algorithm": "SHA1",
+              "digits": 6,
+              "period_seconds": 30,
+              "counter": 42,
+              "favorite": false,
+              "sort_index": 1,
+              "created_at": "2026-05-25T00:00:00Z",
+              "updated_at": "2026-05-25T00:00:00Z"
+            },
+            {
+              "id": "10000000-0000-4000-8000-000000000003",
+              "issuer": "Steam",
+              "account_name": "steam@example.com",
+              "secret_base32": "JBSWY3DPEHPK3PXP",
+              "token_type": "STEAM",
+              "algorithm": "SHA1",
+              "digits": 5,
+              "period_seconds": 30,
+              "counter": 0,
+              "favorite": false,
+              "sort_index": 2,
+              "created_at": "2026-05-25T00:00:00Z",
+              "updated_at": "2026-05-25T00:00:00Z"
+            }
+          ],
+          "vault": {
+            "groups": [
+              {
+                "id": "20000000-0000-4000-8000-000000000001",
+                "name": "Work",
+                "sort_index": 0,
+                "created_at": "2026-05-25T00:00:00Z",
+                "updated_at": "2026-05-25T00:00:00Z"
+              }
+            ],
+            "urls": [
+              {
+                "id": "30000000-0000-4000-8000-000000000001",
+                "group_id": "20000000-0000-4000-8000-000000000001",
+                "url": "https://example.com",
+                "sort_index": 0,
+                "created_at": "2026-05-25T00:00:00Z"
+              }
+            ],
+            "logins": [
+              {
+                "id": "40000000-0000-4000-8000-000000000001",
+                "group_id": "20000000-0000-4000-8000-000000000001",
+                "title": "Example",
+                "username": "alice",
+                "password": "plain-password",
+                "note": "linked to SHA512 OTP",
+                "linked_otp_account_ids": [
+                  "10000000-0000-4000-8000-000000000001"
+                ],
+                "sort_index": 0,
+                "created_at": "2026-05-25T00:00:00Z",
+                "updated_at": "2026-05-25T00:00:00Z"
+              }
+            ]
+          },
+          "exported_by": {
+            "platform": "android",
+            "app_version": "0.1.0"
+          }
+        }
+      },
+      "expected": {
+        "account_count": 3,
+        "vault_group_count": 1,
+        "vault_url_count": 1,
+        "vault_login_count": 1,
+        "deleted_otp_tombstone_count": 0,
+        "deleted_vault_tombstone_count": 0,
+        "must_not_require_device_id": true
+      }
+    },
+    {
+      "name": "harmony style full plaintext backup keeps empty deletion arrays",
+      "input": {
+        "format": "com.liaofl.2fa.webdav-sync.plaintext",
+        "version": 1,
+        "created_at": "2026-05-25T00:00:00Z",
+        "payload": {
+          "schema_version": 1,
+          "device_id": "",
+          "accounts": [],
+          "deleted_otp_tombstones": [],
+          "vault": {
+            "groups": [],
+            "urls": [],
+            "logins": [],
+            "deleted_vault_tombstones": []
+          },
+          "exported_by": {
+            "platform": "harmony",
+            "app_version": "0.1.0"
+          }
+        }
+      },
+      "expected": {
+        "account_count": 0,
+        "vault_group_count": 0,
+        "vault_url_count": 0,
+        "vault_login_count": 0,
+        "deleted_otp_tombstone_count": 0,
+        "deleted_vault_tombstone_count": 0,
+        "must_not_require_device_id": true
+      }
+    }
   ]
 }

@@ -73,6 +73,18 @@ export interface VaultLogin {
   deletedAtEpochSeconds: number;
 }
 
+export interface DeletedOtpTombstone {
+  accountId: string;
+  secretHash: string;
+  deletedAtEpochSeconds: number;
+}
+
+export interface DeletedVaultTombstone {
+  entityType: string;
+  entityId: string;
+  deletedAtEpochSeconds: number;
+}
+
 export interface WebDavConfig {
   externalUrl: string;
   internalUrl: string;
@@ -113,6 +125,8 @@ export interface HarmonyAppData {
   vaultGroups: VaultGroup[];
   vaultUrls: VaultGroupUrl[];
   vaultLogins: VaultLogin[];
+  deletedOtpTombstones: DeletedOtpTombstone[];
+  deletedVaultTombstones: DeletedVaultTombstone[];
   webDavConfig: WebDavConfig;
   syncOutbox: SyncOutboxItem[];
   security: AppSecuritySettings;

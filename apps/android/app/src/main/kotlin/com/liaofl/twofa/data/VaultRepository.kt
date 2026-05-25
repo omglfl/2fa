@@ -421,6 +421,62 @@ class VaultRepository(
         }
     }
 
+    suspend fun replaceSyncSnapshot(snapshot: VaultSyncSnapshot): Int = withContext(Dispatchers.IO) {
+        dao.clearAllOtpLinks()
+        dao.clearAllLogins()
+        dao.clearAllUrls()
+        dao.clearAllGroups()
+        syncDao?.clearDeletedVaultTombstones()
+        snapshot.deletedTombstones.forEach { tombstone ->
+            syncDao?.upsertDeletedVaultTombstone(tombstone.toEntity())
+        }
+        snapshot.groups.forEach { group ->
+            dao.upsertGroup(
+                VaultGroupEntity(
+                    id = group.id,
+                    name = group.name,
+                    sortIndex = group.sortIndex,
+                    createdAtEpochSeconds = group.createdAtEpochSeconds,
+                    updatedAtEpochSeconds = group.updatedAtEpochSeconds,
+                    deletedAtEpochSeconds = group.deletedAtEpochSeconds,
+                ),
+            )
+        }
+        snapshot.urls.forEach { url ->
+            dao.upsertUrl(
+                VaultGroupUrlEntity(
+                    id = url.id,
+                    groupId = url.groupId,
+                    label = url.label,
+                    url = url.url,
+                    sortIndex = url.sortIndex,
+                ),
+            )
+        }
+        snapshot.logins.forEach { login ->
+            val encrypted = secretCipher.encrypt(login.password.toByteArray(Charsets.UTF_8))
+            dao.upsertLogin(
+                VaultLoginEntity(
+                    id = login.id,
+                    groupId = login.groupId,
+                    title = login.title,
+                    username = login.username,
+                    encryptedPassword = encrypted.ciphertext,
+                    passwordIv = encrypted.iv,
+                    notes = login.notes,
+                    sortIndex = login.sortIndex,
+                    createdAtEpochSeconds = login.createdAtEpochSeconds,
+                    updatedAtEpochSeconds = login.updatedAtEpochSeconds,
+                    deletedAtEpochSeconds = login.deletedAtEpochSeconds,
+                ),
+            )
+            login.linkedOtpAccountIds.firstOrNull { otpId -> otpId.isNotBlank() }?.let { otpId ->
+                dao.insertOtpLink(VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId))
+            }
+        }
+        snapshot.logins.size
+    }
+
     private fun VaultGroupRow.toDomain(): VaultGroup =
         VaultGroup(
             id = id,
