@@ -191,6 +191,7 @@ private fun TwoFaApp() {
             dao = database.totpAccountDao(),
             secretCipher = secretCipher,
             syncDao = webDavSyncDao,
+            database = database,
         )
     }
     val vaultRepository = remember(database, secretCipher) {
@@ -198,6 +199,7 @@ private fun TwoFaApp() {
             dao = database.vaultDao(),
             secretCipher = secretCipher,
             syncDao = webDavSyncDao,
+            database = database,
         )
     }
     val webDavSyncRepository = remember(database, repository, vaultRepository, secretCipher) {

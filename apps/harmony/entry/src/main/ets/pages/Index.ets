@@ -189,6 +189,18 @@ interface WebDavPlaintextDocumentJson {
   payload: WebDavSyncPayloadJson;
 }
 
+interface OtpAccountsPlaintextPayloadJson {
+  accounts: WebDavAccountJson[];
+  exported_by: WebDavExportedByJson;
+}
+
+interface OtpAccountsPlaintextDocumentJson {
+  format: string;
+  version: number;
+  created_at: string;
+  payload: OtpAccountsPlaintextPayloadJson;
+}
+
 interface WebDavDiagnosticLine {
   id: string;
   text: string;
@@ -1702,6 +1714,8 @@ struct Index {
     const folderName = this.createInternalPlaintextBackupFolderName();
     WebDavSyncService.pushInternalPlaintextBackup(
       this.webDavConfig,
+      this.createOtpAuthBackupText(),
+      this.createOtpAccountsBackupJson(),
       this.createWebDavPlaintextBackupText(),
       this.createWebDavPlaintextManifest(activeAccountCount, activeLoginCount),
       folderName,
@@ -1869,6 +1883,28 @@ struct Index {
     return JSON.stringify(document, null, 2);
   }
 
+  private createOtpAuthBackupText(): string {
+    const activeAccounts = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0);
+    return `${activeAccounts.map((account: OtpDisplayAccount): string => formatOtpAuthUri(account)).join('\n')}\n`;
+  }
+
+  private createOtpAccountsBackupJson(): string {
+    const activeAccounts = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0);
+    const document: OtpAccountsPlaintextDocumentJson = {
+      format: 'com.liaofl.2fa.backup.plaintext',
+      version: 1,
+      created_at: new Date().toISOString(),
+      payload: {
+        accounts: activeAccounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
+        exported_by: {
+          platform: 'harmony',
+          app_version: '0.1.0',
+        },
+      },
+    };
+    return JSON.stringify(document, null, 2);
+  }
+
   private createWebDavManifest(accountCount: number, vaultLoginCount: number): string {
     const manifest: WebDavManifestJson = {
       schemaVersion: 1,
@@ -1905,7 +1941,7 @@ struct Index {
     const hour = `${date.getHours()}`.padStart(2, '0');
     const minute = `${date.getMinutes()}`.padStart(2, '0');
     const second = `${date.getSeconds()}`.padStart(2, '0');
-    return `${year}${month}${day}-${hour}${minute}${second}_bak`;
+    return `${year}-${month}-${day}_${hour}${minute}${second}_bak`;
   }
 
   private parseImportText(text: string): OtpDisplayAccount[] {

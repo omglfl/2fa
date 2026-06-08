@@ -3,6 +3,7 @@ package com.liaofl.twofa.data
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
 import com.liaofl.twofa.core.totp.OtpType
+import androidx.room.withTransaction
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,7 @@ class TotpAccountRepository(
     private val dao: TotpAccountDao,
     private val secretCipher: SecretCipher,
     private val syncDao: WebDavSyncDao? = null,
+    private val database: TwoFaDatabase? = null,
 ) {
     fun observeAccounts(): Flow<List<TotpAccount>> =
         dao.observeAll().map { entities ->
@@ -249,22 +251,44 @@ class TotpAccountRepository(
         importedAccounts: List<TotpAccount>,
         remoteTombstones: List<DeletedOtpTombstone>,
     ): Int = withContext(Dispatchers.IO) {
-        dao.clearAll()
-        syncDao?.clearDeletedOtpTombstones()
-        remoteTombstones.forEach { tombstone ->
-            syncDao?.upsertDeletedOtpTombstone(tombstone.toEntity())
-        }
-        importedAccounts.forEach { account ->
+        val tombstoneEntities = remoteTombstones.map { tombstone -> tombstone.toEntity() }
+        val accountEntities = importedAccounts.map { account ->
             val encrypted = secretCipher.encrypt(account.secret)
-            dao.upsert(
-                account.toEntity(
-                    encryptedSecret = encrypted.ciphertext,
-                    secretIv = encrypted.iv,
-                    sortIndex = account.sortIndex,
-                ),
+            account.toEntity(
+                encryptedSecret = encrypted.ciphertext,
+                secretIv = encrypted.iv,
+                sortIndex = account.sortIndex,
             )
         }
+        replaceSyncSnapshotInTransaction(
+            accountEntities = accountEntities,
+            tombstoneEntities = tombstoneEntities,
+        )
         importedAccounts.size
+    }
+
+    private suspend fun replaceSyncSnapshotInTransaction(
+        accountEntities: List<TotpAccountEntity>,
+        tombstoneEntities: List<DeletedOtpTombstoneEntity>,
+    ) {
+        val replaceBlock: suspend () -> Unit = {
+            dao.clearAll()
+            syncDao?.clearDeletedOtpTombstones()
+            tombstoneEntities.forEach { tombstone ->
+                syncDao?.upsertDeletedOtpTombstone(tombstone)
+            }
+            accountEntities.forEach { account ->
+                dao.upsert(account)
+            }
+        }
+        val db = database
+        if (db != null) {
+            db.withTransaction {
+                replaceBlock()
+            }
+        } else {
+            replaceBlock()
+        }
     }
 
     private suspend fun importAccountsInternal(

@@ -3,6 +3,8 @@ import { WebDavConfig } from '../model/OtpModels';
 import { WebDavSyncCrypto } from './WebDavSyncCrypto';
 
 const ENCRYPTED_BACKUP_FILE = 'backup.enc.json';
+const OTP_AUTH_BACKUP_FILE = 'accounts.otpauth.txt';
+const OTP_ACCOUNTS_BACKUP_FILE = 'accounts.json';
 const PLAINTEXT_BACKUP_FILE = 'twofa-plaintext.json';
 const LEGACY_PLAINTEXT_BACKUP_FILE = 'backup.json';
 const MANIFEST_FILE = 'manifest.json';
@@ -68,6 +70,8 @@ export class WebDavSyncService {
 
   static async pushInternalPlaintextBackup(
     config: WebDavConfig,
+    otpAuthText: string,
+    otpAccountsJson: string,
     backupText: string,
     manifestText: string,
     folderName: string,
@@ -79,6 +83,18 @@ export class WebDavSyncService {
     await WebDavSyncService.ensureCollection(endpoint, config);
     const backupEndpoint = `${endpoint}${folderName}/`;
     await WebDavSyncService.ensureCollection(backupEndpoint, config);
+    await WebDavSyncService.putText(
+      `${backupEndpoint}${OTP_AUTH_BACKUP_FILE}`,
+      otpAuthText,
+      config,
+      'text/plain; charset=utf-8',
+    );
+    await WebDavSyncService.putText(
+      `${backupEndpoint}${OTP_ACCOUNTS_BACKUP_FILE}`,
+      otpAccountsJson,
+      config,
+      'application/json; charset=utf-8',
+    );
     const backupResponse = await WebDavSyncService.putText(
       `${backupEndpoint}${PLAINTEXT_BACKUP_FILE}`,
       backupText,

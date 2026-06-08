@@ -395,17 +395,29 @@ class WebDavSyncRepository(
         )
         val backup = client.getText(appendWebDavPath(folder.url, PLAINTEXT_BACKUP_FILE))
         val snapshot = WebDavSyncBackupCodec.decodePlaintextJson(backup.text)
-        val otpCount = totpRepository.replaceSyncSnapshot(
-            importedAccounts = snapshot.accounts,
-            remoteTombstones = snapshot.deletedOtpTombstones,
+        val backupData = snapshot.toReplacementData(
+            state = WebDavSyncStateEntity(
+                lastSuccessAtEpochSeconds = currentEpochSeconds(),
+                lastError = null,
+                lastEndpointUrl = folder.url,
+                lastRemoteEtag = backup.etag,
+                deviceId = getOrCreateDeviceId(),
+            ),
         )
-        val vaultLoginCount = vaultRepository.replaceSyncSnapshot(snapshot.vault)
-        dao.clearAllOutbox()
-        updateStateSuccess(folder.url, backup.etag)
+        dao.replaceAllBackupData(
+            otpAccounts = backupData.otpAccounts,
+            otpTombstones = backupData.otpTombstones,
+            vaultGroups = backupData.vaultGroups,
+            vaultUrls = backupData.vaultUrls,
+            vaultLogins = backupData.vaultLogins,
+            vaultOtpLinks = backupData.vaultOtpLinks,
+            vaultTombstones = backupData.vaultTombstones,
+            state = backupData.state,
+        )
         WebDavPlaintextRestoreResult(
             folderName = folder.name,
-            otpCount = otpCount,
-            vaultLoginCount = vaultLoginCount,
+            otpCount = snapshot.accounts.size,
+            vaultLoginCount = snapshot.vault.logins.size,
         )
     }
 
@@ -611,6 +623,100 @@ class WebDavSyncRepository(
             vault = vaultRepository.exportSyncSnapshot().copy(deletedTombstones = emptyList()),
         )
 
+    private fun WebDavSyncSnapshot.toReplacementData(state: WebDavSyncStateEntity): WebDavReplacementData {
+        val otpAccountEntities = accounts.map { account ->
+            val encrypted = secretCipher.encrypt(account.secret)
+            account.toReplacementEntity(
+                encryptedSecret = encrypted,
+            )
+        }
+        val vaultLoginEntities = vault.logins.map { login ->
+            val encrypted = secretCipher.encrypt(login.password.toByteArray(Charsets.UTF_8))
+            login.toReplacementEntity(encryptedPassword = encrypted)
+        }
+        return WebDavReplacementData(
+            otpAccounts = otpAccountEntities,
+            otpTombstones = deletedOtpTombstones.map { tombstone -> tombstone.toReplacementEntity() },
+            vaultGroups = vault.groups.map { group -> group.toReplacementEntity() },
+            vaultUrls = vault.urls.map { url -> url.toReplacementEntity() },
+            vaultLogins = vaultLoginEntities,
+            vaultOtpLinks = vault.logins.mapNotNull { login ->
+                login.linkedOtpAccountIds.firstOrNull { otpId -> otpId.isNotBlank() }?.let { otpId ->
+                    VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId)
+                }
+            },
+            vaultTombstones = vault.deletedTombstones.map { tombstone -> tombstone.toReplacementEntity() },
+            state = state,
+        )
+    }
+
+    private fun TotpAccount.toReplacementEntity(encryptedSecret: EncryptedSecret): TotpAccountEntity =
+        TotpAccountEntity(
+            id = id,
+            issuer = issuer,
+            accountName = accountName,
+            encryptedSecret = encryptedSecret.ciphertext,
+            secretIv = encryptedSecret.iv,
+            tokenType = type.name,
+            algorithm = algorithm.name,
+            digits = digits,
+            periodSeconds = periodSeconds,
+            counter = counter,
+            favorite = favorite,
+            sortIndex = sortIndex,
+            createdAtEpochSeconds = createdAtEpochSeconds,
+            updatedAtEpochSeconds = updatedAtEpochSeconds,
+            deletedAtEpochSeconds = null,
+        )
+
+    private fun DeletedOtpTombstone.toReplacementEntity(): DeletedOtpTombstoneEntity =
+        DeletedOtpTombstoneEntity(
+            accountId = accountId,
+            secretHash = secretHash,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private fun VaultGroup.toReplacementEntity(): VaultGroupEntity =
+        VaultGroupEntity(
+            id = id,
+            name = name,
+            sortIndex = sortIndex,
+            createdAtEpochSeconds = createdAtEpochSeconds,
+            updatedAtEpochSeconds = updatedAtEpochSeconds,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private fun VaultGroupUrl.toReplacementEntity(): VaultGroupUrlEntity =
+        VaultGroupUrlEntity(
+            id = id,
+            groupId = groupId,
+            label = label,
+            url = url,
+            sortIndex = sortIndex,
+        )
+
+    private fun VaultLogin.toReplacementEntity(encryptedPassword: EncryptedSecret): VaultLoginEntity =
+        VaultLoginEntity(
+            id = id,
+            groupId = groupId,
+            title = title,
+            username = username,
+            encryptedPassword = encryptedPassword.ciphertext,
+            passwordIv = encryptedPassword.iv,
+            notes = notes,
+            sortIndex = sortIndex,
+            createdAtEpochSeconds = createdAtEpochSeconds,
+            updatedAtEpochSeconds = updatedAtEpochSeconds,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
+    private fun DeletedVaultTombstone.toReplacementEntity(): DeletedVaultTombstoneEntity =
+        DeletedVaultTombstoneEntity(
+            entityType = entityType.name,
+            entityId = entityId,
+            deletedAtEpochSeconds = deletedAtEpochSeconds,
+        )
+
     private suspend fun importLocalSnapshot(snapshot: WebDavSyncSnapshot): Int {
         val activeSnapshot = snapshot.copy(
             deletedOtpTombstones = emptyList(),
@@ -781,6 +887,17 @@ class WebDavSyncRepository(
         val password: String,
         val syncPassword: String,
         val allowUntrustedHttps: Boolean,
+    )
+
+    private data class WebDavReplacementData(
+        val otpAccounts: List<TotpAccountEntity>,
+        val otpTombstones: List<DeletedOtpTombstoneEntity>,
+        val vaultGroups: List<VaultGroupEntity>,
+        val vaultUrls: List<VaultGroupUrlEntity>,
+        val vaultLogins: List<VaultLoginEntity>,
+        val vaultOtpLinks: List<VaultLoginOtpLinkEntity>,
+        val vaultTombstones: List<DeletedVaultTombstoneEntity>,
+        val state: WebDavSyncStateEntity,
     )
 
     private companion object {

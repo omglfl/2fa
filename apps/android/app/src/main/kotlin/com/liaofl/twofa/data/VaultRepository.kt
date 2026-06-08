@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import androidx.room.withTransaction
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -11,6 +12,7 @@ class VaultRepository(
     private val dao: VaultDao,
     private val secretCipher: SecretCipher,
     private val syncDao: WebDavSyncDao? = null,
+    private val database: TwoFaDatabase? = null,
 ) {
     private companion object {
         private const val TRASH_RETENTION_SECONDS = 30L * 24 * 60 * 60
@@ -422,59 +424,94 @@ class VaultRepository(
     }
 
     suspend fun replaceSyncSnapshot(snapshot: VaultSyncSnapshot): Int = withContext(Dispatchers.IO) {
-        dao.clearAllOtpLinks()
-        dao.clearAllLogins()
-        dao.clearAllUrls()
-        dao.clearAllGroups()
-        syncDao?.clearDeletedVaultTombstones()
-        snapshot.deletedTombstones.forEach { tombstone ->
-            syncDao?.upsertDeletedVaultTombstone(tombstone.toEntity())
-        }
-        snapshot.groups.forEach { group ->
-            dao.upsertGroup(
-                VaultGroupEntity(
-                    id = group.id,
-                    name = group.name,
-                    sortIndex = group.sortIndex,
-                    createdAtEpochSeconds = group.createdAtEpochSeconds,
-                    updatedAtEpochSeconds = group.updatedAtEpochSeconds,
-                    deletedAtEpochSeconds = group.deletedAtEpochSeconds,
-                ),
+        val tombstoneEntities = snapshot.deletedTombstones.map { tombstone -> tombstone.toEntity() }
+        val groupEntities = snapshot.groups.map { group ->
+            VaultGroupEntity(
+                id = group.id,
+                name = group.name,
+                sortIndex = group.sortIndex,
+                createdAtEpochSeconds = group.createdAtEpochSeconds,
+                updatedAtEpochSeconds = group.updatedAtEpochSeconds,
+                deletedAtEpochSeconds = group.deletedAtEpochSeconds,
             )
         }
-        snapshot.urls.forEach { url ->
-            dao.upsertUrl(
-                VaultGroupUrlEntity(
-                    id = url.id,
-                    groupId = url.groupId,
-                    label = url.label,
-                    url = url.url,
-                    sortIndex = url.sortIndex,
-                ),
+        val urlEntities = snapshot.urls.map { url ->
+            VaultGroupUrlEntity(
+                id = url.id,
+                groupId = url.groupId,
+                label = url.label,
+                url = url.url,
+                sortIndex = url.sortIndex,
             )
         }
-        snapshot.logins.forEach { login ->
+        val loginEntities = snapshot.logins.map { login ->
             val encrypted = secretCipher.encrypt(login.password.toByteArray(Charsets.UTF_8))
-            dao.upsertLogin(
-                VaultLoginEntity(
-                    id = login.id,
-                    groupId = login.groupId,
-                    title = login.title,
-                    username = login.username,
-                    encryptedPassword = encrypted.ciphertext,
-                    passwordIv = encrypted.iv,
-                    notes = login.notes,
-                    sortIndex = login.sortIndex,
-                    createdAtEpochSeconds = login.createdAtEpochSeconds,
-                    updatedAtEpochSeconds = login.updatedAtEpochSeconds,
-                    deletedAtEpochSeconds = login.deletedAtEpochSeconds,
-                ),
+            VaultLoginEntity(
+                id = login.id,
+                groupId = login.groupId,
+                title = login.title,
+                username = login.username,
+                encryptedPassword = encrypted.ciphertext,
+                passwordIv = encrypted.iv,
+                notes = login.notes,
+                sortIndex = login.sortIndex,
+                createdAtEpochSeconds = login.createdAtEpochSeconds,
+                updatedAtEpochSeconds = login.updatedAtEpochSeconds,
+                deletedAtEpochSeconds = login.deletedAtEpochSeconds,
             )
+        }
+        val linkEntities = snapshot.logins.mapNotNull { login ->
             login.linkedOtpAccountIds.firstOrNull { otpId -> otpId.isNotBlank() }?.let { otpId ->
-                dao.insertOtpLink(VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId))
+                VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId)
             }
         }
+        replaceSyncSnapshotInTransaction(
+            tombstoneEntities = tombstoneEntities,
+            groupEntities = groupEntities,
+            urlEntities = urlEntities,
+            loginEntities = loginEntities,
+            linkEntities = linkEntities,
+        )
         snapshot.logins.size
+    }
+
+    private suspend fun replaceSyncSnapshotInTransaction(
+        tombstoneEntities: List<DeletedVaultTombstoneEntity>,
+        groupEntities: List<VaultGroupEntity>,
+        urlEntities: List<VaultGroupUrlEntity>,
+        loginEntities: List<VaultLoginEntity>,
+        linkEntities: List<VaultLoginOtpLinkEntity>,
+    ) {
+        val replaceBlock: suspend () -> Unit = {
+            dao.clearAllOtpLinks()
+            dao.clearAllLogins()
+            dao.clearAllUrls()
+            dao.clearAllGroups()
+            syncDao?.clearDeletedVaultTombstones()
+            tombstoneEntities.forEach { tombstone ->
+                syncDao?.upsertDeletedVaultTombstone(tombstone)
+            }
+            groupEntities.forEach { group ->
+                dao.upsertGroup(group)
+            }
+            urlEntities.forEach { url ->
+                dao.upsertUrl(url)
+            }
+            loginEntities.forEach { login ->
+                dao.upsertLogin(login)
+            }
+            linkEntities.forEach { link ->
+                dao.insertOtpLink(link)
+            }
+        }
+        val db = database
+        if (db != null) {
+            db.withTransaction {
+                replaceBlock()
+            }
+        } else {
+            replaceBlock()
+        }
     }
 
     private fun VaultGroupRow.toDomain(): VaultGroup =

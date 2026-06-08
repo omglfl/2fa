@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -108,4 +109,63 @@ interface WebDavSyncDao {
 
     @Query("DELETE FROM deleted_vault_tombstones")
     suspend fun clearDeletedVaultTombstones()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTotpAccount(account: TotpAccountEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertVaultGroup(group: VaultGroupEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertVaultUrl(url: VaultGroupUrlEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertVaultLogin(login: VaultLoginEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertVaultOtpLink(link: VaultLoginOtpLinkEntity)
+
+    @Query("DELETE FROM vault_login_otp_links")
+    suspend fun clearAllVaultOtpLinks()
+
+    @Query("DELETE FROM vault_logins")
+    suspend fun clearAllVaultLogins()
+
+    @Query("DELETE FROM vault_group_urls")
+    suspend fun clearAllVaultUrls()
+
+    @Query("DELETE FROM vault_groups")
+    suspend fun clearAllVaultGroups()
+
+    @Query("DELETE FROM totp_accounts")
+    suspend fun clearAllTotpAccounts()
+
+    @Transaction
+    suspend fun replaceAllBackupData(
+        otpAccounts: List<TotpAccountEntity>,
+        otpTombstones: List<DeletedOtpTombstoneEntity>,
+        vaultGroups: List<VaultGroupEntity>,
+        vaultUrls: List<VaultGroupUrlEntity>,
+        vaultLogins: List<VaultLoginEntity>,
+        vaultOtpLinks: List<VaultLoginOtpLinkEntity>,
+        vaultTombstones: List<DeletedVaultTombstoneEntity>,
+        state: WebDavSyncStateEntity,
+    ) {
+        clearAllVaultOtpLinks()
+        clearAllVaultLogins()
+        clearAllVaultUrls()
+        clearAllVaultGroups()
+        clearAllTotpAccounts()
+        clearDeletedOtpTombstones()
+        clearDeletedVaultTombstones()
+        clearAllOutbox()
+        otpTombstones.forEach { tombstone -> upsertDeletedOtpTombstone(tombstone) }
+        vaultTombstones.forEach { tombstone -> upsertDeletedVaultTombstone(tombstone) }
+        otpAccounts.forEach { account -> upsertTotpAccount(account) }
+        vaultGroups.forEach { group -> upsertVaultGroup(group) }
+        vaultUrls.forEach { url -> upsertVaultUrl(url) }
+        vaultLogins.forEach { login -> upsertVaultLogin(login) }
+        vaultOtpLinks.forEach { link -> insertVaultOtpLink(link) }
+        upsertState(state)
+    }
 }
