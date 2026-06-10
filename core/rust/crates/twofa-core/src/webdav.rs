@@ -81,6 +81,7 @@ pub fn sync_operation_label(operation: &str) -> &str {
         "OTP_RESTORE" => "恢复 2FA 账号",
         "OTP_PERMANENT_DELETE" => "彻底删除 2FA 账号",
         "HOTP_COUNTER" => "更新 HOTP 计数器",
+        "OTP_REORDER" => "调整 2FA 顺序",
         "OTP_IMPORT" => "导入 2FA 账号",
         "VAULT_GROUP_UPSERT" => "保存密码库分组",
         "VAULT_GROUP_DELETE" => "删除密码库分组",

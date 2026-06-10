@@ -306,7 +306,7 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
         }
     }
 }
-// Initial value and increment amount for handles. 
+// Initial value and increment amount for handles.
 // These ensure that Kotlin-generated handles always have the lowest bit set
 private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
 private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
@@ -316,7 +316,7 @@ private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
 internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-    // Start 
+    // Start
     private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
@@ -635,7 +635,11 @@ internal object IntegrityCheckingUniffiLib {
         uniffiCheckContractApiVersion(this)
         uniffiCheckApiChecksums(this)
     }
+    external fun uniffi_twofa_core_checksum_func_twofa_append_webdav_path_json(
+    ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_build_webdav_conflicts_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_create_webdav_manifest_json(
     ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_decode_encrypted_backup_json(
     ): Short
@@ -649,44 +653,64 @@ internal object IntegrityCheckingUniffiLib {
     ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_merge_webdav_snapshot_json(
     ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_normalize_webdav_root_url_json(
+    ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_seconds_remaining_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_sync_operation_label_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_webdav_cutoffs_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_webdav_policy_json(
     ): Short
     external fun ffi_twofa_core_uniffi_contract_version(
     ): Int
 
-        
+
 }
 
 internal object UniffiLib {
-    
+
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "twofa_core"))
-        
+
     }
-    external fun uniffi_twofa_core_fn_func_twofa_build_webdav_conflicts_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`lastSyncJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_append_webdav_path_json(`rootUrl`: RustBuffer.ByValue,`child`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_decode_encrypted_backup_json(`documentJson`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_build_webdav_conflicts_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`lastSyncJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_decode_plaintext_import_json(`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_create_webdav_manifest_json(`deviceId`: RustBuffer.ByValue,`appVersion`: RustBuffer.ByValue,`accountCount`: Long,`vaultLoginCount`: Long,`updatedAtEpochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_encode_encrypted_backup_json(`payloadJson`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_decode_encrypted_backup_json(`documentJson`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_format_otpauth_uri_json(`accountJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_decode_plaintext_import_json(`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_generate_otp_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_encode_encrypted_backup_json(`payloadJson`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_merge_webdav_snapshot_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`decisionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_format_otpauth_uri_json(`accountJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun uniffi_twofa_core_fn_func_twofa_seconds_remaining_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_generate_otp_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun ffi_twofa_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_merge_webdav_snapshot_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`decisionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun ffi_twofa_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_normalize_webdav_root_url_json(`rawUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
-    external fun ffi_twofa_core_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_twofa_core_fn_func_twofa_seconds_remaining_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_sync_operation_label_json(`operation`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_webdav_cutoffs_json(`nowEpochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_webdav_policy_json(uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_twofa_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_twofa_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun ffi_twofa_core_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
-    external fun ffi_twofa_core_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun ffi_twofa_core_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -694,7 +718,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_u8(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Byte
     external fun ffi_twofa_core_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -702,7 +726,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_i8(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Byte
     external fun ffi_twofa_core_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -710,7 +734,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_u16(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Short
     external fun ffi_twofa_core_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -718,7 +742,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_i16(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Short
     external fun ffi_twofa_core_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -726,7 +750,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_u32(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Int
     external fun ffi_twofa_core_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -734,7 +758,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_i32(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Int
     external fun ffi_twofa_core_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -742,7 +766,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_u64(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Long
     external fun ffi_twofa_core_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -750,7 +774,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_i64(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Long
     external fun ffi_twofa_core_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -758,7 +782,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_f32(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Float
     external fun ffi_twofa_core_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -766,7 +790,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_f64(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Double
     external fun ffi_twofa_core_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -774,7 +798,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_rust_buffer(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun ffi_twofa_core_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -782,10 +806,10 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_twofa_core_rust_future_free_void(`handle`: Long,
     ): Unit
-    external fun ffi_twofa_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_twofa_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
 
-        
+
 }
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
@@ -799,7 +823,13 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if (lib.uniffi_twofa_core_checksum_func_twofa_append_webdav_path_json() != 51998.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_twofa_core_checksum_func_twofa_build_webdav_conflicts_json() != 51048.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_create_webdav_manifest_json() != 7486.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_twofa_core_checksum_func_twofa_decode_encrypted_backup_json() != 4498.toShort()) {
@@ -820,7 +850,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_twofa_core_checksum_func_twofa_merge_webdav_snapshot_json() != 33345.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_normalize_webdav_root_url_json() != 4421.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_twofa_core_checksum_func_twofa_seconds_remaining_json() != 39662.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_sync_operation_label_json() != 51585.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_webdav_cutoffs_json() != 43309.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_webdav_policy_json() != 40291.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -898,7 +940,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
         }
     }
 
-/** 
+/**
  * Placeholder object used to signal that we're constructing an interface with a FFI handle.
  *
  * This is the first argument for interface constructors that input a raw handle. It exists is that
@@ -909,7 +951,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
  * */
 object UniffiWithHandle
 
-/** 
+/**
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
@@ -994,85 +1036,145 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
     }
-} fun `twofaBuildWebdavConflictsJson`(`localSnapshotJson`: kotlin.String, `remoteSnapshotJson`: kotlin.String, `lastSyncJson`: kotlin.String): kotlin.String {
+} fun `twofaAppendWebdavPathJson`(`rootUrl`: kotlin.String, `child`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_append_webdav_path_json(
+
+        FfiConverterString.lower(`rootUrl`),FfiConverterString.lower(`child`),_status)
+}
+    )
+    }
+
+ fun `twofaBuildWebdavConflictsJson`(`localSnapshotJson`: kotlin.String, `remoteSnapshotJson`: kotlin.String, `lastSyncJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_build_webdav_conflicts_json(
-    
+
         FfiConverterString.lower(`localSnapshotJson`),FfiConverterString.lower(`remoteSnapshotJson`),FfiConverterString.lower(`lastSyncJson`),_status)
 }
     )
     }
-    
+
+ fun `twofaCreateWebdavManifestJson`(`deviceId`: kotlin.String, `appVersion`: kotlin.String, `accountCount`: kotlin.ULong, `vaultLoginCount`: kotlin.ULong, `updatedAtEpochSeconds`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_create_webdav_manifest_json(
+
+        FfiConverterString.lower(`deviceId`),FfiConverterString.lower(`appVersion`),FfiConverterULong.lower(`accountCount`),FfiConverterULong.lower(`vaultLoginCount`),FfiConverterULong.lower(`updatedAtEpochSeconds`),_status)
+}
+    )
+    }
+
  fun `twofaDecodeEncryptedBackupJson`(`documentJson`: kotlin.String, `password`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_decode_encrypted_backup_json(
-    
+
         FfiConverterString.lower(`documentJson`),FfiConverterString.lower(`password`),_status)
 }
     )
     }
-    
+
  fun `twofaDecodePlaintextImportJson`(`text`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_decode_plaintext_import_json(
-    
+
         FfiConverterString.lower(`text`),_status)
 }
     )
     }
-    
+
  fun `twofaEncodeEncryptedBackupJson`(`payloadJson`: kotlin.String, `password`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_encode_encrypted_backup_json(
-    
+
         FfiConverterString.lower(`payloadJson`),FfiConverterString.lower(`password`),_status)
 }
     )
     }
-    
+
  fun `twofaFormatOtpauthUriJson`(`accountJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_format_otpauth_uri_json(
-    
+
         FfiConverterString.lower(`accountJson`),_status)
 }
     )
     }
-    
+
  fun `twofaGenerateOtpJson`(`accountJson`: kotlin.String, `epochSeconds`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_generate_otp_json(
-    
+
         FfiConverterString.lower(`accountJson`),FfiConverterULong.lower(`epochSeconds`),_status)
 }
     )
     }
-    
+
  fun `twofaMergeWebdavSnapshotJson`(`localSnapshotJson`: kotlin.String, `remoteSnapshotJson`: kotlin.String, `decisionsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_merge_webdav_snapshot_json(
-    
+
         FfiConverterString.lower(`localSnapshotJson`),FfiConverterString.lower(`remoteSnapshotJson`),FfiConverterString.lower(`decisionsJson`),_status)
 }
     )
     }
-    
+
+ fun `twofaNormalizeWebdavRootUrlJson`(`rawUrl`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_normalize_webdav_root_url_json(
+
+        FfiConverterString.lower(`rawUrl`),_status)
+}
+    )
+    }
+
  fun `twofaSecondsRemainingJson`(`accountJson`: kotlin.String, `epochSeconds`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_seconds_remaining_json(
-    
+
         FfiConverterString.lower(`accountJson`),FfiConverterULong.lower(`epochSeconds`),_status)
 }
     )
     }
-    
+
+ fun `twofaSyncOperationLabelJson`(`operation`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_sync_operation_label_json(
+
+        FfiConverterString.lower(`operation`),_status)
+}
+    )
+    }
+
+ fun `twofaWebdavCutoffsJson`(`nowEpochSeconds`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_webdav_cutoffs_json(
+
+        FfiConverterULong.lower(`nowEpochSeconds`),_status)
+}
+    )
+    }
+
+ fun `twofaWebdavPolicyJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_webdav_policy_json(
+
+        _status)
+}
+    )
+    }
+
 
 

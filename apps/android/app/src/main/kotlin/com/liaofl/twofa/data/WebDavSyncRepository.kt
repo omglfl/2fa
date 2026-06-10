@@ -633,7 +633,7 @@ class WebDavSyncRepository(
             SyncOutboxEntity(
                 id = UUID.randomUUID().toString(),
                 operation = "BACKUP_IMPORT",
-                operationLabel = "导入本地备份",
+                operationLabel = syncOperationLabel("BACKUP_IMPORT"),
                 status = SyncOutboxStatus.PENDING.name,
                 createdAtEpochSeconds = currentEpochSeconds(),
                 updatedAtEpochSeconds = currentEpochSeconds(),
@@ -695,8 +695,9 @@ class WebDavSyncRepository(
 
     private suspend fun expireOldOutbox() {
         val now = currentEpochSeconds()
+        val retrySeconds = RustOtpCore.webDavOutboxRetrySecondsOrNull() ?: OUTBOX_RETRY_SECONDS
         dao.expirePendingBefore(
-            cutoffEpochSeconds = now - OUTBOX_RETRY_SECONDS,
+            cutoffEpochSeconds = now - retrySeconds,
             nowEpochSeconds = now,
         )
     }
@@ -742,17 +743,28 @@ class WebDavSyncRepository(
         appVersion: String,
         accountCount: Int,
         vaultLoginCount: Int,
-    ): String =
-        JSONObject()
+    ): String {
+        val updatedAtEpochSeconds = currentEpochSeconds()
+        return RustOtpCore.createWebDavManifestOrNull(
+            deviceId = deviceId,
+            appVersion = appVersion,
+            accountCount = accountCount,
+            vaultLoginCount = vaultLoginCount,
+            updatedAtEpochSeconds = updatedAtEpochSeconds,
+        ) ?: JSONObject()
             .put("schemaVersion", 1)
             .put("app", "2FA App")
-            .put("updatedAt", Instant.now().toString())
+            .put("updatedAt", Instant.ofEpochSecond(updatedAtEpochSeconds).toString())
             .put("deviceId", deviceId)
             .put("appVersion", appVersion)
             .put("backupFile", BACKUP_FILE)
             .put("accountCount", accountCount)
             .put("vaultLoginCount", vaultLoginCount)
             .toString(2)
+    }
+
+    private fun syncOperationLabel(operation: String): String =
+        RustOtpCore.syncOperationLabelOrNull(operation) ?: operation
 
     private fun WebDavSyncConfigEntity.toSummary(): WebDavSyncConfig =
         WebDavSyncConfig(

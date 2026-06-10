@@ -1,6 +1,7 @@
 package com.liaofl.twofa.data
 
 import androidx.room.withTransaction
+import com.liaofl.twofa.core.rust.RustOtpCore
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -200,8 +201,13 @@ class VaultRepository(
     }
 
     suspend fun purgeExpiredDeletedLogins() = withContext(Dispatchers.IO) {
-        dao.deleteDeletedLoginsBefore(currentEpochSeconds() - TRASH_RETENTION_SECONDS)
-        syncDao?.deleteVaultTombstonesBefore(currentEpochSeconds() - TOMBSTONE_RETENTION_SECONDS)
+        val now = currentEpochSeconds()
+        dao.deleteDeletedLoginsBefore(
+            RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS),
+        )
+        syncDao?.deleteVaultTombstonesBefore(
+            RustOtpCore.tombstoneCutoffEpochSecondsOrNull(now) ?: (now - TOMBSTONE_RETENTION_SECONDS),
+        )
     }
 
     suspend fun deleteGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
@@ -631,7 +637,7 @@ class VaultRepository(
     }
 
     private fun String.toSyncOperationLabel(): String =
-        when (this) {
+        RustOtpCore.syncOperationLabelOrNull(this) ?: when (this) {
             "VAULT_GROUP_UPSERT" -> "保存密码库分组"
             "VAULT_GROUP_DELETE" -> "删除密码库分组"
             "VAULT_GROUP_DELETE_WITH_LOGINS" -> "删除密码库分组和组内账号"

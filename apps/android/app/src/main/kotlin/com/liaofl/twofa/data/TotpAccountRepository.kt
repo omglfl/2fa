@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
 import com.liaofl.twofa.core.totp.OtpType
@@ -91,8 +92,13 @@ class TotpAccountRepository(
     }
 
     suspend fun purgeExpiredDeletedAccounts() = withContext(Dispatchers.IO) {
-        dao.deleteDeletedBefore(currentEpochSeconds() - TRASH_RETENTION_SECONDS)
-        syncDao?.deleteTombstonesBefore(currentEpochSeconds() - TOMBSTONE_RETENTION_SECONDS)
+        val now = currentEpochSeconds()
+        dao.deleteDeletedBefore(
+            RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS),
+        )
+        syncDao?.deleteTombstonesBefore(
+            RustOtpCore.tombstoneCutoffEpochSecondsOrNull(now) ?: (now - TOMBSTONE_RETENTION_SECONDS),
+        )
     }
 
     suspend fun incrementHotpCounter(account: TotpAccount) = withContext(Dispatchers.IO) {
@@ -454,12 +460,13 @@ class TotpAccountRepository(
     }
 
     private fun String.toSyncOperationLabel(): String =
-        when (this) {
+        RustOtpCore.syncOperationLabelOrNull(this) ?: when (this) {
             "OTP_UPSERT" -> "保存 2FA 账号"
             "OTP_DELETE" -> "删除 2FA 账号"
             "OTP_RESTORE" -> "恢复 2FA 账号"
             "OTP_PERMANENT_DELETE" -> "彻底删除 2FA 账号"
             "HOTP_COUNTER" -> "更新 HOTP 计数器"
+            "OTP_REORDER" -> "调整 2FA 顺序"
             "OTP_IMPORT" -> "导入 2FA 账号"
             else -> this
         }

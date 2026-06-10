@@ -13,6 +13,11 @@ use crate::sync::{
     build_webdav_conflicts, merge_webdav_snapshots, WebDavConflictChoice, WebDavConflictItem,
     WebDavConflictSelection, WebDavConflictType,
 };
+use crate::webdav::{
+    append_webdav_path, create_webdav_manifest, normalize_webdav_root_url, sync_operation_label,
+    tombstone_cutoff_epoch_seconds, trash_cutoff_epoch_seconds, OUTBOX_RETRY_SECONDS,
+    TOMBSTONE_RETENTION_SECONDS, TRASH_RETENTION_SECONDS,
+};
 use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,6 +163,69 @@ pub fn twofa_merge_webdav_snapshot(
         Ok(json!({
             "snapshot": snapshot_to_json(&result.snapshot)?,
             "conflicts": conflicts_to_json(&result.conflicts),
+        }))
+    })
+}
+
+pub fn twofa_normalize_webdav_root_url(raw_url: &str) -> String {
+    facade_result(|| {
+        Ok(json!({
+            "url": normalize_webdav_root_url(raw_url)?,
+        }))
+    })
+}
+
+pub fn twofa_append_webdav_path(root_url: &str, child: &str) -> String {
+    facade_result(|| {
+        Ok(json!({
+            "url": append_webdav_path(root_url, child),
+        }))
+    })
+}
+
+pub fn twofa_create_webdav_manifest(
+    device_id: &str,
+    app_version: &str,
+    account_count: u64,
+    vault_login_count: u64,
+    updated_at_epoch_seconds: u64,
+) -> String {
+    facade_result(|| {
+        Ok(json!({
+            "manifest": create_webdav_manifest(
+                device_id,
+                app_version,
+                account_count as usize,
+                vault_login_count as usize,
+                updated_at_epoch_seconds,
+            )?,
+        }))
+    })
+}
+
+pub fn twofa_webdav_policy() -> String {
+    facade_result(|| {
+        Ok(json!({
+            "outbox_retry_seconds": OUTBOX_RETRY_SECONDS,
+            "trash_retention_seconds": TRASH_RETENTION_SECONDS,
+            "tombstone_retention_seconds": TOMBSTONE_RETENTION_SECONDS,
+        }))
+    })
+}
+
+pub fn twofa_webdav_cutoffs(now_epoch_seconds: u64) -> String {
+    facade_result(|| {
+        Ok(json!({
+            "trash_cutoff_epoch_seconds": trash_cutoff_epoch_seconds(now_epoch_seconds),
+            "tombstone_cutoff_epoch_seconds": tombstone_cutoff_epoch_seconds(now_epoch_seconds),
+        }))
+    })
+}
+
+pub fn twofa_sync_operation_label_json(operation: &str) -> String {
+    facade_result(|| {
+        Ok(json!({
+            "label": sync_operation_label(operation),
         }))
     })
 }

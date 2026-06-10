@@ -143,6 +143,7 @@ fn create_webdav_manifest_matches_android_shape() {
 fn operation_labels_and_retention_windows_match_android() {
     assert_eq!(sync_operation_label("OTP_UPSERT"), "保存 2FA 账号");
     assert_eq!(sync_operation_label("OTP_IMPORT"), "导入 2FA 账号");
+    assert_eq!(sync_operation_label("OTP_REORDER"), "调整 2FA 顺序");
     assert_eq!(
         sync_operation_label("VAULT_GROUP_DELETE_WITH_LOGINS"),
         "删除密码库分组和组内账号"

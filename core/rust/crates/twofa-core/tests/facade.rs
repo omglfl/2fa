@@ -1,9 +1,10 @@
 use serde_json::{json, Value};
 use twofa_core::{
-    twofa_build_webdav_conflicts, twofa_decode_encrypted_backup, twofa_decode_plaintext_import,
-    twofa_encode_encrypted_backup, twofa_format_otpauth_uri, twofa_generate_otp,
-    twofa_merge_webdav_snapshot, twofa_parse_google_migration, twofa_parse_otpauth_uri,
-    twofa_seconds_remaining,
+    twofa_append_webdav_path, twofa_build_webdav_conflicts, twofa_create_webdav_manifest,
+    twofa_decode_encrypted_backup, twofa_decode_plaintext_import, twofa_encode_encrypted_backup,
+    twofa_format_otpauth_uri, twofa_generate_otp, twofa_merge_webdav_snapshot,
+    twofa_normalize_webdav_root_url, twofa_parse_google_migration, twofa_parse_otpauth_uri,
+    twofa_seconds_remaining, twofa_sync_operation_label_json, twofa_webdav_policy,
 };
 
 #[test]
@@ -120,6 +121,40 @@ fn facade_builds_and_applies_webdav_conflict_decisions() {
         merged["value"]["snapshot"]["accounts"][0]["issuer"],
         "Local"
     );
+}
+
+#[test]
+fn facade_exposes_webdav_utilities() {
+    let normalized = parse_result(twofa_normalize_webdav_root_url(
+        "http://10.0.0.2:9098/home/?token=ignored#frag",
+    ));
+    assert_eq!(normalized["value"]["url"], "http://10.0.0.2:9098/home/2fa/");
+
+    let path = parse_result(twofa_append_webdav_path(
+        "http://10.0.0.2:9098/home/2fa/",
+        "/backup.enc.json",
+    ));
+    assert_eq!(
+        path["value"]["url"],
+        "http://10.0.0.2:9098/home/2fa/backup.enc.json"
+    );
+
+    let manifest = parse_result(twofa_create_webdav_manifest(
+        "device-1",
+        "0.1.0",
+        2,
+        3,
+        1_775_000_000,
+    ));
+    let manifest_json: Value =
+        serde_json::from_str(manifest["value"]["manifest"].as_str().unwrap()).unwrap();
+    assert_eq!(manifest_json["backupFile"], "backup.enc.json");
+
+    let policy = parse_result(twofa_webdav_policy());
+    assert_eq!(policy["value"]["outbox_retry_seconds"], 7 * 24 * 60 * 60);
+
+    let label = parse_result(twofa_sync_operation_label_json("OTP_REORDER"));
+    assert_eq!(label["value"]["label"], "调整 2FA 顺序");
 }
 
 #[test]

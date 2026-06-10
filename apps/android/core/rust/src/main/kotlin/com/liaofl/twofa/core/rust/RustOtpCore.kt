@@ -7,14 +7,20 @@ import com.liaofl.twofa.core.totp.TotpAlgorithm
 import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
+import uniffi.twofa_core.twofaAppendWebdavPathJson
 import uniffi.twofa_core.twofaBuildWebdavConflictsJson
+import uniffi.twofa_core.twofaCreateWebdavManifestJson
 import uniffi.twofa_core.twofaDecodeEncryptedBackupJson
 import uniffi.twofa_core.twofaDecodePlaintextImportJson
 import uniffi.twofa_core.twofaEncodeEncryptedBackupJson
 import uniffi.twofa_core.twofaFormatOtpauthUriJson
 import uniffi.twofa_core.twofaGenerateOtpJson
 import uniffi.twofa_core.twofaMergeWebdavSnapshotJson
+import uniffi.twofa_core.twofaNormalizeWebdavRootUrlJson
 import uniffi.twofa_core.twofaSecondsRemainingJson
+import uniffi.twofa_core.twofaSyncOperationLabelJson
+import uniffi.twofa_core.twofaWebdavCutoffsJson
+import uniffi.twofa_core.twofaWebdavPolicyJson
 
 object RustOtpCore {
     fun currentCodeOrNull(account: TotpAccount, unixTimeSeconds: Long): String? =
@@ -87,6 +93,62 @@ object RustOtpCore {
                 ),
             )
             result.requireOkValue()
+        }.getOrNull()
+
+    fun normalizeWebDavRootUrlOrNull(rawUrl: String): String? =
+        runCatching {
+            JSONObject(twofaNormalizeWebdavRootUrlJson(rawUrl = rawUrl))
+                .requireOkValue()
+                .getString("url")
+        }.getOrNull()
+
+    fun appendWebDavPathOrNull(rootUrl: String, child: String): String? =
+        runCatching {
+            JSONObject(
+                twofaAppendWebdavPathJson(
+                    rootUrl = rootUrl,
+                    child = child,
+                ),
+            ).requireOkValue().getString("url")
+        }.getOrNull()
+
+    fun createWebDavManifestOrNull(
+        deviceId: String,
+        appVersion: String,
+        accountCount: Int,
+        vaultLoginCount: Int,
+        updatedAtEpochSeconds: Long,
+    ): String? =
+        runCatching {
+            JSONObject(
+                twofaCreateWebdavManifestJson(
+                    deviceId = deviceId,
+                    appVersion = appVersion,
+                    accountCount = accountCount.toULong(),
+                    vaultLoginCount = vaultLoginCount.toULong(),
+                    updatedAtEpochSeconds = updatedAtEpochSeconds.toULong(),
+                ),
+            ).requireOkValue().getString("manifest")
+        }.getOrNull()
+
+    fun webDavOutboxRetrySecondsOrNull(): Long? =
+        runCatching { webDavPolicyOrNull()?.getLong("outbox_retry_seconds") }.getOrNull()
+
+    fun trashCutoffEpochSecondsOrNull(nowEpochSeconds: Long): Long? =
+        runCatching {
+            webDavCutoffsOrNull(nowEpochSeconds)?.getLong("trash_cutoff_epoch_seconds")
+        }.getOrNull()
+
+    fun tombstoneCutoffEpochSecondsOrNull(nowEpochSeconds: Long): Long? =
+        runCatching {
+            webDavCutoffsOrNull(nowEpochSeconds)?.getLong("tombstone_cutoff_epoch_seconds")
+        }.getOrNull()
+
+    fun syncOperationLabelOrNull(operation: String): String? =
+        runCatching {
+            JSONObject(twofaSyncOperationLabelJson(operation = operation))
+                .requireOkValue()
+                .getString("label")
         }.getOrNull()
 
     fun currentCode(account: TotpAccount, unixTimeSeconds: Long): String {
@@ -180,6 +242,15 @@ object RustOtpCore {
             .takeIf { value -> value.isNotBlank() }
             ?.let { value -> Instant.parse(value).epochSecond }
             ?: currentEpochSeconds()
+
+    private fun webDavPolicyOrNull(): JSONObject? =
+        runCatching { JSONObject(twofaWebdavPolicyJson()).requireOkValue() }.getOrNull()
+
+    private fun webDavCutoffsOrNull(nowEpochSeconds: Long): JSONObject? =
+        runCatching {
+            JSONObject(twofaWebdavCutoffsJson(nowEpochSeconds = nowEpochSeconds.toULong()))
+                .requireOkValue()
+        }.getOrNull()
 
     private fun JSONObject.requireOkValue(): JSONObject {
         if (optBoolean("ok")) {

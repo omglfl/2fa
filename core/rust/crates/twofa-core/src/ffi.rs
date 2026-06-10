@@ -53,3 +53,45 @@ pub fn twofa_merge_webdav_snapshot_json(
         &decisions_json,
     )
 }
+
+#[uniffi::export]
+pub fn twofa_normalize_webdav_root_url_json(raw_url: String) -> String {
+    crate::facade::twofa_normalize_webdav_root_url(&raw_url)
+}
+
+#[uniffi::export]
+pub fn twofa_append_webdav_path_json(root_url: String, child: String) -> String {
+    crate::facade::twofa_append_webdav_path(&root_url, &child)
+}
+
+#[uniffi::export]
+pub fn twofa_create_webdav_manifest_json(
+    device_id: String,
+    app_version: String,
+    account_count: u64,
+    vault_login_count: u64,
+    updated_at_epoch_seconds: u64,
+) -> String {
+    crate::facade::twofa_create_webdav_manifest(
+        &device_id,
+        &app_version,
+        account_count,
+        vault_login_count,
+        updated_at_epoch_seconds,
+    )
+}
+
+#[uniffi::export]
+pub fn twofa_webdav_policy_json() -> String {
+    crate::facade::twofa_webdav_policy()
+}
+
+#[uniffi::export]
+pub fn twofa_webdav_cutoffs_json(now_epoch_seconds: u64) -> String {
+    crate::facade::twofa_webdav_cutoffs(now_epoch_seconds)
+}
+
+#[uniffi::export]
+pub fn twofa_sync_operation_label_json(operation: String) -> String {
+    crate::facade::twofa_sync_operation_label_json(&operation)
+}

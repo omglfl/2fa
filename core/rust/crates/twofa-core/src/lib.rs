@@ -26,10 +26,12 @@ pub use backup::{
 pub use base32::{decode_base32, encode_base32};
 pub use error::{CoreError, CoreResult};
 pub use facade::{
-    twofa_build_webdav_conflicts, twofa_decode_encrypted_backup, twofa_decode_plaintext_import,
-    twofa_encode_encrypted_backup, twofa_format_otpauth_uri, twofa_generate_otp,
-    twofa_merge_webdav_snapshot, twofa_parse_google_migration, twofa_parse_otpauth_uri,
-    twofa_seconds_remaining,
+    twofa_append_webdav_path, twofa_build_webdav_conflicts, twofa_create_webdav_manifest,
+    twofa_decode_encrypted_backup, twofa_decode_plaintext_import, twofa_encode_encrypted_backup,
+    twofa_format_otpauth_uri, twofa_generate_otp, twofa_merge_webdav_snapshot,
+    twofa_normalize_webdav_root_url, twofa_parse_google_migration, twofa_parse_otpauth_uri,
+    twofa_seconds_remaining, twofa_sync_operation_label_json, twofa_webdav_cutoffs,
+    twofa_webdav_policy,
 };
 pub use google_migration::parse_google_authenticator_migration_uri;
 pub use hotp::{generate_hotp, generate_hotp_truncated_integer};

@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import java.io.IOException
 import java.io.StringReader
 import java.net.URI
@@ -204,6 +205,8 @@ private fun Element.hasCollectionResourceType(): Boolean =
         getElementsByTagName("collection").length > 0
 
 fun normalizeWebDavRootUrl(rawUrl: String): String {
+    RustOtpCore.normalizeWebDavRootUrlOrNull(rawUrl)?.let { url -> return url }
+
     val trimmed = rawUrl.trim()
     require(trimmed.isNotEmpty()) { "WebDAV 地址不能为空。" }
 
@@ -229,7 +232,8 @@ fun normalizeWebDavRootUrl(rawUrl: String): String {
 }
 
 fun appendWebDavPath(rootUrl: String, child: String): String =
-    rootUrl.trimEnd('/') + "/" + child.trimStart('/')
+    RustOtpCore.appendWebDavPathOrNull(rootUrl, child)
+        ?: (rootUrl.trimEnd('/') + "/" + child.trimStart('/'))
 
 private fun redactUrl(url: String): String =
     try {
