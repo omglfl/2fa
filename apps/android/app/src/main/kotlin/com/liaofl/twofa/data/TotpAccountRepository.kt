@@ -1,6 +1,7 @@
 package com.liaofl.twofa.data
 
 import com.liaofl.twofa.core.rust.RustOtpCore
+import com.liaofl.twofa.core.rust.RustOtpImportPlan
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
 import com.liaofl.twofa.core.totp.OtpType
@@ -305,6 +306,36 @@ class TotpAccountRepository(
     ): Int {
         val existingAccounts = dao.getAllIncludingDeleted().map { entity -> entity.toDomain() }
         val existingById = existingAccounts.associateBy { account -> account.id }
+        val now = currentEpochSeconds()
+        RustOtpCore.planOtpImportOrNull(
+            existingAccounts = existingAccounts,
+            importedAccounts = importedAccounts,
+            overwriteExisting = overwriteExisting,
+            preserveImportedState = preserveImportedState,
+            nowEpochSeconds = now,
+        )?.let { plan ->
+            when (plan) {
+                is RustOtpImportPlan.DuplicateSecret -> throw DuplicateOtpSecretException(
+                    importedAccounts = plan.importedAccounts,
+                    duplicateCount = plan.duplicateCount,
+                )
+
+                is RustOtpImportPlan.Ready -> {
+                    plan.accountsToUpsert.forEach { account ->
+                        if (account.id in existingById) {
+                            updateInternal(account)
+                        } else {
+                            addInternal(account)
+                        }
+                    }
+                    if (plan.importedCount > 0 && enqueueSync) {
+                        enqueueSyncChange("OTP_IMPORT")
+                    }
+                    return plan.importedCount
+                }
+            }
+        }
+
         val existingBySecret = existingAccounts.associateBy { account -> account.secretHashKey() }
         val duplicateSecrets = importedAccounts
             .map { account -> account.secretHashKey() }
@@ -343,7 +374,7 @@ class TotpAccountRepository(
                         favorite = existing.favorite,
                         sortIndex = existing.sortIndex,
                         createdAtEpochSeconds = existing.createdAtEpochSeconds,
-                        updatedAtEpochSeconds = currentEpochSeconds(),
+                        updatedAtEpochSeconds = now,
                     )
                 }
                 updateInternal(replacement)

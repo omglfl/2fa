@@ -655,6 +655,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_normalize_webdav_root_url_json(
     ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_plan_otp_import_json(
+    ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_seconds_remaining_json(
     ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_sync_operation_label_json(
@@ -695,6 +697,8 @@ internal object UniffiLib {
     external fun uniffi_twofa_core_fn_func_twofa_merge_webdav_snapshot_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`decisionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_twofa_core_fn_func_twofa_normalize_webdav_root_url_json(`rawUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_plan_otp_import_json(`existingAccountsJson`: RustBuffer.ByValue,`importedAccountsJson`: RustBuffer.ByValue,`overwriteExisting`: Byte,`preserveImportedState`: Byte,`nowEpochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_twofa_core_fn_func_twofa_seconds_remaining_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
@@ -853,6 +857,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_twofa_core_checksum_func_twofa_normalize_webdav_root_url_json() != 4421.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_plan_otp_import_json() != 19445.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_twofa_core_checksum_func_twofa_seconds_remaining_json() != 39662.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -978,6 +985,29 @@ public object FfiConverterULong: FfiConverter<ULong, Long> {
 
     override fun write(value: ULong, buf: ByteBuffer) {
         buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
+    override fun lift(value: Byte): Boolean {
+        return value.toInt() != 0
+    }
+
+    override fun read(buf: ByteBuffer): Boolean {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: Boolean): Byte {
+        return if (value) 1.toByte() else 0.toByte()
+    }
+
+    override fun allocationSize(value: Boolean) = 1UL
+
+    override fun write(value: Boolean, buf: ByteBuffer) {
+        buf.put(lower(value))
     }
 }
 
@@ -1132,6 +1162,16 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     UniffiLib.uniffi_twofa_core_fn_func_twofa_normalize_webdav_root_url_json(
 
         FfiConverterString.lower(`rawUrl`),_status)
+}
+    )
+    }
+
+ fun `twofaPlanOtpImportJson`(`existingAccountsJson`: kotlin.String, `importedAccountsJson`: kotlin.String, `overwriteExisting`: kotlin.Boolean, `preserveImportedState`: kotlin.Boolean, `nowEpochSeconds`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_plan_otp_import_json(
+
+        FfiConverterString.lower(`existingAccountsJson`),FfiConverterString.lower(`importedAccountsJson`),FfiConverterBoolean.lower(`overwriteExisting`),FfiConverterBoolean.lower(`preserveImportedState`),FfiConverterULong.lower(`nowEpochSeconds`),_status)
 }
     )
     }

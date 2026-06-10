@@ -4,7 +4,8 @@ use twofa_core::{
     twofa_decode_encrypted_backup, twofa_decode_plaintext_import, twofa_encode_encrypted_backup,
     twofa_format_otpauth_uri, twofa_generate_otp, twofa_merge_webdav_snapshot,
     twofa_normalize_webdav_root_url, twofa_parse_google_migration, twofa_parse_otpauth_uri,
-    twofa_seconds_remaining, twofa_sync_operation_label_json, twofa_webdav_policy,
+    twofa_plan_otp_import, twofa_seconds_remaining, twofa_sync_operation_label_json,
+    twofa_webdav_policy,
 };
 
 #[test]
@@ -155,6 +156,67 @@ fn facade_exposes_webdav_utilities() {
 
     let label = parse_result(twofa_sync_operation_label_json("OTP_REORDER"));
     assert_eq!(label["value"]["label"], "调整 2FA 顺序");
+}
+
+#[test]
+fn facade_plans_otp_import() {
+    let existing = json!({
+        "accounts": [{
+            "id": "existing",
+            "issuer": "Example",
+            "account_name": "alice@example.com",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "HOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 7,
+            "favorite": true,
+            "sort_index": 9,
+            "created_at": "1970-01-01T00:00:03Z",
+            "updated_at": "1970-01-01T00:00:10Z"
+        }]
+    });
+    let imported = json!({
+        "accounts": [{
+            "id": "imported",
+            "issuer": "Other",
+            "account_name": "bob@example.com",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "HOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 42,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "1970-01-01T00:00:01Z",
+            "updated_at": "1970-01-01T00:00:20Z"
+        }]
+    });
+
+    let duplicate = parse_result(twofa_plan_otp_import(
+        &existing.to_string(),
+        &imported.to_string(),
+        false,
+        false,
+        100,
+    ));
+    assert_eq!(duplicate["value"]["status"], "DUPLICATE_SECRET");
+    assert_eq!(duplicate["value"]["duplicate_count"], 1);
+
+    let ready = parse_result(twofa_plan_otp_import(
+        &existing.to_string(),
+        &imported.to_string(),
+        true,
+        false,
+        100,
+    ));
+    assert_eq!(ready["value"]["status"], "READY");
+    assert_eq!(ready["value"]["imported_count"], 1);
+    assert_eq!(ready["value"]["accounts_to_upsert"][0]["id"], "existing");
+    assert_eq!(ready["value"]["accounts_to_upsert"][0]["counter"], 42);
+    assert_eq!(ready["value"]["accounts_to_upsert"][0]["favorite"], true);
 }
 
 #[test]

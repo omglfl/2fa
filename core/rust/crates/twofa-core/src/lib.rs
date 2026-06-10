@@ -30,8 +30,8 @@ pub use facade::{
     twofa_decode_encrypted_backup, twofa_decode_plaintext_import, twofa_encode_encrypted_backup,
     twofa_format_otpauth_uri, twofa_generate_otp, twofa_merge_webdav_snapshot,
     twofa_normalize_webdav_root_url, twofa_parse_google_migration, twofa_parse_otpauth_uri,
-    twofa_seconds_remaining, twofa_sync_operation_label_json, twofa_webdav_cutoffs,
-    twofa_webdav_policy,
+    twofa_plan_otp_import, twofa_seconds_remaining, twofa_sync_operation_label_json,
+    twofa_webdav_cutoffs, twofa_webdav_policy,
 };
 pub use google_migration::parse_google_authenticator_migration_uri;
 pub use hotp::{generate_hotp, generate_hotp_truncated_integer};

@@ -4,6 +4,7 @@ import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.OtpType
 import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
@@ -17,10 +18,23 @@ import uniffi.twofa_core.twofaFormatOtpauthUriJson
 import uniffi.twofa_core.twofaGenerateOtpJson
 import uniffi.twofa_core.twofaMergeWebdavSnapshotJson
 import uniffi.twofa_core.twofaNormalizeWebdavRootUrlJson
+import uniffi.twofa_core.twofaPlanOtpImportJson
 import uniffi.twofa_core.twofaSecondsRemainingJson
 import uniffi.twofa_core.twofaSyncOperationLabelJson
 import uniffi.twofa_core.twofaWebdavCutoffsJson
 import uniffi.twofa_core.twofaWebdavPolicyJson
+
+sealed class RustOtpImportPlan {
+    data class Ready(
+        val accountsToUpsert: List<TotpAccount>,
+        val importedCount: Int,
+    ) : RustOtpImportPlan()
+
+    data class DuplicateSecret(
+        val importedAccounts: List<TotpAccount>,
+        val duplicateCount: Int,
+    ) : RustOtpImportPlan()
+}
 
 object RustOtpCore {
     fun currentCodeOrNull(account: TotpAccount, unixTimeSeconds: Long): String? =
@@ -151,6 +165,39 @@ object RustOtpCore {
                 .getString("label")
         }.getOrNull()
 
+    fun planOtpImportOrNull(
+        existingAccounts: List<TotpAccount>,
+        importedAccounts: List<TotpAccount>,
+        overwriteExisting: Boolean,
+        preserveImportedState: Boolean,
+        nowEpochSeconds: Long,
+    ): RustOtpImportPlan? =
+        runCatching {
+            val result = JSONObject(
+                twofaPlanOtpImportJson(
+                    existingAccountsJson = existingAccounts.toRustAccountsDocumentJson(),
+                    importedAccountsJson = importedAccounts.toRustAccountsDocumentJson(),
+                    overwriteExisting = overwriteExisting,
+                    preserveImportedState = preserveImportedState,
+                    nowEpochSeconds = nowEpochSeconds.toULong(),
+                ),
+            )
+            val value = result.requireOkValue()
+            when (value.getString("status")) {
+                "READY" -> RustOtpImportPlan.Ready(
+                    accountsToUpsert = value.getJSONArray("accounts_to_upsert").toTotpAccounts(),
+                    importedCount = value.getInt("imported_count"),
+                )
+
+                "DUPLICATE_SECRET" -> RustOtpImportPlan.DuplicateSecret(
+                    importedAccounts = value.getJSONArray("imported_accounts").toTotpAccounts(),
+                    duplicateCount = value.getInt("duplicate_count"),
+                )
+
+                else -> throw IllegalArgumentException("unknown_import_plan")
+            }
+        }.getOrNull()
+
     fun currentCode(account: TotpAccount, unixTimeSeconds: Long): String {
         val result = JSONObject(
             twofaGenerateOtpJson(
@@ -204,6 +251,16 @@ object RustOtpCore {
             .put("sort_index", sortIndex)
             .put("created_at", Instant.ofEpochSecond(createdAtEpochSeconds).toString())
             .put("updated_at", Instant.ofEpochSecond(updatedAtEpochSeconds).toString())
+            .toString()
+
+    private fun List<TotpAccount>.toRustAccountsDocumentJson(): String =
+        JSONObject()
+            .put(
+                "accounts",
+                JSONArray().also { accounts ->
+                    forEach { account -> accounts.put(JSONObject(account.toRustJson())) }
+                },
+            )
             .toString()
 
     private fun JSONObject.accountsArray() =

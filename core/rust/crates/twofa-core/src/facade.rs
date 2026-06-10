@@ -7,6 +7,7 @@ use crate::backup::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::google_migration::parse_google_authenticator_migration_uri;
+use crate::import::{plan_otp_import, OtpImportPlan};
 use crate::model::{OtpAccount, WebDavSyncSnapshot};
 use crate::otpauth_uri::{format_otpauth_uri, parse_otpauth_uri};
 use crate::sync::{
@@ -230,6 +231,41 @@ pub fn twofa_sync_operation_label_json(operation: &str) -> String {
     })
 }
 
+pub fn twofa_plan_otp_import(
+    existing_accounts_json: &str,
+    imported_accounts_json: &str,
+    overwrite_existing: bool,
+    preserve_imported_state: bool,
+    now_epoch_seconds: u64,
+) -> String {
+    facade_result(|| {
+        match plan_otp_import(
+            &parse_accounts_json(existing_accounts_json)?,
+            &parse_accounts_json(imported_accounts_json)?,
+            overwrite_existing,
+            preserve_imported_state,
+            now_epoch_seconds,
+        ) {
+            OtpImportPlan::Ready {
+                accounts_to_upsert,
+                imported_count,
+            } => Ok(json!({
+                "status": "READY",
+                "accounts_to_upsert": accounts_to_json_array(&accounts_to_upsert)?,
+                "imported_count": imported_count,
+            })),
+            OtpImportPlan::DuplicateSecret {
+                imported_accounts,
+                duplicate_count,
+            } => Ok(json!({
+                "status": "DUPLICATE_SECRET",
+                "imported_accounts": accounts_to_json_array(&imported_accounts)?,
+                "duplicate_count": duplicate_count,
+            })),
+        }
+    })
+}
+
 fn facade_result(run: impl FnOnce() -> CoreResult<Value>) -> String {
     let result = catch_unwind(AssertUnwindSafe(run));
     match result {
@@ -272,6 +308,17 @@ fn parse_account_json(text: &str) -> CoreResult<OtpAccount> {
         .into_iter()
         .next()
         .ok_or(CoreError::InvalidBackupPayload)
+}
+
+fn parse_accounts_json(text: &str) -> CoreResult<Vec<OtpAccount>> {
+    let value = parse_json(text)?;
+    if value.as_array().is_some() {
+        let wrapper = json!({
+            "accounts": value,
+        });
+        return decode_plaintext_backup_accounts(&wrapper.to_string());
+    }
+    decode_plaintext_backup_accounts(text)
 }
 
 fn account_to_json(account: &OtpAccount) -> CoreResult<Value> {

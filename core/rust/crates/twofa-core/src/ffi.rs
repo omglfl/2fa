@@ -95,3 +95,20 @@ pub fn twofa_webdav_cutoffs_json(now_epoch_seconds: u64) -> String {
 pub fn twofa_sync_operation_label_json(operation: String) -> String {
     crate::facade::twofa_sync_operation_label_json(&operation)
 }
+
+#[uniffi::export]
+pub fn twofa_plan_otp_import_json(
+    existing_accounts_json: String,
+    imported_accounts_json: String,
+    overwrite_existing: bool,
+    preserve_imported_state: bool,
+    now_epoch_seconds: u64,
+) -> String {
+    crate::facade::twofa_plan_otp_import(
+        &existing_accounts_json,
+        &imported_accounts_json,
+        overwrite_existing,
+        preserve_imported_state,
+        now_epoch_seconds,
+    )
+}
