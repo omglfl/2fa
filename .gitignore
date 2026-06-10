@@ -23,3 +23,5 @@ apps/harmony/oh_modules/
 apps/harmony/entry/build/
 apps/harmony/entry/.preview/
 apps/harmony/entry/oh_modules/
+
+core/rust/target/

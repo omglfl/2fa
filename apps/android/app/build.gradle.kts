@@ -93,4 +93,12 @@ dependencies {
     ksp(libs.androidx.room.compiler)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.json)
+}
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.dir(rootProject.file("../../test-vectors"))
+        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
 }

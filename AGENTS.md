@@ -16,6 +16,7 @@
 - `README.md`：项目入口和当前实现目标。
 - `docs/product-plan.md`：产品目标、MVP 范围、非目标、路线图、成功标准。
 - `docs/platform-matrix.md`：平台技术栈、最低系统版本、本地存储和安全 API 映射。
+- `docs/rust-core-migration-plan.md`：Rust core 迁移边界、环境、FFI/API、验证和接入计划。
 - `specs/data-model.md`：平台无关的账号和备份数据模型语义。
 - `specs/totp.md`：`RFC 6238` 的 TOTP 行为规范。
 - `specs/hotp.md`：`RFC 4226` 的 HOTP 行为规范和计数器规则。
@@ -73,6 +74,23 @@ Android 持久化规则：
 - Room 表不得新增明文 secret 字段。
 - 扫码只作为输入方式；扫到 `otpauth://` 后必须走 `OtpAuthUriParser`。
 
+## Rust core 基线
+
+- Rust core 位于 `core/rust/`，当前只承载平台无关协议、解析、备份兼容、WebDAV snapshot 和合并判断逻辑。
+- Rust core 不是新的产品契约源，行为仍以 `specs/` 和 `test-vectors/` 为准。
+- Rust core 不负责 Android Keystore、HarmonyOS HUKS、Room、ArkTS 存储、UI、网络请求、扫码、剪贴板或系统解锁。
+- `core/rust/crates/twofa-core/src/bin/twofa_core_cli.rs` 是测试和迁移用 JSON facade CLI，用于 Android JVM differential test；不要把它当作正式客户端运行入口。
+- Android 的 `RustFacadeDifferentialTest` 和 `RustBackupDifferentialTest` 会调用本机 `cargo` 与 Rust CLI 比对当前 Kotlin/Android 实现结果。修改这些测试覆盖的行为时，要同步更新 Rust、Android、spec 和 test vector。
+
+Rust core 验证命令：
+
+```bash
+cd core/rust
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+```
+
 ## 本机 Android 环境
 
 除非用户明确要求，否则保持全局 Java 为 JDK 8：
@@ -121,4 +139,5 @@ sdkmanager --version
 - 产品和平台规划：`docs/`
 - 跨平台技术契约：`specs/`
 - 机器可读兼容性数据：`test-vectors/`
+- 共享 Rust core：`core/rust/`
 - 未来平台源码：`apps/<platform>/`

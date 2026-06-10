@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/twofa-core",
+]
+resolver = "2"
+

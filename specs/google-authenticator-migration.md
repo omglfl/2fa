@@ -7,6 +7,7 @@ otpauth-migration://offline?data={base64_protobuf_payload}
 ```
 
 `data` 是 URL 编码后的 Base64 或 Base64URL 字符串，解码后是 protobuf payload。
+解析时 scheme 按大小写不敏感处理，例如 `OtPaUtH-MiGrAtIoN://` 与 `otpauth-migration://` 等价。
 
 ## Payload
 

@@ -312,7 +312,7 @@ object WebDavSyncBackupCodec {
         VaultGroupUrl(
             id = getString("id"),
             groupId = getString("group_id"),
-            label = getString("label"),
+            label = optString("label").ifBlank { getString("url") },
             url = getString("url"),
             sortIndex = optInt("sort_index", 0),
         )
@@ -342,7 +342,7 @@ object WebDavSyncBackupCodec {
             title = getString("title"),
             username = getString("username"),
             password = getString("password"),
-            notes = optString("notes"),
+            notes = optString("notes").ifBlank { optString("note") },
             sortIndex = optInt("sort_index", 0),
             createdAtEpochSeconds = optInstantEpochSeconds("created_at"),
             updatedAtEpochSeconds = optInstantEpochSeconds("updated_at"),

@@ -27,6 +27,33 @@
           "counter": 7
         }
       ]
+    },
+    {
+      "name": "mixed-case scheme",
+      "uri": "OtPaUtH-MiGrAtIoN://offline?data=CjYKCkhlbGxvId6tvu8SGUV4YW1wbGU6YWxpY2VAZXhhbXBsZS5jb20aB0V4YW1wbGUgASgBMAIKNgoKSGVsbG8h3q2%2B7xIXRXhhbXBsZTpib2JAZXhhbXBsZS5jb20aB0V4YW1wbGUgASgBMAE4Bw",
+      "valid": true,
+      "accounts": [
+        {
+          "issuer": "Example",
+          "account_name": "alice@example.com",
+          "secret_base32": "JBSWY3DPEHPK3PXP",
+          "token_type": "TOTP",
+          "algorithm": "SHA1",
+          "digits": 6,
+          "period_seconds": 30,
+          "counter": 0
+        },
+        {
+          "issuer": "Example",
+          "account_name": "bob@example.com",
+          "secret_base32": "JBSWY3DPEHPK3PXP",
+          "token_type": "HOTP",
+          "algorithm": "SHA1",
+          "digits": 6,
+          "period_seconds": 30,
+          "counter": 7
+        }
+      ]
     }
   ]
 }

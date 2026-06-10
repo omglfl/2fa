@@ -53,6 +53,19 @@
       }
     },
     {
+      "name": "mixed-case scheme",
+      "uri": "OtPaUtH://totp/Example:case@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+      "valid": true,
+      "account": {
+        "issuer": "Example",
+        "account_name": "case@example.com",
+        "token_type": "TOTP",
+        "algorithm": "SHA1",
+        "digits": 6,
+        "period_seconds": 30
+      }
+    },
+    {
       "name": "missing secret",
       "uri": "otpauth://totp/Example:alice@example.com?issuer=Example",
       "valid": false,

@@ -1,0 +1,22 @@
+[package]
+name = "twofa-core"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+
+[dependencies]
+aes-gcm = "0.10.3"
+base64 = "0.22.1"
+hmac = "0.12.1"
+pbkdf2 = "0.12.2"
+percent-encoding = "2.3.2"
+rand = "0.8.5"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha1 = "0.10.6"
+sha2 = "0.10.9"
+thiserror = "2.0.18"
+time = { version = "0.3.44", features = ["formatting", "parsing"] }
+url = "2.5.7"
+uuid = { version = "1.18.1", features = ["v4"] }
+zeroize = "1.8.2"
