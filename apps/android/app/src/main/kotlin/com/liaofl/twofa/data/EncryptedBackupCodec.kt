@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.OtpType
 import com.liaofl.twofa.core.totp.TotpAccount
@@ -24,10 +25,15 @@ object EncryptedBackupCodec {
     ): String {
         validatePassword(password)
 
+        val payloadJson = createPayload(accounts = accounts, appVersion = appVersion)
+        RustOtpCore.encodeEncryptedBackupOrNull(payload = payloadJson, password = password)?.let { backup ->
+            return backup
+        }
+
         val salt = randomBytes(SALT_BYTES)
         val nonce = randomBytes(NONCE_BYTES)
         val key = deriveKey(password = password, salt = salt)
-        val payload = createPayload(accounts = accounts, appVersion = appVersion).toString().toByteArray(Charsets.UTF_8)
+        val payload = payloadJson.toString().toByteArray(Charsets.UTF_8)
         val encrypted = encryptPayload(payload = payload, key = key, nonce = nonce)
 
         return JSONObject()
@@ -56,6 +62,10 @@ object EncryptedBackupCodec {
         validatePassword(password)
 
         try {
+            RustOtpCore.decodeEncryptedPayloadOrNull(documentJson = json, password = password)?.let { payloadJson ->
+                return payloadJson.toAccounts()
+            }
+
             val container = JSONObject(json)
             require(container.getString("format") == FORMAT) { "备份格式不受支持。" }
             require(container.getInt("version") == VERSION) { "备份版本不受支持。" }
@@ -77,14 +87,7 @@ object EncryptedBackupCodec {
                 key = key,
                 nonce = cipherInfo.getString("nonce").fromBase64(),
             )
-            val payloadJson = JSONObject(payload.toString(Charsets.UTF_8))
-            val accounts = payloadJson.getJSONArray("accounts")
-
-            return buildList {
-                for (index in 0 until accounts.length()) {
-                    add(accounts.getJSONObject(index).toAccount())
-                }
-            }
+            return JSONObject(payload.toString(Charsets.UTF_8)).toAccounts()
         } catch (error: JSONException) {
             throw IllegalArgumentException("备份文件不是合法 JSON。", error)
         } catch (error: IllegalArgumentException) {
@@ -142,6 +145,15 @@ object EncryptedBackupCodec {
             createdAtEpochSeconds = optInstantEpochSeconds("created_at"),
             updatedAtEpochSeconds = optInstantEpochSeconds("updated_at"),
         )
+    }
+
+    private fun JSONObject.toAccounts(): List<TotpAccount> {
+        val accounts = getJSONArray("accounts")
+        return buildList {
+            for (index in 0 until accounts.length()) {
+                add(accounts.getJSONObject(index).toAccount())
+            }
+        }
     }
 
     private fun JSONObject.optInstantEpochSeconds(name: String): Long =

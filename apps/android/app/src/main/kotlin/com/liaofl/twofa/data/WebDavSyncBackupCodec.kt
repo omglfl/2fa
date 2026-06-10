@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.OtpAuthUriFormatter
 import com.liaofl.twofa.core.totp.OtpType
@@ -27,15 +28,20 @@ object WebDavSyncBackupCodec {
     ): String {
         validatePassword(password)
 
-        val salt = randomBytes(SALT_BYTES)
-        val nonce = randomBytes(NONCE_BYTES)
-        val key = deriveKey(password = password, salt = salt)
-        val payload = createPayload(
+        val payloadJson = createPayload(
             snapshot = snapshot,
             appVersion = appVersion,
             deviceId = deviceId,
             includeDeletedRecords = includeDeletedRecords,
-        ).toString().toByteArray(Charsets.UTF_8)
+        )
+        RustOtpCore.encodeEncryptedBackupOrNull(payload = payloadJson, password = password)?.let { backup ->
+            return backup
+        }
+
+        val salt = randomBytes(SALT_BYTES)
+        val nonce = randomBytes(NONCE_BYTES)
+        val key = deriveKey(password = password, salt = salt)
+        val payload = payloadJson.toString().toByteArray(Charsets.UTF_8)
         val encrypted = encryptPayload(payload = payload, key = key, nonce = nonce)
 
         return JSONObject()
@@ -64,6 +70,10 @@ object WebDavSyncBackupCodec {
         validatePassword(password)
 
         try {
+            RustOtpCore.decodeEncryptedPayloadOrNull(documentJson = json, password = password)?.let { payload ->
+                return parsePayload(payload)
+            }
+
             val container = JSONObject(json)
             require(container.getString("format") == FORMAT) { "WebDAV 同步备份格式不受支持。" }
             require(container.getInt("version") == VERSION) { "WebDAV 同步备份版本不受支持。" }
@@ -127,8 +137,26 @@ object WebDavSyncBackupCodec {
         }
     }
 
+    internal fun exportSnapshotPayloadJson(
+        snapshot: WebDavSyncSnapshot,
+        appVersion: String,
+        deviceId: String,
+        includeDeletedRecords: Boolean = true,
+    ): JSONObject =
+        createPayload(
+            snapshot = snapshot,
+            appVersion = appVersion,
+            deviceId = deviceId,
+            includeDeletedRecords = includeDeletedRecords,
+        )
+
+    internal fun decodeSnapshotPayloadJson(payload: JSONObject): WebDavSyncSnapshot =
+        parsePayload(payload)
+
     fun exportOtpAuthText(accounts: List<TotpAccount>): String =
-        accounts.joinToString(separator = "\n") { account -> OtpAuthUriFormatter.format(account) } + "\n"
+        accounts.joinToString(separator = "\n") { account ->
+            RustOtpCore.formatOtpAuthUriOrNull(account) ?: OtpAuthUriFormatter.format(account)
+        } + "\n"
 
     private fun createPayload(
         snapshot: WebDavSyncSnapshot,

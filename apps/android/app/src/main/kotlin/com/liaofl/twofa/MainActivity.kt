@@ -644,7 +644,7 @@ private fun TwoFaApp() {
                     onOtpAuthUriScanned = { uri ->
                         scope.launch {
                             try {
-                                val importedAccounts = OtpAuthImportParser.parse(uri)
+                                val importedAccounts = parseOtpImportViaRust(uri)
                                 val targetLoginId = otpScanTargetLoginId
                                 val importedCount = if (targetLoginId == null) {
                                     repository.importAccounts(importedAccounts)
@@ -3822,7 +3822,7 @@ private fun AccountQrDialog(
     onDismiss: () -> Unit,
 ) {
     val otpAuthUri = remember(account.id, account.updatedAtEpochSeconds, account.counter) {
-        OtpAuthUriFormatter.format(account)
+        account.otpAuthUriViaRust()
     }
     val qrBitmap = remember(otpAuthUri) { createQrBitmap(otpAuthUri) }
 
@@ -5446,7 +5446,7 @@ private fun AddAccountDialog(
                     try {
                         onAdd(
                             if (uri.isNotBlank()) {
-                                OtpAuthImportParser.parse(uri)
+                                parseOtpImportViaRust(uri)
                             } else {
                                 listOf(
                                     createManualAccount(
@@ -5593,6 +5593,12 @@ private fun TotpAccount.currentCodeViaRust(unixTimeSeconds: Long): String =
 
 private fun TotpAccount.secondsRemainingViaRust(unixTimeSeconds: Long): Int =
     RustOtpCore.secondsRemainingOrNull(this, unixTimeSeconds) ?: secondsRemaining(unixTimeSeconds)
+
+private fun TotpAccount.otpAuthUriViaRust(): String =
+    RustOtpCore.formatOtpAuthUriOrNull(this) ?: OtpAuthUriFormatter.format(this)
+
+private fun parseOtpImportViaRust(value: String): List<TotpAccount> =
+    RustOtpCore.parseOtpImportOrNull(value) ?: OtpAuthImportParser.parse(value)
 
 private fun copyPassword(context: Context, login: VaultLogin) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

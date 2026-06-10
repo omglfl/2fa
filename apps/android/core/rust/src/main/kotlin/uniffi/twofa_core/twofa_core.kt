@@ -635,7 +635,19 @@ internal object IntegrityCheckingUniffiLib {
         uniffiCheckContractApiVersion(this)
         uniffiCheckApiChecksums(this)
     }
+    external fun uniffi_twofa_core_checksum_func_twofa_build_webdav_conflicts_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_decode_encrypted_backup_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_decode_plaintext_import_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_encode_encrypted_backup_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_format_otpauth_uri_json(
+    ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_generate_otp_json(
+    ): Short
+    external fun uniffi_twofa_core_checksum_func_twofa_merge_webdav_snapshot_json(
     ): Short
     external fun uniffi_twofa_core_checksum_func_twofa_seconds_remaining_json(
     ): Short
@@ -652,7 +664,19 @@ internal object UniffiLib {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "twofa_core"))
         
     }
+    external fun uniffi_twofa_core_fn_func_twofa_build_webdav_conflicts_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`lastSyncJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_decode_encrypted_backup_json(`documentJson`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_decode_plaintext_import_json(`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_encode_encrypted_backup_json(`payloadJson`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_format_otpauth_uri_json(`accountJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_twofa_core_fn_func_twofa_generate_otp_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_twofa_core_fn_func_twofa_merge_webdav_snapshot_json(`localSnapshotJson`: RustBuffer.ByValue,`remoteSnapshotJson`: RustBuffer.ByValue,`decisionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_twofa_core_fn_func_twofa_seconds_remaining_json(`accountJson`: RustBuffer.ByValue,`epochSeconds`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -775,7 +799,25 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if (lib.uniffi_twofa_core_checksum_func_twofa_build_webdav_conflicts_json() != 51048.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_decode_encrypted_backup_json() != 4498.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_decode_plaintext_import_json() != 27157.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_encode_encrypted_backup_json() != 27662.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_format_otpauth_uri_json() != 64908.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_twofa_core_checksum_func_twofa_generate_otp_json() != 48382.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_twofa_core_checksum_func_twofa_merge_webdav_snapshot_json() != 33345.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_twofa_core_checksum_func_twofa_seconds_remaining_json() != 39662.toShort()) {
@@ -952,12 +994,72 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
     }
-} fun `twofaGenerateOtpJson`(`accountJson`: kotlin.String, `epochSeconds`: kotlin.ULong): kotlin.String {
+} fun `twofaBuildWebdavConflictsJson`(`localSnapshotJson`: kotlin.String, `remoteSnapshotJson`: kotlin.String, `lastSyncJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_build_webdav_conflicts_json(
+    
+        FfiConverterString.lower(`localSnapshotJson`),FfiConverterString.lower(`remoteSnapshotJson`),FfiConverterString.lower(`lastSyncJson`),_status)
+}
+    )
+    }
+    
+ fun `twofaDecodeEncryptedBackupJson`(`documentJson`: kotlin.String, `password`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_decode_encrypted_backup_json(
+    
+        FfiConverterString.lower(`documentJson`),FfiConverterString.lower(`password`),_status)
+}
+    )
+    }
+    
+ fun `twofaDecodePlaintextImportJson`(`text`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_decode_plaintext_import_json(
+    
+        FfiConverterString.lower(`text`),_status)
+}
+    )
+    }
+    
+ fun `twofaEncodeEncryptedBackupJson`(`payloadJson`: kotlin.String, `password`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_encode_encrypted_backup_json(
+    
+        FfiConverterString.lower(`payloadJson`),FfiConverterString.lower(`password`),_status)
+}
+    )
+    }
+    
+ fun `twofaFormatOtpauthUriJson`(`accountJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_format_otpauth_uri_json(
+    
+        FfiConverterString.lower(`accountJson`),_status)
+}
+    )
+    }
+    
+ fun `twofaGenerateOtpJson`(`accountJson`: kotlin.String, `epochSeconds`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_twofa_core_fn_func_twofa_generate_otp_json(
     
         FfiConverterString.lower(`accountJson`),FfiConverterULong.lower(`epochSeconds`),_status)
+}
+    )
+    }
+    
+ fun `twofaMergeWebdavSnapshotJson`(`localSnapshotJson`: kotlin.String, `remoteSnapshotJson`: kotlin.String, `decisionsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_twofa_core_fn_func_twofa_merge_webdav_snapshot_json(
+    
+        FfiConverterString.lower(`localSnapshotJson`),FfiConverterString.lower(`remoteSnapshotJson`),FfiConverterString.lower(`decisionsJson`),_status)
 }
     )
     }

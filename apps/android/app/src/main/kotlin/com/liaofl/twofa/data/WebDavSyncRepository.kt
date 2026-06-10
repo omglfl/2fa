@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.TotpAccount
 import java.io.IOException
 import java.time.Instant
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 class WebDavSyncRepository(
@@ -254,7 +256,11 @@ class WebDavSyncRepository(
             endpointUrl = remote.first,
             remoteEtag = remote.third,
             snapshot = snapshot,
-            conflicts = WebDavConflictPlanner.buildConflicts(
+            conflicts = buildConflictsViaRust(
+                localSnapshot = localSnapshot,
+                remoteSnapshot = snapshot,
+                lastSyncedAtEpochSeconds = lastSyncedAtEpochSeconds,
+            ) ?: WebDavConflictPlanner.buildConflicts(
                 localSnapshot = localSnapshot,
                 remoteSnapshot = snapshot,
                 lastSyncedAtEpochSeconds = lastSyncedAtEpochSeconds,
@@ -277,6 +283,26 @@ class WebDavSyncRepository(
         val effectiveChoices = preview.conflicts.associate { conflict ->
             conflict.key to (choices[conflict.key] ?: conflict.defaultChoice)
         }
+        val localSnapshot = buildSnapshot()
+        val lastSyncedAtEpochSeconds = dao.getState()?.lastSuccessAtEpochSeconds
+        mergeSnapshotViaRust(
+            localSnapshot = localSnapshot,
+            remoteSnapshot = preview.snapshot,
+            choices = effectiveChoices,
+            lastSyncedAtEpochSeconds = lastSyncedAtEpochSeconds,
+        )?.let { mergedSnapshot ->
+            val importedOtpCount = totpRepository.importSyncSnapshot(
+                importedAccounts = mergedSnapshot.accounts,
+                remoteTombstones = mergedSnapshot.deletedOtpTombstones,
+            )
+            vaultRepository.importSyncSnapshot(
+                snapshot = mergedSnapshot.vault,
+                enqueueSync = false,
+            )
+            updateStateSuccess(preview.endpointUrl, preview.remoteEtag)
+            return@withContext importedOtpCount + mergedSnapshot.vault.logins.size
+        }
+
         val localSelections = preview.conflicts.filter { conflict ->
             effectiveChoices[conflict.key] == WebDavConflictChoice.LOCAL
         }
@@ -428,6 +454,67 @@ class WebDavSyncRepository(
             vault = vaultRepository.exportSyncSnapshot(),
         )
 
+    private fun buildConflictsViaRust(
+        localSnapshot: WebDavSyncSnapshot,
+        remoteSnapshot: WebDavSyncSnapshot,
+        lastSyncedAtEpochSeconds: Long?,
+    ): List<WebDavConflictItem>? {
+        val localPayload = WebDavSyncBackupCodec.exportSnapshotPayloadJson(
+            snapshot = localSnapshot,
+            appVersion = "android",
+            deviceId = "",
+        )
+        val remotePayload = WebDavSyncBackupCodec.exportSnapshotPayloadJson(
+            snapshot = remoteSnapshot,
+            appVersion = "android",
+            deviceId = "",
+        )
+        val result = RustOtpCore.buildWebDavConflictsJsonOrNull(
+            localSnapshotPayload = localPayload,
+            remoteSnapshotPayload = remotePayload,
+            lastSyncedAtEpochSeconds = lastSyncedAtEpochSeconds,
+        ) ?: return null
+        return result.getJSONArray("conflicts").toConflictItems()
+    }
+
+    private fun mergeSnapshotViaRust(
+        localSnapshot: WebDavSyncSnapshot,
+        remoteSnapshot: WebDavSyncSnapshot,
+        choices: Map<String, WebDavConflictChoice>,
+        lastSyncedAtEpochSeconds: Long?,
+    ): WebDavSyncSnapshot? {
+        val localPayload = WebDavSyncBackupCodec.exportSnapshotPayloadJson(
+            snapshot = localSnapshot,
+            appVersion = "android",
+            deviceId = "",
+        )
+        val remotePayload = WebDavSyncBackupCodec.exportSnapshotPayloadJson(
+            snapshot = remoteSnapshot,
+            appVersion = "android",
+            deviceId = "",
+        )
+        val decisions = JSONObject()
+            .put("last_synced_at_epoch_seconds", lastSyncedAtEpochSeconds ?: JSONObject.NULL)
+            .put(
+                "decisions",
+                JSONArray().apply {
+                    choices.forEach { (key, choice) ->
+                        put(
+                            JSONObject()
+                                .put("key", key)
+                                .put("choice", choice.name),
+                        )
+                    }
+                },
+            )
+        val result = RustOtpCore.mergeWebDavSnapshotJsonOrNull(
+            localSnapshotPayload = localPayload,
+            remoteSnapshotPayload = remotePayload,
+            decisions = decisions,
+        ) ?: return null
+        return WebDavSyncBackupCodec.decodeSnapshotPayloadJson(result.getJSONObject("snapshot"))
+    }
+
     private suspend fun buildLocalBackupSnapshot(): WebDavSyncSnapshot =
         WebDavSyncSnapshot(
             accounts = totpRepository.exportSyncAccounts(),
@@ -562,6 +649,34 @@ class WebDavSyncRepository(
             snapshot.vault.groups.isNotEmpty() ||
             snapshot.vault.urls.isNotEmpty() ||
             snapshot.vault.logins.isNotEmpty()
+
+    private fun JSONArray.toConflictItems(): List<WebDavConflictItem> =
+        buildList {
+            for (index in 0 until length()) {
+                add(getJSONObject(index).toConflictItem())
+            }
+        }
+
+    private fun JSONObject.toConflictItem(): WebDavConflictItem =
+        WebDavConflictItem(
+            key = getString("key"),
+            type = WebDavConflictType.valueOf(getString("type")),
+            localId = getString("local_id"),
+            remoteId = getString("remote_id"),
+            title = getString("title"),
+            localSummary = getString("local_summary"),
+            remoteSummary = getString("remote_summary"),
+            localUpdatedAtEpochSeconds = optNullableLong("local_updated_at_epoch_seconds"),
+            remoteUpdatedAtEpochSeconds = optNullableLong("remote_updated_at_epoch_seconds"),
+            defaultChoice = WebDavConflictChoice.valueOf(getString("default_choice")),
+        )
+
+    private fun JSONObject.optNullableLong(name: String): Long? =
+        if (isNull(name) || !has(name)) {
+            null
+        } else {
+            getLong(name)
+        }
 
     private suspend fun requireActiveConfig(): ActiveWebDavSyncConfig {
         val entity = dao.getConfig() ?: throw IllegalArgumentException("尚未配置 WebDAV 同步。")

@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.OtpAuthImportParser
 import com.liaofl.twofa.core.totp.OtpAuthUriParseException
@@ -46,6 +47,10 @@ object PlaintextBackupCodec {
     }
 
     fun decodePlaintextJson(text: String): List<TotpAccount> {
+        RustOtpCore.decodePlaintextJsonAccountsOrNull(text)?.let { accounts ->
+            return accounts
+        }
+
         val root = parseJsonObject(text)
         val payload = if (root.optString("format") == PLAINTEXT_FORMAT) {
             root.getJSONObject("payload")
@@ -62,6 +67,10 @@ object PlaintextBackupCodec {
     }
 
     fun decodeOtpAuthText(text: String): List<TotpAccount> {
+        RustOtpCore.parseOtpImportOrNull(text)?.let { accounts ->
+            return accounts
+        }
+
         val lines = text.lineSequence()
             .map { line -> line.trim() }
             .filter { line -> line.isNotEmpty() && !line.startsWith("#") }
@@ -76,6 +85,10 @@ object PlaintextBackupCodec {
     }
 
     fun decodeTwoFasJson(text: String): List<TotpAccount> {
+        RustOtpCore.decodeTwoFasAccountsOrNull(text)?.let { accounts ->
+            return accounts
+        }
+
         val services = parseJsonObject(text).getJSONArray("services")
         return buildList {
             for (index in 0 until services.length()) {
