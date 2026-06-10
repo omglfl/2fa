@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
 
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
 [dependencies]
 aes-gcm = "0.10.3"
 base64 = "0.22.1"
@@ -17,6 +20,7 @@ sha1 = "0.10.6"
 sha2 = "0.10.9"
 thiserror = "2.0.18"
 time = { version = "0.3.44", features = ["formatting", "parsing"] }
+uniffi = "0.31.1"
 url = "2.5.7"
 uuid = { version = "1.18.1", features = ["v4"] }
 zeroize = "1.8.2"

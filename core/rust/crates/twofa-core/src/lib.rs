@@ -3,6 +3,7 @@ pub mod backup;
 pub mod base32;
 pub mod error;
 pub mod facade;
+pub mod ffi;
 pub mod google_migration;
 pub mod hotp;
 pub mod import;
@@ -50,3 +51,5 @@ pub use webdav::{
     sync_operation_label, tombstone_cutoff_epoch_seconds, trash_cutoff_epoch_seconds,
     OUTBOX_RETRY_SECONDS, TOMBSTONE_RETENTION_SECONDS, TRASH_RETENTION_SECONDS,
 };
+
+uniffi::setup_scaffolding!();

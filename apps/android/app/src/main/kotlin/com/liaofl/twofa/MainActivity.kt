@@ -130,6 +130,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.OtpAuthImportParser
 import com.liaofl.twofa.core.totp.OtpAuthUriError
@@ -2201,7 +2202,7 @@ private fun VaultLoginCard(
                     }
                     linkedAccounts.firstOrNull()?.let { account ->
                         TextButton(
-                            onClick = { copyCode(context, account, account.currentCode(nowSeconds)) },
+                            onClick = { copyCode(context, account, account.currentCodeViaRust(nowSeconds)) },
                             contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
                             colors = ButtonDefaults.textButtonColors(contentColor = AppGreen),
                             modifier = Modifier.height(30.dp),
@@ -3538,9 +3539,9 @@ private fun AccountCard(
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
-    val code = account.currentCode(nowSeconds)
+    val code = account.currentCodeViaRust(nowSeconds)
     val hasCountdown = account.type == OtpType.TOTP || account.type == OtpType.STEAM
-    val remaining = if (hasCountdown) account.secondsRemaining(nowSeconds) else 0
+    val remaining = if (hasCountdown) account.secondsRemainingViaRust(nowSeconds) else 0
     val progress = if (hasCountdown) {
         remaining.toFloat() / account.periodSeconds.toFloat()
     } else {
@@ -4872,9 +4873,9 @@ private fun LinkedOtpCodePreview(
     account: TotpAccount,
     nowSeconds: Long,
 ) {
-    val code = account.currentCode(nowSeconds)
+    val code = account.currentCodeViaRust(nowSeconds)
     val hasCountdown = account.type == OtpType.TOTP || account.type == OtpType.STEAM
-    val remaining = if (hasCountdown) account.secondsRemaining(nowSeconds) else 0
+    val remaining = if (hasCountdown) account.secondsRemainingViaRust(nowSeconds) else 0
     val progress = if (hasCountdown) {
         remaining.toFloat() / account.periodSeconds.toFloat()
     } else {
@@ -5586,6 +5587,12 @@ private fun copyCode(context: Context, account: TotpAccount, code: String) {
     )
     Toast.makeText(context, "已复制验证码", Toast.LENGTH_SHORT).show()
 }
+
+private fun TotpAccount.currentCodeViaRust(unixTimeSeconds: Long): String =
+    RustOtpCore.currentCodeOrNull(this, unixTimeSeconds) ?: currentCode(unixTimeSeconds)
+
+private fun TotpAccount.secondsRemainingViaRust(unixTimeSeconds: Long): Int =
+    RustOtpCore.secondsRemainingOrNull(this, unixTimeSeconds) ?: secondsRemaining(unixTimeSeconds)
 
 private fun copyPassword(context: Context, login: VaultLogin) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

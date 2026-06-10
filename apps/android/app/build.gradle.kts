@@ -72,6 +72,7 @@ ksp {
 }
 
 dependencies {
+    implementation(project(":core:rust"))
     implementation(project(":core:totp"))
 
     implementation(libs.androidx.activity.compose)

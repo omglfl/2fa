@@ -16,4 +16,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "TwoFaApp"
 include(":app")
+include(":core:rust")
 include(":core:totp")
