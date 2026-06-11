@@ -20,6 +20,7 @@ import {
   buildWebDavConflicts,
   createWebDavManifest,
   decodePlaintextImport,
+  mergeWebDavSnapshot,
   normalizeWebDavRootUrl,
   syncOperationLabel,
 } from '../core/RustSyncCore';
@@ -80,6 +81,16 @@ interface SyncConflictItem {
   localUpdatedAtEpochSeconds: number;
   remoteUpdatedAtEpochSeconds: number;
   choice: string;
+}
+
+interface WebDavMergeDecisionJson {
+  key: string;
+  choice: string;
+}
+
+interface WebDavMergeDecisionsJson {
+  last_synced_at_epoch_seconds: number | null;
+  decisions: WebDavMergeDecisionJson[];
 }
 
 interface DeletedOtpTombstonePayload {
@@ -1879,6 +1890,30 @@ struct Index {
     return JSON.stringify(payload, null, 2);
   }
 
+  private payloadToWebDavSyncText(payload: HarmonyBackupPayload): string {
+    const value: WebDavSyncPayloadJson = {
+      schema_version: 1,
+      device_id: payload.deviceId,
+      accounts: payload.accounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
+      deleted_otp_tombstones: payload.deletedOtpTombstones.map((tombstone: DeletedOtpTombstonePayload): WebDavOtpTombstoneJson => {
+        return this.otpTombstoneToWebDavJson(tombstone);
+      }),
+      vault: {
+        groups: payload.vaultGroups.map((group: VaultGroup): WebDavGroupJson => this.groupToWebDavJson(group)),
+        urls: payload.vaultUrls.map((url: VaultGroupUrl): WebDavGroupUrlJson => this.groupUrlToWebDavJson(url)),
+        logins: payload.vaultLogins.map((login: VaultLogin): WebDavLoginJson => this.loginToWebDavJson(login)),
+        deleted_vault_tombstones: payload.deletedVaultTombstones.map((tombstone: DeletedVaultTombstonePayload): WebDavVaultTombstoneJson => {
+          return this.vaultTombstoneToWebDavJson(tombstone);
+        }),
+      },
+      exported_by: {
+        platform: 'harmony',
+        app_version: '0.1.0',
+      },
+    };
+    return JSON.stringify(value);
+  }
+
   private createWebDavPlaintextBackupText(): string {
     const payload = JSON.parse(this.createWebDavSyncPayload(false, '')) as WebDavSyncPayloadJson;
     const document: WebDavPlaintextDocumentJson = {
@@ -2468,29 +2503,9 @@ struct Index {
 
   private buildSyncConflicts(payload: HarmonyBackupPayload): SyncConflictItem[] {
     try {
-      const remotePayload: WebDavSyncPayloadJson = {
-        schema_version: 1,
-        device_id: payload.deviceId,
-        accounts: payload.accounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
-        deleted_otp_tombstones: payload.deletedOtpTombstones.map((tombstone: DeletedOtpTombstonePayload): WebDavOtpTombstoneJson => {
-          return this.otpTombstoneToWebDavJson(tombstone);
-        }),
-        vault: {
-          groups: payload.vaultGroups.map((group: VaultGroup): WebDavGroupJson => this.groupToWebDavJson(group)),
-          urls: payload.vaultUrls.map((url: VaultGroupUrl): WebDavGroupUrlJson => this.groupUrlToWebDavJson(url)),
-          logins: payload.vaultLogins.map((login: VaultLogin): WebDavLoginJson => this.loginToWebDavJson(login)),
-          deleted_vault_tombstones: payload.deletedVaultTombstones.map((tombstone: DeletedVaultTombstonePayload): WebDavVaultTombstoneJson => {
-            return this.vaultTombstoneToWebDavJson(tombstone);
-          }),
-        },
-        exported_by: {
-          platform: 'harmony',
-          app_version: '0.1.0',
-        },
-      };
       const rustConflicts = buildWebDavConflicts(
         this.createWebDavSyncPayload(true, this.ensureWebDavDeviceId()),
-        JSON.stringify(remotePayload),
+        this.payloadToWebDavSyncText(payload),
         this.webDavConfig.lastSuccessAtEpochSeconds,
       );
       return rustConflicts.map((item: Object): SyncConflictItem => {
@@ -2591,6 +2606,25 @@ struct Index {
   }
 
   private applyRemotePayload(payload: HarmonyBackupPayload, conflicts: SyncConflictItem[]): void {
+    try {
+      const decisions: WebDavMergeDecisionsJson = {
+        last_synced_at_epoch_seconds: this.webDavConfig.lastSuccessAtEpochSeconds > 0 ? this.webDavConfig.lastSuccessAtEpochSeconds : null,
+        decisions: conflicts.map((item: SyncConflictItem): WebDavMergeDecisionJson => {
+          return {
+            key: item.key,
+            choice: item.choice,
+          };
+        }),
+      };
+      const merged = mergeWebDavSnapshot(
+        this.createWebDavSyncPayload(true, this.ensureWebDavDeviceId()),
+        this.payloadToWebDavSyncText(payload),
+        JSON.stringify(decisions),
+      );
+      payload = this.parseWebDavPayload(merged['snapshot'] as Record<string, Object>);
+      conflicts = [];
+    } catch (_error) {
+    }
     const remoteAccounts = this.filterAccountsByLocalTombstones(payload.accounts);
     const remoteGroups = this.filterGroupsByLocalTombstones(payload.vaultGroups);
     const remoteGroupIds = remoteGroups.map((group: VaultGroup): string => group.id);
