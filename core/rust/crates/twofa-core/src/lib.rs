@@ -1,6 +1,7 @@
 pub mod account;
 pub mod backup;
 pub mod base32;
+pub mod c_api;
 pub mod error;
 pub mod facade;
 pub mod ffi;

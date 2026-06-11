@@ -16,11 +16,14 @@ apps/android/*.jks
 apps/android/**/build/
 
 apps/harmony/.hvigor/
+apps/harmony/.clang-tidy
+apps/harmony/.clangd
 apps/harmony/build/
 apps/harmony/local.properties
 apps/harmony/node_modules/
 apps/harmony/oh_modules/
 apps/harmony/entry/build/
+apps/harmony/entry/.cxx/
 apps/harmony/entry/.preview/
 apps/harmony/entry/oh_modules/
 
