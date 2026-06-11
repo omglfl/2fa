@@ -16,6 +16,13 @@ import {
   secondsRemaining,
 } from '../core/OtpCore';
 import { parseGoogleAuthenticatorMigrationUri } from '../core/GoogleAuthenticatorMigrationParser';
+import {
+  buildWebDavConflicts,
+  createWebDavManifest,
+  decodePlaintextImport,
+  normalizeWebDavRootUrl,
+  syncOperationLabel,
+} from '../core/RustSyncCore';
 import { defaultAppData, OtpStore } from '../data/OtpStore';
 import { WebDavSyncCrypto } from '../data/WebDavSyncCrypto';
 import { WebDavPlaintextBackupFolder, WebDavPullResult, WebDavSyncResult, WebDavSyncService } from '../data/WebDavSyncService';
@@ -1906,6 +1913,16 @@ struct Index {
   }
 
   private createWebDavManifest(accountCount: number, vaultLoginCount: number): string {
+    try {
+      return createWebDavManifest(
+        this.ensureWebDavDeviceId(),
+        '0.1.0',
+        accountCount,
+        vaultLoginCount,
+        this.now(),
+      );
+    } catch (_error) {
+    }
     const manifest: WebDavManifestJson = {
       schemaVersion: 1,
       app: '2FA App',
@@ -1948,6 +1965,17 @@ struct Index {
     const trimmed = text.trim();
     if (trimmed.length === 0) {
       throw new Error('导入内容为空。');
+    }
+    try {
+      const decoded = decodePlaintextImport(trimmed);
+      const accounts = decoded['accounts'] as Object[];
+      if (accounts !== undefined) {
+        return accounts.map((item: Object): OtpDisplayAccount => {
+          return this.accountFromJson(item as Record<string, Object>);
+        });
+      }
+    } catch (_error) {
+      // 兼容早期 Harmony 本地 JSON 格式，Rust core 不识别时继续走旧解析路径。
     }
     if (this.isOtpImportText(trimmed)) {
       return this.parseOtpImportLines(trimmed);
@@ -2439,6 +2467,47 @@ struct Index {
   }
 
   private buildSyncConflicts(payload: HarmonyBackupPayload): SyncConflictItem[] {
+    try {
+      const remotePayload: WebDavSyncPayloadJson = {
+        schema_version: 1,
+        device_id: payload.deviceId,
+        accounts: payload.accounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
+        deleted_otp_tombstones: payload.deletedOtpTombstones.map((tombstone: DeletedOtpTombstonePayload): WebDavOtpTombstoneJson => {
+          return this.otpTombstoneToWebDavJson(tombstone);
+        }),
+        vault: {
+          groups: payload.vaultGroups.map((group: VaultGroup): WebDavGroupJson => this.groupToWebDavJson(group)),
+          urls: payload.vaultUrls.map((url: VaultGroupUrl): WebDavGroupUrlJson => this.groupUrlToWebDavJson(url)),
+          logins: payload.vaultLogins.map((login: VaultLogin): WebDavLoginJson => this.loginToWebDavJson(login)),
+          deleted_vault_tombstones: payload.deletedVaultTombstones.map((tombstone: DeletedVaultTombstonePayload): WebDavVaultTombstoneJson => {
+            return this.vaultTombstoneToWebDavJson(tombstone);
+          }),
+        },
+        exported_by: {
+          platform: 'harmony',
+          app_version: '0.1.0',
+        },
+      };
+      const rustConflicts = buildWebDavConflicts(
+        this.createWebDavSyncPayload(true, this.ensureWebDavDeviceId()),
+        JSON.stringify(remotePayload),
+        this.webDavConfig.lastSuccessAtEpochSeconds,
+      );
+      return rustConflicts.map((item: Object): SyncConflictItem => {
+        const value = item as Record<string, Object>;
+        return {
+          key: `${value['key'] ?? ''}`,
+          entityType: `${value['type'] ?? ''}`,
+          title: `${value['title'] ?? ''}`,
+          localSummary: `${value['local_summary'] ?? ''}`,
+          remoteSummary: `${value['remote_summary'] ?? ''}`,
+          localUpdatedAtEpochSeconds: Number.parseInt(`${value['local_updated_at_epoch_seconds'] ?? 0}`, 10),
+          remoteUpdatedAtEpochSeconds: Number.parseInt(`${value['remote_updated_at_epoch_seconds'] ?? 0}`, 10),
+          choice: `${value['default_choice'] ?? 'REMOTE'}`,
+        };
+      });
+    } catch (_error) {
+    }
     let conflicts: SyncConflictItem[] = [];
     const lastSyncedAt = this.webDavConfig.lastSuccessAtEpochSeconds;
     payload.accounts.forEach((remote: OtpDisplayAccount) => {
@@ -2972,10 +3041,16 @@ struct Index {
 
   private enqueueSync(operation: string, label: string, entityType: string, entityId: string): void {
     const now = this.now();
+    let operationLabel = label;
+    try {
+      const rustLabel = syncOperationLabel(operation);
+      operationLabel = rustLabel === operation ? label : rustLabel;
+    } catch (_error) {
+    }
     this.syncOutbox = this.syncOutbox.concat([{
       id: this.newId('sync'),
       operation,
-      operationLabel: label,
+      operationLabel,
       entityType,
       entityId,
       status: 'PENDING',
@@ -3031,26 +3106,11 @@ struct Index {
     if (trimmed.length === 0) {
       return '';
     }
-    const withoutFragment = trimmed.split('#')[0].split('?')[0];
-    const schemeEnd = withoutFragment.indexOf('://');
-    if (schemeEnd < 0) {
-      throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头。');
+    try {
+      return normalizeWebDavRootUrl(trimmed);
+    } catch (_error) {
+      throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头，并包含主机名。');
     }
-    const scheme = withoutFragment.substring(0, schemeEnd).toLowerCase();
-    if (scheme !== 'http' && scheme !== 'https') {
-      throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头。');
-    }
-    const afterScheme = withoutFragment.substring(schemeEnd + 3);
-    const pathStart = afterScheme.indexOf('/');
-    const authority = pathStart < 0 ? afterScheme : afterScheme.substring(0, pathStart);
-    if (authority.length === 0) {
-      throw new Error('WebDAV 地址缺少主机名。');
-    }
-    const rawPath = pathStart < 0 ? '/' : afterScheme.substring(pathStart);
-    const trimmedPath = rawPath.replace(/\/+$/g, '');
-    const lastSegment = trimmedPath.substring(trimmedPath.lastIndexOf('/') + 1);
-    const rootPath = lastSegment === '2fa' ? `${trimmedPath}/` : `${trimmedPath.length === 0 ? '' : trimmedPath}/2fa/`;
-    return `${scheme}://${authority}${rootPath.startsWith('/') ? rootPath : `/${rootPath}`}`;
   }
 
   private ensureWebDavDeviceId(): string {
