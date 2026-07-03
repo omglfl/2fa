@@ -1,6 +1,25 @@
 import twofaRust from './TwoFaRustNative';
 import { rustOkValue } from './OtpCore';
 
+export interface WebDavPolicy {
+  outboxRetrySeconds: number;
+  trashRetentionSeconds: number;
+  tombstoneRetentionSeconds: number;
+}
+
+export interface WebDavCutoffs {
+  trashCutoffEpochSeconds: number;
+  tombstoneCutoffEpochSeconds: number;
+}
+
+export interface OtpImportPlan {
+  status: string;
+  accountsToUpsert: Object[];
+  importedAccounts: Object[];
+  importedCount: number;
+  duplicateCount: number;
+}
+
 export function decodePlaintextImport(text: string): Record<string, Object> {
   return rustOkValue(twofaRust.decodePlaintextImport(text));
 }
@@ -71,18 +90,43 @@ export function syncOperationLabel(operation: string): string {
   return label;
 }
 
+export function webDavPolicy(): WebDavPolicy {
+  const value = rustOkValue(twofaRust.webDavPolicy());
+  return {
+    outboxRetrySeconds: Number.parseInt(`${value['outbox_retry_seconds'] ?? 604800}`, 10),
+    trashRetentionSeconds: Number.parseInt(`${value['trash_retention_seconds'] ?? 2592000}`, 10),
+    tombstoneRetentionSeconds: Number.parseInt(`${value['tombstone_retention_seconds'] ?? 7776000}`, 10),
+  };
+}
+
+export function webDavCutoffs(nowEpochSeconds: number): WebDavCutoffs {
+  const now = Math.floor(nowEpochSeconds);
+  const value = rustOkValue(twofaRust.webDavCutoffs(now));
+  return {
+    trashCutoffEpochSeconds: Number.parseInt(`${value['trash_cutoff_epoch_seconds'] ?? now - 2592000}`, 10),
+    tombstoneCutoffEpochSeconds: Number.parseInt(`${value['tombstone_cutoff_epoch_seconds'] ?? now - 7776000}`, 10),
+  };
+}
+
 export function planOtpImport(
   existingAccountsJson: string,
   importedAccountsJson: string,
   overwriteExisting: boolean,
   preserveImportedState: boolean,
   nowEpochSeconds: number,
-): Record<string, Object> {
-  return rustOkValue(twofaRust.planOtpImport(
+): OtpImportPlan {
+  const value = rustOkValue(twofaRust.planOtpImport(
     existingAccountsJson,
     importedAccountsJson,
     overwriteExisting,
     preserveImportedState,
     Math.floor(nowEpochSeconds),
   ));
+  return {
+    status: `${value['status'] ?? ''}`,
+    accountsToUpsert: (value['accounts_to_upsert'] ?? []) as Object[],
+    importedAccounts: (value['imported_accounts'] ?? []) as Object[],
+    importedCount: Number.parseInt(`${value['imported_count'] ?? 0}`, 10),
+    duplicateCount: Number.parseInt(`${value['duplicate_count'] ?? 0}`, 10),
+  };
 }

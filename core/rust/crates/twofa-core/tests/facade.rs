@@ -5,7 +5,7 @@ use twofa_core::{
     twofa_format_otpauth_uri, twofa_generate_otp, twofa_merge_webdav_snapshot,
     twofa_normalize_webdav_root_url, twofa_parse_google_migration, twofa_parse_otpauth_uri,
     twofa_plan_otp_import, twofa_seconds_remaining, twofa_sync_operation_label_json,
-    twofa_webdav_policy,
+    twofa_webdav_cutoffs, twofa_webdav_policy,
 };
 
 #[test]
@@ -153,6 +153,16 @@ fn facade_exposes_webdav_utilities() {
 
     let policy = parse_result(twofa_webdav_policy());
     assert_eq!(policy["value"]["outbox_retry_seconds"], 7 * 24 * 60 * 60);
+
+    let cutoffs = parse_result(twofa_webdav_cutoffs(10_000_000));
+    assert_eq!(
+        cutoffs["value"]["trash_cutoff_epoch_seconds"],
+        10_000_000 - 30 * 24 * 60 * 60
+    );
+    assert_eq!(
+        cutoffs["value"]["tombstone_cutoff_epoch_seconds"],
+        10_000_000 - 90 * 24 * 60 * 60
+    );
 
     let label = parse_result(twofa_sync_operation_label_json("OTP_REORDER"));
     assert_eq!(label["value"]["label"], "调整 2FA 顺序");

@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { appendWebDavPath, normalizeWebDavRootUrl } from '../core/RustSyncCore';
 import { WebDavConfig } from '../model/OtpModels';
 import { WebDavSyncCrypto } from './WebDavSyncCrypto';
 
@@ -45,13 +46,13 @@ export class WebDavSyncService {
       try {
         await WebDavSyncService.ensureCollection(endpoint, config);
         const backupResponse = await WebDavSyncService.putText(
-          `${endpoint}${ENCRYPTED_BACKUP_FILE}`,
+          appendWebDavPath(endpoint, ENCRYPTED_BACKUP_FILE),
           encryptedBackupText,
           config,
           'application/json; charset=utf-8',
         );
         await WebDavSyncService.putText(
-          `${endpoint}${MANIFEST_FILE}`,
+          appendWebDavPath(endpoint, MANIFEST_FILE),
           manifestText,
           config,
           'application/json; charset=utf-8',
@@ -73,7 +74,6 @@ export class WebDavSyncService {
     otpAuthText: string,
     otpAccountsJson: string,
     backupText: string,
-    manifestText: string,
     folderName: string,
   ): Promise<WebDavSyncResult> {
     const endpoint = normalizeEndpoint(config.internalUrl);
@@ -81,29 +81,23 @@ export class WebDavSyncService {
       throw new Error('请先配置 WebDAV 内网地址。');
     }
     await WebDavSyncService.ensureCollection(endpoint, config);
-    const backupEndpoint = `${endpoint}${folderName}/`;
+    const backupEndpoint = appendWebDavPath(endpoint, `${folderName.replace(/\/+$/g, '')}/`);
     await WebDavSyncService.ensureCollection(backupEndpoint, config);
     await WebDavSyncService.putText(
-      `${backupEndpoint}${OTP_AUTH_BACKUP_FILE}`,
+      appendWebDavPath(backupEndpoint, OTP_AUTH_BACKUP_FILE),
       otpAuthText,
       config,
       'text/plain; charset=utf-8',
     );
     await WebDavSyncService.putText(
-      `${backupEndpoint}${OTP_ACCOUNTS_BACKUP_FILE}`,
+      appendWebDavPath(backupEndpoint, OTP_ACCOUNTS_BACKUP_FILE),
       otpAccountsJson,
       config,
       'application/json; charset=utf-8',
     );
     const backupResponse = await WebDavSyncService.putText(
-      `${backupEndpoint}${PLAINTEXT_BACKUP_FILE}`,
+      appendWebDavPath(backupEndpoint, PLAINTEXT_BACKUP_FILE),
       backupText,
-      config,
-      'application/json; charset=utf-8',
-    );
-    await WebDavSyncService.putText(
-      `${backupEndpoint}${MANIFEST_FILE}`,
-      manifestText,
       config,
       'application/json; charset=utf-8',
     );
@@ -148,7 +142,7 @@ export class WebDavSyncService {
       throw new Error('只能恢复当前内网 WebDAV 地址下的备份目录。');
     }
     reportStep(`步骤1 指令：读取明文备份目录 ${folder.name}。提示：开始。`);
-    const backupUrl = `${folder.url}${PLAINTEXT_BACKUP_FILE}`;
+    const backupUrl = appendWebDavPath(folder.url, PLAINTEXT_BACKUP_FILE);
     try {
       reportStep(`步骤2 指令：GET ${backupUrl}。提示：等待服务器响应。`);
       const response = await WebDavSyncService.getText(backupUrl, config);
@@ -164,7 +158,7 @@ export class WebDavSyncService {
       if (!message.includes('HTTP 404')) {
         throw new Error(message);
       }
-      const legacyUrl = `${folder.url}${LEGACY_PLAINTEXT_BACKUP_FILE}`;
+      const legacyUrl = appendWebDavPath(folder.url, LEGACY_PLAINTEXT_BACKUP_FILE);
       reportStep(`步骤2 提示：未找到 ${PLAINTEXT_BACKUP_FILE}，尝试旧文件 ${LEGACY_PLAINTEXT_BACKUP_FILE}。`);
       const response = await WebDavSyncService.getText(legacyUrl, config);
       const backupText = `${response.result}`;
@@ -187,9 +181,10 @@ export class WebDavSyncService {
       let currentStep = `步骤2 指令：连接第 ${index + 1} 个地址 ${endpoint}。提示：准备请求。`;
       reportStep(currentStep);
       try {
-        currentStep = `步骤3 指令：GET ${endpoint}${ENCRYPTED_BACKUP_FILE}。提示：等待服务器响应。`;
+        const backupUrl = appendWebDavPath(endpoint, ENCRYPTED_BACKUP_FILE);
+        currentStep = `步骤3 指令：GET ${backupUrl}。提示：等待服务器响应。`;
         reportStep(currentStep);
-        const encryptedResponse = await WebDavSyncService.getText(`${endpoint}${ENCRYPTED_BACKUP_FILE}`, config);
+        const encryptedResponse = await WebDavSyncService.getText(backupUrl, config);
         const encryptedBackupText = `${encryptedResponse.result}`;
         reportStep(`步骤3 提示：HTTP ${encryptedResponse.responseCode}，已下载 ${encryptedBackupText.length} 字符。`);
         currentStep = '步骤4 指令：解密 backup.enc.json。提示：开始 AES-GCM 解密。';
@@ -356,6 +351,11 @@ function normalizeEndpoint(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length === 0) {
     return '';
+  }
+  try {
+    return normalizeWebDavRootUrl(trimmed);
+  } catch (_error) {
+    // 兜底保留旧规范化逻辑，避免 Rust native 初始化异常时影响基础 WebDAV 配置。
   }
   const withoutFragment = trimmed.split('#')[0].split('?')[0];
   const schemeEnd = withoutFragment.indexOf('://');

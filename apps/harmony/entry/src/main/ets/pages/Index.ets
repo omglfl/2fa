@@ -22,7 +22,12 @@ import {
   decodePlaintextImport,
   mergeWebDavSnapshot,
   normalizeWebDavRootUrl,
+  OtpImportPlan,
+  planOtpImport,
   syncOperationLabel,
+  WebDavCutoffs,
+  webDavCutoffs,
+  webDavPolicy,
 } from '../core/RustSyncCore';
 import { defaultAppData, OtpStore } from '../data/OtpStore';
 import { WebDavSyncCrypto } from '../data/WebDavSyncCrypto';
@@ -219,6 +224,10 @@ interface OtpAccountsPlaintextDocumentJson {
   payload: OtpAccountsPlaintextPayloadJson;
 }
 
+interface RustOtpAccountsDocumentJson {
+  accounts: WebDavAccountJson[];
+}
+
 interface WebDavDiagnosticLine {
   id: string;
   text: string;
@@ -247,6 +256,8 @@ struct Index {
   @State private editingAccountId: string = '';
   @State private activeAccountMenuId: string = '';
   @State private pendingDuplicateId: string = '';
+  @State private pendingDuplicateImportAccounts: OtpDisplayAccount[] = [];
+  @State private pendingDuplicateImportCount: number = 0;
   @State private pendingDeleteAccountId: string = '';
   @State private showQrAccountId: string = '';
   @State private formIssuer: string = '';
@@ -350,6 +361,7 @@ struct Index {
   }
 
   private saveAll(): void {
+    this.applyRetentionPolicy();
     const data: HarmonyAppData = {
       otpAccounts: this.accounts,
       vaultGroups: this.vaultGroups,
@@ -364,6 +376,52 @@ struct Index {
     OtpStore.saveAppData(getContext(this), data).catch(() => {
       this.toast('保存本地数据失败。');
     });
+  }
+
+  private applyRetentionPolicy(): void {
+    const cutoffs = this.currentWebDavCutoffs();
+    this.deletedOtpTombstones = this.currentOtpTombstones().filter((tombstone: DeletedOtpTombstonePayload): boolean => {
+      return tombstone.deletedAtEpochSeconds >= cutoffs.tombstoneCutoffEpochSeconds;
+    });
+    this.deletedVaultTombstones = this.currentVaultTombstones().filter((tombstone: DeletedVaultTombstonePayload): boolean => {
+      return tombstone.deletedAtEpochSeconds >= cutoffs.tombstoneCutoffEpochSeconds;
+    });
+    this.accounts = this.sortAccounts(this.accounts.filter((account: OtpDisplayAccount): boolean => {
+      return account.deletedAtEpochSeconds === 0 || account.deletedAtEpochSeconds >= cutoffs.trashCutoffEpochSeconds;
+    }));
+    this.vaultGroups = this.sortGroups(this.vaultGroups.filter((group: VaultGroup): boolean => {
+      return group.deletedAtEpochSeconds === 0 || group.deletedAtEpochSeconds >= cutoffs.trashCutoffEpochSeconds;
+    }));
+    const groupIds = this.vaultGroups.map((group: VaultGroup): string => group.id);
+    this.vaultLogins = this.sortLogins(this.vaultLogins.filter((login: VaultLogin): boolean => {
+      const groupExists = groupIds.indexOf(login.groupId) >= 0;
+      const retained = login.deletedAtEpochSeconds === 0 || login.deletedAtEpochSeconds >= cutoffs.trashCutoffEpochSeconds;
+      return groupExists && retained;
+    }));
+    this.vaultUrls = this.sortUrls(this.vaultUrls.filter((url: VaultGroupUrl): boolean => groupIds.indexOf(url.groupId) >= 0));
+    if (this.selectedVaultGroupId.length > 0 && groupIds.indexOf(this.selectedVaultGroupId) < 0) {
+      this.selectedVaultGroupId = '';
+    }
+  }
+
+  private currentWebDavCutoffs(): WebDavCutoffs {
+    const now = this.now();
+    try {
+      return webDavCutoffs(now);
+    } catch (_error) {
+      return {
+        trashCutoffEpochSeconds: now - 30 * 24 * 60 * 60,
+        tombstoneCutoffEpochSeconds: now - 90 * 24 * 60 * 60,
+      };
+    }
+  }
+
+  private webDavOutboxRetrySeconds(): number {
+    try {
+      return webDavPolicy().outboxRetrySeconds;
+    } catch (_error) {
+      return 7 * 24 * 60 * 60;
+    }
   }
 
   private saveAccounts(nextAccounts: OtpDisplayAccount[]): void {
@@ -679,39 +737,74 @@ struct Index {
     try {
       const accounts = this.parseImportText(text);
       if (accounts.length === 0) {
-      this.toast('没有可导入的账号。');
+        this.toast('没有可导入的账号。');
         return;
       }
-      let nextAccounts = this.accounts.slice();
-      accounts.forEach((account: OtpDisplayAccount) => {
-        const duplicate = nextAccounts.find((item: OtpDisplayAccount): boolean => {
-          return item.secretBase32 === account.secretBase32 && item.deletedAtEpochSeconds === 0;
+      const plan = this.createOtpImportPlan(accounts, false);
+      if (plan.status === 'DUPLICATE_SECRET') {
+        const plannedAccounts = plan.importedAccounts.map((item: Object): OtpDisplayAccount => {
+          return this.accountFromJson(item as Record<string, Object>);
         });
-        if (duplicate === undefined) {
-          nextAccounts = nextAccounts.concat([account]);
-        } else {
-          nextAccounts = nextAccounts.map((item: OtpDisplayAccount): OtpDisplayAccount => {
-            if (item.id !== duplicate.id) {
-              return item;
-            }
-            return this.copyAccount(item, {
-              issuer: account.issuer,
-              accountName: account.accountName,
-              type: account.type,
-              algorithm: account.algorithm,
-              digits: account.digits,
-              counter: account.counter,
-              periodSeconds: account.periodSeconds,
-              updatedAtEpochSeconds: this.now(),
-            });
-          });
-        }
-      });
-      this.saveAccounts(nextAccounts);
-      this.toast(`已导入 ${accounts.length} 个账号。`);
+        this.pendingDuplicateImportAccounts = plannedAccounts.length > 0 ? plannedAccounts : accounts;
+        this.pendingDuplicateImportCount = plan.duplicateCount;
+        return;
+      }
+      this.applyOtpImportPlan(plan);
     } catch (error) {
       this.toast((error as Error).message);
     }
+  }
+
+  private createOtpImportPlan(accounts: OtpDisplayAccount[], overwriteExisting: boolean): OtpImportPlan {
+    return planOtpImport(
+      this.otpAccountsDocumentForRust(this.accounts),
+      this.otpAccountsDocumentForRust(accounts),
+      overwriteExisting,
+      false,
+      this.now(),
+    );
+  }
+
+  private otpAccountsDocumentForRust(accounts: OtpDisplayAccount[]): string {
+    const document: RustOtpAccountsDocumentJson = {
+      accounts: accounts.map((account: OtpDisplayAccount): WebDavAccountJson => this.accountToWebDavJson(account)),
+    };
+    return JSON.stringify(document);
+  }
+
+  private applyOtpImportPlan(plan: OtpImportPlan): void {
+    const accountsToUpsert = plan.accountsToUpsert.map((item: Object): OtpDisplayAccount => {
+      return this.accountFromJson(item as Record<string, Object>);
+    });
+    if (accountsToUpsert.length === 0) {
+      this.toast('没有可导入的账号。');
+      return;
+    }
+    let nextAccounts = this.accounts.slice();
+    accountsToUpsert.forEach((account: OtpDisplayAccount) => {
+      const existing = nextAccounts.find((item: OtpDisplayAccount): boolean => item.id === account.id);
+      nextAccounts = existing === undefined ?
+        nextAccounts.concat([account]) :
+        nextAccounts.map((item: OtpDisplayAccount): OtpDisplayAccount => item.id === account.id ? account : item);
+    });
+    this.saveAccounts(nextAccounts);
+    this.toast(`已导入 ${plan.importedCount} 个账号。`);
+  }
+
+  private confirmDuplicateImport(): void {
+    const accounts = this.pendingDuplicateImportAccounts.slice();
+    this.pendingDuplicateImportAccounts = [];
+    this.pendingDuplicateImportCount = 0;
+    try {
+      this.applyOtpImportPlan(this.createOtpImportPlan(accounts, true));
+    } catch (error) {
+      this.toast((error as Error).message);
+    }
+  }
+
+  private cancelDuplicateImport(): void {
+    this.pendingDuplicateImportAccounts = [];
+    this.pendingDuplicateImportCount = 0;
   }
 
   private startCameraScan(): void {
@@ -1530,6 +1623,15 @@ struct Index {
       };
     }
     if (`${root['format'] ?? ''}` === 'com.liaofl.2fa.webdav-sync.plaintext') {
+      try {
+        const decoded = decodePlaintextImport(trimmed);
+        const snapshot = decoded['snapshot'] as Record<string, Object>;
+        if (snapshot !== undefined) {
+          return this.parseWebDavPayload(snapshot);
+        }
+      } catch (_error) {
+        // Rust core 不可用或旧格式不完整时，继续尝试直接解析 payload。
+      }
       return this.parseWebDavPayload(root['payload'] as Record<string, Object>);
     }
     return this.parseWebDavPayload(root);
@@ -1727,15 +1829,12 @@ struct Index {
       return;
     }
     this.isWebDavSyncing = true;
-    const activeAccountCount = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0).length;
-    const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
     const folderName = this.createInternalPlaintextBackupFolderName();
     WebDavSyncService.pushInternalPlaintextBackup(
       this.webDavConfig,
       this.createOtpAuthBackupText(),
       this.createOtpAccountsBackupJson(),
       this.createWebDavPlaintextBackupText(),
-      this.createWebDavPlaintextManifest(activeAccountCount, activeLoginCount),
       folderName,
     ).then((result: WebDavSyncResult) => {
       this.webDavConfig = {
@@ -1965,20 +2064,6 @@ struct Index {
       deviceId: this.ensureWebDavDeviceId(),
       appVersion: '0.1.0',
       backupFile: 'backup.enc.json',
-      accountCount,
-      vaultLoginCount,
-    };
-    return JSON.stringify(manifest, null, 2);
-  }
-
-  private createWebDavPlaintextManifest(accountCount: number, vaultLoginCount: number): string {
-    const manifest: WebDavManifestJson = {
-      schemaVersion: 1,
-      app: '2FA App',
-      updatedAt: new Date().toISOString(),
-      deviceId: this.ensureWebDavDeviceId(),
-      appVersion: '0.1.0',
-      backupFile: 'twofa-plaintext.json',
       accountCount,
       vaultLoginCount,
     };
@@ -3101,6 +3186,7 @@ struct Index {
 
   private markSyncFailure(message: string): void {
     const now = this.now();
+    const retrySeconds = this.webDavOutboxRetrySeconds();
     this.syncOutbox = this.syncOutbox.map((item: SyncOutboxItem): SyncOutboxItem => {
       if (item.status !== 'PENDING') {
         return item;
@@ -3111,7 +3197,7 @@ struct Index {
         operationLabel: item.operationLabel,
         entityType: item.entityType,
         entityId: item.entityId,
-        status: now - item.createdAtEpochSeconds > 7 * 24 * 60 * 60 ? 'EXPIRED' : 'PENDING',
+        status: now - item.createdAtEpochSeconds > retrySeconds ? 'EXPIRED' : 'PENDING',
         createdAtEpochSeconds: item.createdAtEpochSeconds,
         updatedAtEpochSeconds: now,
         attempts: item.attempts + 1,
@@ -4579,6 +4665,17 @@ struct Index {
   }
 
   @Builder
+  private DuplicateImportOverlay() {
+    this.ConfirmOverlay(
+      '此密钥已存在，是否覆盖',
+      `导入内容中有 ${this.pendingDuplicateImportCount} 个密钥已存在。覆盖会更新已有验证码账号的信息。`,
+      '覆盖导入',
+      () => this.confirmDuplicateImport(),
+      () => this.cancelDuplicateImport(),
+    )
+  }
+
+  @Builder
   private DeleteAccountOverlay() {
     ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === this.pendingDeleteAccountId), (account: OtpDisplayAccount) => {
       this.ConfirmOverlay(
@@ -5639,7 +5736,7 @@ struct Index {
     }
     if (this.showAccountForm || this.showGroupForm || this.showUrlForm || this.showLoginForm ||
       this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showWebDavRestoreDialog || this.showConflictDialog ||
-      this.showQrAccountId.length > 0 || this.pendingDuplicateId.length > 0 ||
+      this.showQrAccountId.length > 0 || this.pendingDuplicateId.length > 0 || this.pendingDuplicateImportAccounts.length > 0 ||
       this.pendingDeleteAccountId.length > 0 || this.pendingDeleteGroupId.length > 0 ||
       this.pendingDeleteLoginId.length > 0 || this.pendingRestoreLoginId.length > 0 ||
       this.linkingAccountId.length > 0 || this.viewingLoginId.length > 0) {
@@ -5654,6 +5751,8 @@ struct Index {
       this.showConflictDialog = false;
       this.showQrAccountId = '';
       this.pendingDuplicateId = '';
+      this.pendingDuplicateImportAccounts = [];
+      this.pendingDuplicateImportCount = 0;
       this.pendingDeleteAccountId = '';
       this.pendingDeleteGroupId = '';
       this.pendingDeleteLoginId = '';
@@ -5722,6 +5821,9 @@ struct Index {
       }
       if (this.pendingDuplicateId.length > 0) {
         this.DuplicateOverlay()
+      }
+      if (this.pendingDuplicateImportAccounts.length > 0) {
+        this.DuplicateImportOverlay()
       }
       if (this.pendingDeleteAccountId.length > 0) {
         this.DeleteAccountOverlay()
