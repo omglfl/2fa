@@ -71,6 +71,14 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+val rustWorkspaceDir = rootProject.file("../../core/rust")
+val rustHostLibraryName = when {
+    System.getProperty("os.name").startsWith("Mac", ignoreCase = true) -> "libtwofa_core.dylib"
+    System.getProperty("os.name").startsWith("Windows", ignoreCase = true) -> "twofa_core.dll"
+    else -> "libtwofa_core.so"
+}
+val rustHostLibrary = rustWorkspaceDir.resolve("target/debug/$rustHostLibraryName")
+
 dependencies {
     implementation(project(":core:rust"))
     implementation(project(":core:totp"))
@@ -100,6 +108,8 @@ dependencies {
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    dependsOn(":core:rust:buildRustCoreHostNative")
+    systemProperty("uniffi.component.twofa_core.libraryOverride", rustHostLibrary.absolutePath)
     inputs.dir(rootProject.file("../../test-vectors"))
         .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
 }

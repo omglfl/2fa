@@ -40,6 +40,12 @@ dependencies {
 
 val rustWorkspaceDir = rootProject.file("../../core/rust")
 val rustJniLibsDir = layout.buildDirectory.dir("generated/rustJniLibs")
+val rustHostLibraryName = when {
+    System.getProperty("os.name").startsWith("Mac", ignoreCase = true) -> "libtwofa_core.dylib"
+    System.getProperty("os.name").startsWith("Windows", ignoreCase = true) -> "twofa_core.dll"
+    else -> "libtwofa_core.so"
+}
+val rustHostLibrary = rustWorkspaceDir.resolve("target/debug/$rustHostLibraryName")
 val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) {
@@ -55,6 +61,18 @@ val androidNdkDir = androidSdkDir
     ?.listFiles()
     ?.filter { it.isDirectory }
     ?.maxByOrNull { it.name }
+
+val buildRustCoreHostNative by tasks.registering(Exec::class) {
+    group = "rust"
+    description = "Build twofa-core native library for JVM unit tests."
+    workingDir = rustWorkspaceDir
+    executable = "cargo"
+    args("build", "-p", "twofa-core")
+    inputs.file(rustWorkspaceDir.resolve("Cargo.toml"))
+    inputs.file(rustWorkspaceDir.resolve("Cargo.lock"))
+    inputs.dir(rustWorkspaceDir.resolve("crates/twofa-core/src"))
+    outputs.file(rustHostLibrary)
+}
 
 val buildRustCoreAndroidNative by tasks.registering(Exec::class) {
     group = "rust"

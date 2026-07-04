@@ -194,11 +194,12 @@ object PlaintextBackupCodec {
             ?: currentEpochSeconds()
 
     private fun parseOtpAuthUri(uri: String): TotpAccount =
-        try {
-            OtpAuthUriParser.parse(uri)
-        } catch (error: OtpAuthUriParseException) {
-            throw IllegalArgumentException("备份文件包含无效 otpauth:// URI。", error)
-        }
+        RustOtpCore.parseOtpAuthUriOrNull(uri)
+            ?: try {
+                OtpAuthUriParser.parse(uri)
+            } catch (error: OtpAuthUriParseException) {
+                throw IllegalArgumentException("备份文件包含无效 otpauth:// URI。", error)
+            }
 
     private fun parseOtpImportValue(value: String): List<TotpAccount> =
         try {

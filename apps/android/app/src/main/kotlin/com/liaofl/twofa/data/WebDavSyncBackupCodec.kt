@@ -127,6 +127,10 @@ object WebDavSyncBackupCodec {
             .toString(2)
 
     fun decodePlaintextJson(json: String): WebDavSyncSnapshot {
+        RustOtpCore.decodeWebDavPlaintextSnapshotPayloadOrNull(json)?.let { payload ->
+            return parsePayload(payload)
+        }
+
         try {
             val container = JSONObject(json)
             require(container.getString("format") == PLAINTEXT_FORMAT) { "WebDAV 明文备份格式不受支持。" }

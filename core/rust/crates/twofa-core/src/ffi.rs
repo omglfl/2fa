@@ -14,6 +14,16 @@ pub fn twofa_format_otpauth_uri_json(account_json: String) -> String {
 }
 
 #[uniffi::export]
+pub fn twofa_parse_otpauth_uri_json(uri: String) -> String {
+    crate::facade::twofa_parse_otpauth_uri(&uri)
+}
+
+#[uniffi::export]
+pub fn twofa_parse_google_migration_json(uri: String) -> String {
+    crate::facade::twofa_parse_google_migration(&uri)
+}
+
+#[uniffi::export]
 pub fn twofa_decode_plaintext_import_json(text: String) -> String {
     crate::facade::twofa_decode_plaintext_import(&text)
 }

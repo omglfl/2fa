@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.Base32
 import com.liaofl.twofa.core.totp.TotpAccount
 import java.io.File
@@ -26,6 +27,40 @@ class RustBackupDifferentialTest {
             cases = vector.getJSONArray("twofas_json_cases"),
             androidDecode = { input -> PlaintextBackupCodec.decodeTwoFasJson(JSONObject(input).toString()) },
         )
+    }
+
+    @Test
+    fun directRustOtpImportParsersMatchRustFacade() {
+        val uriCases = readVector("otpauth-uri-cases.json").getJSONArray("cases")
+        for (index in 0 until uriCases.length()) {
+            val case = uriCases.getJSONObject(index)
+            val uri = case.getString("uri")
+            val account = RustOtpCore.parseOtpAuthUriOrNull(uri)
+            val rust = rustJson(command = "parse-otpauth-uri", args = listOf(uri))
+            if (case.getBoolean("valid")) {
+                assertTrue(case.getString("name"), rust.getBoolean("ok"))
+                assertAccountEquals(requireNotNull(account) { case.getString("name") }, rust.getJSONObject("value"))
+                assertEquals(case.getString("name"), 1, RustOtpCore.parseOtpImportOrNull(uri)?.size)
+            } else {
+                assertEquals(case.getString("name"), false, rust.getBoolean("ok"))
+                assertEquals(case.getString("name"), null, account)
+            }
+        }
+
+        val migrationCases = readVector("google-authenticator-migration-cases.json").getJSONArray("cases")
+        for (index in 0 until migrationCases.length()) {
+            val case = migrationCases.getJSONObject(index)
+            val uri = case.getString("uri")
+            val accounts = RustOtpCore.parseGoogleMigrationOrNull(uri)
+            val rustAccounts = rustOkValue(command = "parse-google-migration", args = listOf(uri))
+                .getJSONArray("accounts")
+            assertEquals(case.getString("name"), rustAccounts.length(), accounts?.size)
+            requireNotNull(accounts) { case.getString("name") }
+                .forEachIndexed { accountIndex, account ->
+                    assertAccountEquals(account, rustAccounts.getJSONObject(accountIndex))
+                }
+            assertEquals(case.getString("name"), rustAccounts.length(), RustOtpCore.parseOtpImportOrNull(uri)?.size)
+        }
     }
 
     @Test

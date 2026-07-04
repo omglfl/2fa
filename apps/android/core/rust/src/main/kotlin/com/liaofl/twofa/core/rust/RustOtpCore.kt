@@ -18,6 +18,8 @@ import uniffi.twofa_core.twofaFormatOtpauthUriJson
 import uniffi.twofa_core.twofaGenerateOtpJson
 import uniffi.twofa_core.twofaMergeWebdavSnapshotJson
 import uniffi.twofa_core.twofaNormalizeWebdavRootUrlJson
+import uniffi.twofa_core.twofaParseGoogleMigrationJson
+import uniffi.twofa_core.twofaParseOtpauthUriJson
 import uniffi.twofa_core.twofaPlanOtpImportJson
 import uniffi.twofa_core.twofaSecondsRemainingJson
 import uniffi.twofa_core.twofaSyncOperationLabelJson
@@ -46,14 +48,43 @@ object RustOtpCore {
     fun formatOtpAuthUriOrNull(account: TotpAccount): String? =
         runCatching { formatOtpAuthUri(account) }.getOrNull()
 
-    fun parseOtpImportOrNull(text: String): List<TotpAccount>? =
-        decodePlaintextImportOrNull(text, "OTPAUTH_TEXT")
+    fun parseOtpImportOrNull(text: String): List<TotpAccount>? {
+        val trimmed = text.trim()
+        parseOtpAuthUriOrNull(trimmed)?.let { account -> return listOf(account) }
+        parseGoogleMigrationOrNull(trimmed)?.let { accounts -> return accounts }
+        return decodePlaintextImportOrNull(text, "OTPAUTH_TEXT")
+    }
+
+    fun parseOtpAuthUriOrNull(uri: String): TotpAccount? =
+        runCatching {
+            JSONObject(twofaParseOtpauthUriJson(uri = uri))
+                .requireOkValue()
+                .toTotpAccount()
+        }.getOrNull()
+
+    fun parseGoogleMigrationOrNull(uri: String): List<TotpAccount>? =
+        runCatching {
+            JSONObject(twofaParseGoogleMigrationJson(uri = uri))
+                .requireOkValue()
+                .accountsArray()
+                .toTotpAccounts()
+        }.getOrNull()
 
     fun decodePlaintextJsonAccountsOrNull(text: String): List<TotpAccount>? =
         decodePlaintextImportOrNull(text, "PLAINTEXT_JSON")
 
     fun decodeTwoFasAccountsOrNull(text: String): List<TotpAccount>? =
         decodePlaintextImportOrNull(text, "TWOFAS_JSON")
+
+    fun decodeWebDavPlaintextSnapshotPayloadOrNull(text: String): JSONObject? =
+        runCatching {
+            val result = JSONObject(twofaDecodePlaintextImportJson(text = text))
+            val value = result.requireOkValue()
+            if (value.getString("format") != "FULL_PLAINTEXT_JSON") {
+                return@runCatching null
+            }
+            value.getJSONObject("snapshot")
+        }.getOrNull()
 
     fun encodeEncryptedBackupOrNull(payload: JSONObject, password: String): String? =
         runCatching {
