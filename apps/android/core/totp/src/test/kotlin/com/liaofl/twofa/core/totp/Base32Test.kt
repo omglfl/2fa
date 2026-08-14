@@ -19,4 +19,9 @@ class Base32Test {
     fun acceptsCommonOtpFormatting() {
         assertArrayEquals("Hello!".toByteArray(), Base32.decode("jbsw y3dp-ee"))
     }
+
+    @Test
+    fun acceptsWhitespaceAndPaddingFormatting() {
+        assertArrayEquals("Hello!".toByteArray(), Base32.decode("JBSW\nY3DP EE======"))
+    }
 }

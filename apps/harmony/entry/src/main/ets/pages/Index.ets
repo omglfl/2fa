@@ -263,6 +263,7 @@ struct Index {
   @State private formIssuer: string = '';
   @State private formAccountName: string = '';
   @State private formSecret: string = '';
+  @State private formSecretVisible: boolean = false;
   @State private formUri: string = '';
   @State private formType: OtpType = OtpType.TOTP;
   @State private formAlgorithm: OtpAlgorithm = OtpAlgorithm.SHA1;
@@ -626,6 +627,7 @@ struct Index {
     this.formIssuer = '';
     this.formAccountName = '';
     this.formSecret = '';
+    this.formSecretVisible = false;
     this.formUri = '';
     this.formType = OtpType.TOTP;
     this.formAlgorithm = OtpAlgorithm.SHA1;
@@ -646,6 +648,7 @@ struct Index {
     this.formIssuer = account.issuer;
     this.formAccountName = account.accountName;
     this.formSecret = '';
+    this.formSecretVisible = false;
     this.formUri = '';
     this.formType = account.type;
     this.formAlgorithm = account.algorithm;
@@ -4388,10 +4391,21 @@ struct Index {
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.formAccountName = value)
-        TextInput({ text: this.formSecret, placeholder: this.editingAccountId.length > 0 ? '新 Base32 secret（留空则不修改）' : 'Base32 secret' })
-          .height(44)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.formSecret = value)
+        Row() {
+          TextInput({ text: this.formSecret, placeholder: this.editingAccountId.length > 0 ? '新密钥（Base32，留空则不修改）' : '密钥（Base32）' })
+            .height(44)
+            .layoutWeight(1)
+            .type(this.formSecretVisible ? InputType.Normal : InputType.Password)
+            .onChange((value: string) => this.formSecret = value)
+          Button(this.formSecretVisible ? '隐藏' : '显示')
+            .height(36)
+            .margin({ left: 8 })
+            .backgroundColor('#EFF6FF')
+            .fontColor(APP_BLUE)
+            .borderRadius(18)
+            .onClick(() => this.formSecretVisible = !this.formSecretVisible)
+        }
+        .margin({ top: 10 })
         Row() {
           this.TypeChip(OtpType.TOTP, 'TOTP')
           this.TypeChip(OtpType.HOTP, 'HOTP')

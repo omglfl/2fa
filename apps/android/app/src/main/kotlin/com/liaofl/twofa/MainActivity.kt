@@ -3886,6 +3886,7 @@ private fun EditAccountDialog(
     var issuer by rememberSaveable(account.id) { mutableStateOf(account.issuer) }
     var accountName by rememberSaveable(account.id) { mutableStateOf(account.accountName) }
     var newSecret by rememberSaveable(account.id) { mutableStateOf("") }
+    var newSecretVisible by rememberSaveable(account.id) { mutableStateOf(false) }
     var type by remember(account.id) { mutableStateOf(account.type) }
     var digits by rememberSaveable(account.id) { mutableStateOf(account.digits.toString()) }
     var period by rememberSaveable(account.id) { mutableStateOf(account.periodSeconds.toString()) }
@@ -3927,7 +3928,18 @@ private fun EditAccountDialog(
                         newSecret = it
                         error = null
                     },
-                    label = { Text(text = "新 Base32 secret（留空则不修改）") },
+                    label = { Text(text = "新密钥（Base32，留空则不修改）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (newSecretVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        TextButton(onClick = { newSecretVisible = !newSecretVisible }) {
+                            Text(text = if (newSecretVisible) "隐藏" else "显示")
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -5293,6 +5305,7 @@ private fun AddAccountDialog(
     var issuer by rememberSaveable { mutableStateOf("") }
     var accountName by rememberSaveable { mutableStateOf("") }
     var secret by rememberSaveable { mutableStateOf("") }
+    var secretVisible by rememberSaveable { mutableStateOf(false) }
     var type by remember { mutableStateOf(OtpType.TOTP) }
     var digits by rememberSaveable { mutableStateOf("6") }
     var period by rememberSaveable { mutableStateOf("30") }
@@ -5354,7 +5367,18 @@ private fun AddAccountDialog(
                         secret = it
                         error = null
                     },
-                    label = { Text(text = "Base32 secret") },
+                    label = { Text(text = "密钥（Base32）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (secretVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        TextButton(onClick = { secretVisible = !secretVisible }) {
+                            Text(text = if (secretVisible) "隐藏" else "显示")
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

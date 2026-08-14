@@ -36,8 +36,7 @@ object Base32 {
     fun decode(value: String): ByteArray {
         val normalized = value
             .trim()
-            .replace(" ", "")
-            .replace("-", "")
+            .filterNot { it.isWhitespace() || it == '-' }
             .trimEnd('=')
             .uppercase()
 
