@@ -2,12 +2,13 @@
 
 原生多端 2FA 验证器。
 
-Android 是第一个实现目标；HarmonyOS 已开始原生工程初始化，后续可扩展到 iOS、macOS 和 Windows。
+Android 是第一个实现目标；HarmonyOS 和 macOS 已开始原生工程初始化，后续可扩展到 iOS 和 Windows。
 
 ## 仓库结构
 
 - `apps/android/`：Android 原生工程。
 - `apps/harmony/`：HarmonyOS 原生工程。
+- `apps/macos/`：macOS 原生工程。
 - `docs/`：产品和平台规划。
 - `docs/design/`：生成式视觉稿和图标概念留档。
 - `specs/`：跨平台技术契约。

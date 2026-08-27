@@ -28,3 +28,6 @@ apps/harmony/entry/.preview/
 apps/harmony/entry/oh_modules/
 
 core/rust/target/
+
+apps/macos/TwoFaMacOS/.build/
+apps/macos/build/

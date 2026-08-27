@@ -1,0 +1,17 @@
+services:
+  codex-capture-proxy:
+    image: openresty/openresty:1.27.1.2-0-alpine
+    container_name: codex-capture-proxy
+    restart: unless-stopped
+    ports:
+      - "9081:8080"
+    volumes:
+      - ./nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro
+      - ./logs:/var/log/nginx
+    networks:
+      - sub2api-network
+
+networks:
+  sub2api-network:
+    external: true
+    name: sub2api-deploy_sub2api-network
