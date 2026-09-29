@@ -35,6 +35,11 @@ class VaultRepository(
             rows.map { row -> row.toDomain() }
         }.flowOn(Dispatchers.IO)
 
+    fun observeAllUrls(): Flow<List<VaultGroupUrl>> =
+        dao.observeAllUrls().map { rows ->
+            rows.map { row -> row.toDomain() }
+        }.flowOn(Dispatchers.IO)
+
     fun observeLogins(groupId: String): Flow<List<VaultLogin>> =
         dao.observeLogins(groupId).map { rows ->
             rows.map { row -> row.toDomain() }
@@ -173,10 +178,12 @@ class VaultRepository(
     }
 
     suspend fun deleteLogin(login: VaultLogin) = withContext(Dispatchers.IO) {
+        val deletedAt = currentEpochSeconds()
         dao.moveLoginToTrash(
             loginId = login.id,
-            deletedAtEpochSeconds = currentEpochSeconds(),
+            deletedAtEpochSeconds = deletedAt,
         )
+        upsertVaultTombstone(VaultTombstoneType.LOGIN, login.id, deletedAt)
         enqueueSyncChange("VAULT_LOGIN_DELETE")
     }
 
@@ -185,6 +192,7 @@ class VaultRepository(
             loginId = login.id,
             updatedAtEpochSeconds = currentEpochSeconds(),
         )
+        deleteVaultTombstone(VaultTombstoneType.LOGIN, login.id)
         enqueueSyncChange("VAULT_LOGIN_RESTORE")
     }
 
@@ -202,9 +210,12 @@ class VaultRepository(
 
     suspend fun purgeExpiredDeletedLogins() = withContext(Dispatchers.IO) {
         val now = currentEpochSeconds()
-        dao.deleteDeletedLoginsBefore(
-            RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS),
-        )
+        val cutoff = RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS)
+        dao.deleteOtpLinksForExpiredTrash(cutoff)
+        dao.deleteDeletedLoginsBefore(cutoff)
+        dao.deleteUrlsForDeletedGroupsBefore(cutoff)
+        dao.deleteLoginsForDeletedGroupsBefore(cutoff)
+        dao.deleteDeletedGroupsBefore(cutoff)
         syncDao?.deleteVaultTombstonesBefore(
             RustOtpCore.tombstoneCutoffEpochSecondsOrNull(now) ?: (now - TOMBSTONE_RETENTION_SECONDS),
         )

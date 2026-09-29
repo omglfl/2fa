@@ -37,6 +37,26 @@ export interface WebDavPlaintextBackupFolder {
 export type WebDavStepReporter = (message: string) => void;
 
 export class WebDavSyncService {
+  static async testConnection(config: WebDavConfig): Promise<string> {
+    const endpoints = WebDavSyncService.resolveEndpoints(config);
+    let lastError = '';
+    for (let index = 0; index < endpoints.length; index += 1) {
+      try {
+        await WebDavSyncService.ensureCollection(endpoints[index], config);
+        const response = await WebDavSyncService.request(
+          endpoints[index], 'PROPFIND', '', config, 'application/xml; charset=utf-8', { Depth: '0' },
+        );
+        if ([200, 207].indexOf(response.responseCode as number) < 0) {
+          throw new Error(`WebDAV 连接测试失败：HTTP ${response.responseCode}`);
+        }
+        return endpoints[index];
+      } catch (error) {
+        lastError = (error as Error).message;
+      }
+    }
+    throw new Error(lastError.length > 0 ? lastError : 'WebDAV 连接失败。');
+  }
+
   static async push(config: WebDavConfig, backupText: string, manifestText: string): Promise<WebDavSyncResult> {
     const endpoints = WebDavSyncService.resolveEndpoints(config);
     const encryptedBackupText = await WebDavSyncCrypto.encrypt(backupText, config.syncPassword);
@@ -180,25 +200,32 @@ export class WebDavSyncService {
       const endpoint = endpoints[index];
       let currentStep = `步骤2 指令：连接第 ${index + 1} 个地址 ${endpoint}。提示：准备请求。`;
       reportStep(currentStep);
+      let encryptedBackupText = '';
+      let etag = '';
       try {
         const backupUrl = appendWebDavPath(endpoint, ENCRYPTED_BACKUP_FILE);
         currentStep = `步骤3 指令：GET ${backupUrl}。提示：等待服务器响应。`;
         reportStep(currentStep);
         const encryptedResponse = await WebDavSyncService.getText(backupUrl, config);
-        const encryptedBackupText = `${encryptedResponse.result}`;
+        encryptedBackupText = `${encryptedResponse.result}`;
+        etag = extractEtag(encryptedResponse);
         reportStep(`步骤3 提示：HTTP ${encryptedResponse.responseCode}，已下载 ${encryptedBackupText.length} 字符。`);
-        currentStep = '步骤4 指令：解密 backup.enc.json。提示：开始 AES-GCM 解密。';
-        reportStep(currentStep);
-        const backupText = await WebDavSyncCrypto.decrypt(encryptedBackupText, config.syncPassword, reportStep);
-        reportStep(`步骤4 提示：解密成功，明文长度 ${backupText.length} 字符。`);
-        return {
-          endpointUrl: endpoint,
-          backupText,
-          etag: extractEtag(encryptedResponse),
-        };
       } catch (error) {
         lastError = `${currentStep} 停止：${(error as Error).message}`;
         reportStep(lastError);
+        continue;
+      }
+      // 下载成功后的密码/数据错误不能被下一地址的 HTTP 错误掩盖。
+      currentStep = '步骤4 指令：解密 backup.enc.json。提示：开始 AES-GCM 解密。';
+      reportStep(currentStep);
+      try {
+        const backupText = await WebDavSyncCrypto.decrypt(encryptedBackupText, config.syncPassword, reportStep);
+        reportStep(`步骤4 提示：解密成功，明文长度 ${backupText.length} 字符。`);
+        return { endpointUrl: endpoint, backupText, etag };
+      } catch (error) {
+        const message = `步骤4 解密失败：${(error as Error).message}。请核对同步加密密码。`;
+        reportStep(message);
+        throw new Error(message);
       }
     }
     throw new Error(lastError.length > 0 ? lastError : 'WebDAV 拉取失败。');
@@ -283,7 +310,8 @@ export class WebDavSyncService {
         header.Depth = extraHeader.Depth;
       }
       const options: http.HttpRequestOptions = {
-        method: method as http.RequestMethod,
+        // PROPFIND/MKCOL 不是 RequestMethod 枚举值，API 23 必须通过 customMethod 发送。
+        method: method === 'PROPFIND' || method === 'MKCOL' ? http.RequestMethod.GET : method as http.RequestMethod,
         header,
         expectDataType: http.HttpDataType.STRING,
         readTimeout: 15000,
@@ -291,10 +319,21 @@ export class WebDavSyncService {
         usingCache: false,
         remoteValidation: config.allowUntrustedHttps ? 'skip' : 'system',
       };
+      if (method === 'PROPFIND' || method === 'MKCOL') {
+        options.customMethod = method;
+      }
       if (body.length > 0) {
         options.extraData = body;
       }
-      return await request.request(url, options);
+      const response = await request.request(url, options);
+      if (response.responseCode === 401) {
+        const headers = response.header as Record<string, Object>;
+        const challenge = `${headers['WWW-Authenticate'] ?? headers['www-authenticate'] ?? ''}`;
+        const schemes = challenge.match(/(?:^|,)\s*(Basic|Digest|NTLM|Bearer)\b/gi)?.map((value: string): string =>
+          value.replace(/^,\s*/, '').trim()).join('/') ?? '';
+        throw new Error(`HTTP 401：服务器拒绝 ${method} 请求${schemes.length > 0 ? `（认证方式：${schemes}）` : ''}，请核对请求地址和服务器认证配置。`);
+      }
+      return response;
     } catch (error) {
       throw new Error(`WebDAV ${method} 请求失败：${formatThrownError(error)}`);
     } finally {
@@ -411,14 +450,29 @@ function base64Encode(value: string): string {
 function utf8Bytes(value: string): number[] {
   const bytes: number[] = [];
   for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
+    let code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const low = value.charCodeAt(index + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        index += 1;
+      }
+    }
+    if (code >= 0xd800 && code <= 0xdfff) {
+      code = 0xfffd;
+    }
     if (code < 0x80) {
       bytes.push(code);
     } else if (code < 0x800) {
       bytes.push(0xc0 | (code >> 6));
       bytes.push(0x80 | (code & 0x3f));
-    } else {
+    } else if (code < 0x10000) {
       bytes.push(0xe0 | (code >> 12));
+      bytes.push(0x80 | ((code >> 6) & 0x3f));
+      bytes.push(0x80 | (code & 0x3f));
+    } else {
+      bytes.push(0xf0 | (code >> 18));
+      bytes.push(0x80 | ((code >> 12) & 0x3f));
       bytes.push(0x80 | ((code >> 6) & 0x3f));
       bytes.push(0x80 | (code & 0x3f));
     }

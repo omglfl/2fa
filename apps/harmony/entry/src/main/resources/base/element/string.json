@@ -19,6 +19,10 @@
     {
       "name": "biometric_permission_reason",
       "value": "用于展示敏感二维码前进行人脸或指纹验证"
+    },
+    {
+      "name": "privacy_window_permission_reason",
+      "value": "用于阻止系统截图和任务预览泄露验证码及密码"
     }
   ]
 }

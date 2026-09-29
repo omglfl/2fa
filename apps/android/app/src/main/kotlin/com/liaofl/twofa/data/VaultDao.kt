@@ -88,6 +88,9 @@ interface VaultDao {
     )
     fun observeUrls(groupId: String): Flow<List<VaultGroupUrlEntity>>
 
+    @Query("SELECT * FROM vault_group_urls ORDER BY sort_index ASC, label ASC, url ASC")
+    fun observeAllUrls(): Flow<List<VaultGroupUrlEntity>>
+
     @Query("SELECT * FROM vault_group_urls WHERE group_id = :groupId ORDER BY sort_index ASC, label ASC, url ASC")
     suspend fun getUrlsByGroupId(groupId: String): List<VaultGroupUrlEntity>
 
@@ -314,6 +317,28 @@ interface VaultDao {
 
     @Query("DELETE FROM vault_logins WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds")
     suspend fun deleteDeletedLoginsBefore(cutoffEpochSeconds: Long)
+
+    @Query(
+        """
+        DELETE FROM vault_login_otp_links
+        WHERE login_id IN (
+            SELECT l.id FROM vault_logins l
+            LEFT JOIN vault_groups g ON g.id = l.group_id
+            WHERE (l.deleted_at_epoch_seconds IS NOT NULL AND l.deleted_at_epoch_seconds < :cutoffEpochSeconds)
+               OR (g.deleted_at_epoch_seconds IS NOT NULL AND g.deleted_at_epoch_seconds < :cutoffEpochSeconds)
+        )
+        """,
+    )
+    suspend fun deleteOtpLinksForExpiredTrash(cutoffEpochSeconds: Long)
+
+    @Query("DELETE FROM vault_group_urls WHERE group_id IN (SELECT id FROM vault_groups WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds)")
+    suspend fun deleteUrlsForDeletedGroupsBefore(cutoffEpochSeconds: Long)
+
+    @Query("DELETE FROM vault_logins WHERE group_id IN (SELECT id FROM vault_groups WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds)")
+    suspend fun deleteLoginsForDeletedGroupsBefore(cutoffEpochSeconds: Long)
+
+    @Query("DELETE FROM vault_groups WHERE deleted_at_epoch_seconds IS NOT NULL AND deleted_at_epoch_seconds < :cutoffEpochSeconds")
+    suspend fun deleteDeletedGroupsBefore(cutoffEpochSeconds: Long)
 }
 
 data class VaultGroupRow(

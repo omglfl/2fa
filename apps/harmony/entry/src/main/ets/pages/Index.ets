@@ -29,6 +29,7 @@ import {
   webDavCutoffs,
   webDavPolicy,
 } from '../core/RustSyncCore';
+import { completeSyncItems, expireSyncItems } from '../data/SyncOutboxPolicy';
 import { defaultAppData, OtpStore } from '../data/OtpStore';
 import { WebDavSyncCrypto } from '../data/WebDavSyncCrypto';
 import { WebDavPlaintextBackupFolder, WebDavPullResult, WebDavSyncResult, WebDavSyncService } from '../data/WebDavSyncService';
@@ -91,6 +92,12 @@ interface SyncConflictItem {
 interface WebDavMergeDecisionJson {
   key: string;
   choice: string;
+}
+
+interface LocalImportOptions {
+  mode: string;
+  imported_at: string;
+  decisions: WebDavMergeDecisionJson[];
 }
 
 interface WebDavMergeDecisionsJson {
@@ -280,6 +287,8 @@ struct Index {
   @State private urlValueInput: string = '';
   @State private pendingDeleteGroupId: string = '';
   @State private showLoginForm: boolean = false;
+  @State private pendingDuplicateLoginId: string = '';
+  @State private showSyncDetails: boolean = false;
   @State private editingLoginId: string = '';
   @State private activeLoginMenuId: string = '';
   @State private viewingLoginId: string = '';
@@ -294,6 +303,13 @@ struct Index {
   @State private backupText: string = '';
   @State private backupPassword: string = '';
   @State private backupMode: string = 'export';
+  @State private isLocalImportConflict: boolean = false;
+  @State private isLocalImportRunning: boolean = false;
+  private localImportRevision: string = '';
+  @State private pendingLocalImportText: string = '';
+  @State private pendingLocalImportOtpCount: number = 0;
+  @State private pendingLocalImportGroupCount: number = 0;
+  @State private pendingLocalImportLoginCount: number = 0;
   @State private showTrashDialog: boolean = false;
   @State private showTrashPage: boolean = false;
   @State private showWebDavDialog: boolean = false;
@@ -302,11 +318,13 @@ struct Index {
   @State private webDavUsername: string = '';
   @State private webDavPassword: string = '';
   @State private webDavSyncPassword: string = '';
+  @State private webDavSecretsVisible: boolean = false;
   @State private webDavEnabled: boolean = false;
   @State private webDavAllowUntrustedHttps: boolean = false;
   @State private isWebDavSyncing: boolean = false;
   @State private webDavDiagnosticLines: WebDavDiagnosticLine[] = [];
   @State private showWebDavRestoreDialog: boolean = false;
+  @State private showPlaintextWebDavBackupConfirm: boolean = false;
   @State private webDavRestoreFolders: WebDavPlaintextBackupFolder[] = [];
   @State private pendingWebDavRestoreFolderName: string = '';
   @State private pendingWebDavRestoreFolderUrl: string = '';
@@ -321,15 +339,40 @@ struct Index {
   @State private pendingPullEndpointUrl: string = '';
   @State private pendingPullEtag: string = '';
   @State private pendingDeleteLoginId: string = '';
+  @State private pendingPermanentDeleteAccountId: string = '';
+  @State private pendingPermanentDeleteGroupId: string = '';
+  @State private pendingPermanentDeleteLoginId: string = '';
   @State private linkingAccountId: string = '';
   private timerId: number = -1;
+  private clipboardWriteGeneration: number = 0;
+  private localSaveGeneration: number = 0;
+  private unlockedDataGeneration: number = 0;
+  private nextAutoSyncAt: number = 0;
+  private appDataLoaded: boolean = false;
+  private appDataLoading: boolean = false;
+  @StorageLink('twofaForeground') private isForeground: boolean = true;
   private unlockPromptTimerId: number = -1;
+  private lastInteractionEpochSeconds: number = Math.floor(Date.now() / 1000);
 
   aboutToAppear(): void {
     this.timerId = setInterval(() => {
       this.currentEpochSeconds = Math.floor(Date.now() / 1000);
+      if (!this.isForeground && this.isUnlocked) {
+        this.clearUnlockedData();
+      } else if (this.isForeground && this.isUnlocked &&
+        this.now() - this.lastInteractionEpochSeconds >= 5 * 60) {
+        this.clearUnlockedData();
+      } else if (this.isForeground && !this.isUnlocked && !this.isAuthPromptVisible && !this.appDataLoading) {
+        this.scheduleAppUnlock();
+      }
+      if (this.appDataLoaded && this.isUnlocked && this.isForeground && this.webDavConfig.enabled &&
+        !this.isWebDavSyncing && !this.showConflictDialog && !this.showWebDavRestoreDialog &&
+        !this.showWebDavDialog && this.pendingLocalImportText.length === 0 && !this.isLocalImportRunning && this.now() >= this.nextAutoSyncAt &&
+        this.syncOutbox.some((item: SyncOutboxItem): boolean => item.status === 'PENDING')) {
+        this.triggerWebDavPush(true);
+      }
     }, 1000);
-    this.loadAppData();
+    this.scheduleAppUnlock();
   }
 
   aboutToDisappear(): void {
@@ -343,7 +386,9 @@ struct Index {
     }
   }
 
-  private loadAppData(): void {
+  private loadAppData(unlockAfterLoad: boolean = false): void {
+    if (this.appDataLoading) return;
+    this.appDataLoading = true;
     OtpStore.loadAppData(getContext(this)).then((data: HarmonyAppData) => {
       this.accounts = this.sortAccounts(data.otpAccounts);
       this.vaultGroups = this.sortGroups(data.vaultGroups);
@@ -352,16 +397,32 @@ struct Index {
       this.deletedOtpTombstones = data.deletedOtpTombstones;
       this.deletedVaultTombstones = data.deletedVaultTombstones;
       this.webDavConfig = data.webDavConfig;
-      this.syncOutbox = data.syncOutbox;
-      this.isUnlocked = false;
-      this.scheduleAppUnlock();
+      this.syncOutbox = expireSyncItems(data.syncOutbox, this.now(), this.webDavOutboxRetrySeconds());
+      this.appDataLoaded = true;
+      this.nextAutoSyncAt = this.now() + 5;
+      this.isUnlocked = unlockAfterLoad;
+      if (!unlockAfterLoad) {
+        this.scheduleAppUnlock();
+      } else {
+        this.lastInteractionEpochSeconds = this.now();
+      }
       this.selectedVaultGroupId = '';
-    }).catch(() => {
-      this.toast('读取本地数据失败。');
+      if (OtpStore.keyProtectionWarning.length > 0) {
+        this.toast(OtpStore.keyProtectionWarning);
+      }
+    }).catch((error: Error) => {
+      const code = (error as Object as Record<string, Object>)['code'];
+      this.authMessage = `读取本地数据失败${code === undefined ? '' : ` (${code})`}：${error.message}。原始数据已保留，请重试。`;
+      this.toast(this.authMessage);
+    }).finally(() => {
+      this.appDataLoading = false;
     });
   }
 
-  private saveAll(): void {
+  private saveAll(silent: boolean = false): Promise<boolean> {
+    if (!this.appDataLoaded) {
+      return Promise.resolve(false);
+    }
     this.applyRetentionPolicy();
     const data: HarmonyAppData = {
       otpAccounts: this.accounts,
@@ -374,12 +435,39 @@ struct Index {
       syncOutbox: this.syncOutbox,
       security: defaultAppData().security,
     };
-    OtpStore.saveAppData(getContext(this), data).catch(() => {
-      this.toast('保存本地数据失败。');
+    return OtpStore.saveAppData(getContext(this), data).then((): boolean => true).catch((error: Error): boolean => {
+      if (!silent) this.toast(`保存本地数据失败：${error.message}`);
+      return false;
     });
   }
 
+  private currentAppData(): HarmonyAppData {
+    return {
+      otpAccounts: this.accounts,
+      vaultGroups: this.vaultGroups,
+      vaultUrls: this.vaultUrls,
+      vaultLogins: this.vaultLogins,
+      deletedOtpTombstones: this.deletedOtpTombstones,
+      deletedVaultTombstones: this.deletedVaultTombstones,
+      webDavConfig: this.webDavConfig,
+      syncOutbox: this.syncOutbox,
+      security: defaultAppData().security,
+    };
+  }
+
+  private applyAppData(data: HarmonyAppData): void {
+    this.accounts = data.otpAccounts;
+    this.vaultGroups = data.vaultGroups;
+    this.vaultUrls = data.vaultUrls;
+    this.vaultLogins = data.vaultLogins;
+    this.deletedOtpTombstones = data.deletedOtpTombstones;
+    this.deletedVaultTombstones = data.deletedVaultTombstones;
+    this.webDavConfig = data.webDavConfig;
+    this.syncOutbox = data.syncOutbox;
+  }
+
   private applyRetentionPolicy(): void {
+    this.syncOutbox = expireSyncItems(this.syncOutbox, this.now(), this.webDavOutboxRetrySeconds());
     const cutoffs = this.currentWebDavCutoffs();
     this.deletedOtpTombstones = this.currentOtpTombstones().filter((tombstone: DeletedOtpTombstonePayload): boolean => {
       return tombstone.deletedAtEpochSeconds >= cutoffs.tombstoneCutoffEpochSeconds;
@@ -425,13 +513,21 @@ struct Index {
     }
   }
 
-  private saveAccounts(nextAccounts: OtpDisplayAccount[]): void {
+  private async saveAccounts(nextAccounts: OtpDisplayAccount[], successMessage: string = ''): Promise<boolean> {
+    const before = this.currentAppData();
+    const generation = ++this.localSaveGeneration;
     const changedIds = this.changedAccountIds(this.accounts, nextAccounts);
     this.accounts = this.sortAccounts(nextAccounts);
     changedIds.forEach((id: string) => {
       this.enqueueSync('OTP_UPSERT', '验证码账号已变更', 'OTP', id);
     });
-    this.saveAll();
+    const saved = await this.saveAll();
+    if (!saved && generation === this.localSaveGeneration && this.isUnlocked && this.appDataLoaded) {
+      this.applyAppData(before);
+    } else if (saved && successMessage.length > 0 && this.isUnlocked) {
+      this.toast(successMessage);
+    }
+    return saved;
   }
 
   private reorderVisibleAccounts(from: number, to: number): void {
@@ -465,7 +561,11 @@ struct Index {
     this.saveAll();
   }
 
-  private saveVault(nextGroups: VaultGroup[], nextLogins: VaultLogin[], nextUrls?: VaultGroupUrl[]): void {
+  private async saveVault(
+    nextGroups: VaultGroup[], nextLogins: VaultLogin[], nextUrls?: VaultGroupUrl[], successMessage: string = '',
+  ): Promise<boolean> {
+    const before = this.currentAppData();
+    const generation = ++this.localSaveGeneration;
     const resolvedNextUrls = nextUrls === undefined ? this.vaultUrls : nextUrls;
     const changedGroupIds = this.changedGroupIds(this.vaultGroups, nextGroups);
     const changedLoginIds = this.changedLoginIds(this.vaultLogins, nextLogins);
@@ -482,7 +582,13 @@ struct Index {
     changedLoginIds.forEach((id: string) => {
       this.enqueueSync('VAULT_LOGIN_UPSERT', '密码账号已变更', 'VAULT_LOGIN', id);
     });
-    this.saveAll();
+    const saved = await this.saveAll();
+    if (!saved && generation === this.localSaveGeneration && this.isUnlocked && this.appDataLoaded) {
+      this.applyAppData(before);
+    } else if (saved && successMessage.length > 0 && this.isUnlocked) {
+      this.toast(successMessage);
+    }
+    return saved;
   }
 
   private sortAccounts(items: OtpDisplayAccount[]): OtpDisplayAccount[] {
@@ -511,7 +617,11 @@ struct Index {
         return true;
       }
       return account.issuer.toLowerCase().includes(query) ||
-        account.accountName.toLowerCase().includes(query);
+        account.accountName.toLowerCase().includes(query) ||
+        this.linkedLoginsForAccount(account.id).some((login: VaultLogin): boolean =>
+          login.title.toLowerCase().includes(query) ||
+          login.username.toLowerCase().includes(query) ||
+          login.notes.toLowerCase().includes(query));
     });
   }
 
@@ -556,7 +666,8 @@ struct Index {
         this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId === group.id)
           .some((url: VaultGroupUrl): boolean => url.label.toLowerCase().includes(query) || url.url.toLowerCase().includes(query)) ||
         this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === group.id && login.deletedAtEpochSeconds === 0)
-          .some((login: VaultLogin): boolean => login.title.toLowerCase().includes(query) || login.username.toLowerCase().includes(query));
+          .some((login: VaultLogin): boolean => login.title.toLowerCase().includes(query) ||
+            login.username.toLowerCase().includes(query) || login.notes.toLowerCase().includes(query));
     });
   }
 
@@ -676,7 +787,7 @@ struct Index {
     return createOtpAccount(input);
   }
 
-  private submitForm(overwriteDuplicate: boolean = false): void {
+  private async submitForm(overwriteDuplicate: boolean = false): Promise<void> {
     try {
       const builtAccount = this.buildFormAccount();
       const now = this.now();
@@ -690,8 +801,9 @@ struct Index {
         return;
       }
 
+      let nextAccounts: OtpDisplayAccount[];
       if (this.editingAccountId.length > 0) {
-        this.saveAccounts(this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+        nextAccounts = this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
           if (account.id !== this.editingAccountId) {
             return account;
           }
@@ -706,9 +818,9 @@ struct Index {
             periodSeconds: builtAccount.periodSeconds,
             updatedAtEpochSeconds: now,
           });
-        }));
+        });
       } else if (duplicate !== undefined && overwriteDuplicate) {
-        this.saveAccounts(this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
+        nextAccounts = this.accounts.map((account: OtpDisplayAccount): OtpDisplayAccount => {
           if (account.id !== duplicate.id) {
             return account;
           }
@@ -723,11 +835,14 @@ struct Index {
             periodSeconds: builtAccount.periodSeconds,
             updatedAtEpochSeconds: now,
           });
-        }));
+        });
       } else {
-        this.saveAccounts(this.accounts.concat([builtAccount]));
+        nextAccounts = this.accounts.concat([builtAccount]);
       }
 
+      if (!await this.saveAccounts(nextAccounts)) {
+        return;
+      }
       this.showAccountForm = false;
       this.resetForm();
       this.toast('已保存账号。');
@@ -810,13 +925,46 @@ struct Index {
     this.pendingDuplicateImportCount = 0;
   }
 
-  private startCameraScan(): void {
+  private startCameraScan(targetLogin: VaultLogin | undefined = undefined): void {
     this.showAddMenu = false;
     scanBarcode.startScanForResult(getContext(this), { enableAlbum: true }).then((result: scanBarcode.ScanResult) => {
-      this.importOtpText(result.originalValue);
+      if (targetLogin === undefined) {
+        this.importOtpText(result.originalValue);
+      } else {
+        this.importAndLinkOtpText(result.originalValue, targetLogin);
+      }
     }).catch(() => {
       this.toast('未读取到二维码。');
     });
+  }
+
+  private importAndLinkOtpText(text: string, targetLogin: VaultLogin): void {
+    try {
+      const imported = this.parseImportText(text);
+      if (imported.length !== 1) {
+        throw new Error('一个账号只能关联 1 个验证码，请扫描单个 otpauth:// 二维码。');
+      }
+      const parsed = imported[0];
+      const existing = this.accounts.find((account: OtpDisplayAccount): boolean =>
+        account.deletedAtEpochSeconds === 0 && account.secretBase32 === parsed.secretBase32);
+      const account = existing === undefined ? parsed : existing;
+      if (existing === undefined) {
+        this.saveAccounts(this.accounts.concat([account]));
+      }
+      const now = this.now();
+      this.saveVault(this.vaultGroups, this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+        if (login.id === targetLogin.id) {
+          return this.copyLogin(login, { linkedOtpAccountId: account.id, updatedAtEpochSeconds: now });
+        }
+        if (login.linkedOtpAccountId === account.id) {
+          return this.copyLogin(login, { linkedOtpAccountId: '', updatedAtEpochSeconds: now });
+        }
+        return login;
+      }));
+      this.toast('已扫码创建并关联 2FA。');
+    } catch (error) {
+      this.toast((error as Error).message);
+    }
   }
 
   private startGalleryScan(): void {
@@ -871,7 +1019,7 @@ struct Index {
   }
 
   private permanentlyDelete(account: OtpDisplayAccount): void {
-    const deletedAt = account.deletedAtEpochSeconds > 0 ? account.deletedAtEpochSeconds : this.now();
+    const deletedAt = this.now();
     this.deletedOtpTombstones = this.upsertOtpTombstone(this.deletedOtpTombstones, account, deletedAt);
     this.accounts = this.accounts.filter((item: OtpDisplayAccount): boolean => item.id !== account.id);
     this.vaultLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
@@ -892,13 +1040,109 @@ struct Index {
   }
 
   private requestAppUnlock(): void {
-    if (this.isUnlocked || this.isAuthPromptVisible) {
+    if (this.isUnlocked || this.isAuthPromptVisible || this.appDataLoading) {
       return;
     }
     this.requestSystemAuth('解锁 2FA', '需要完成系统身份验证后才能使用。', () => {
-      this.isUnlocked = true;
       this.authMessage = '';
+      if (this.appDataLoaded) {
+        this.isUnlocked = true;
+        this.lastInteractionEpochSeconds = this.now();
+      } else {
+        this.loadAppData(true);
+      }
     });
+  }
+
+  private clearUnlockedData(): void {
+    // 使锁定前的异步请求失效，重新解锁也不能接收旧会话的恢复结果。
+    this.unlockedDataGeneration += 1;
+    this.isUnlocked = false;
+    this.accounts = [];
+    this.vaultGroups = [];
+    this.vaultUrls = [];
+    this.vaultLogins = [];
+    this.deletedOtpTombstones = [];
+    this.deletedVaultTombstones = [];
+    this.syncOutbox = [];
+    this.webDavConfig = defaultAppData().webDavConfig;
+    this.appDataLoaded = false;
+    this.viewingLoginPasswordVisible = false;
+    this.viewingLoginId = '';
+    this.showQrAccountId = '';
+    this.selectedVaultGroupId = '';
+    this.searchQuery = '';
+    this.vaultSearchQuery = '';
+    this.showAccountForm = false;
+    this.showGroupForm = false;
+    this.showUrlForm = false;
+    this.showLoginForm = false;
+    this.showAddMenu = false;
+    this.showSyncDetails = false;
+    this.showBackupDialog = false;
+    this.showTrashDialog = false;
+    this.showWebDavDialog = false;
+    this.showWebDavRestoreDialog = false;
+    this.showPlaintextWebDavBackupConfirm = false;
+    this.showConflictDialog = false;
+    this.editingAccountId = '';
+    this.activeAccountMenuId = '';
+    this.pendingDuplicateId = '';
+    this.pendingDuplicateImportAccounts = [];
+    this.pendingDuplicateImportCount = 0;
+    this.formIssuer = '';
+    this.formAccountName = '';
+    this.formSecret = '';
+    this.formSecretVisible = false;
+    this.formUri = '';
+    this.editingGroupId = '';
+    this.groupNameInput = '';
+    this.groupUrlInput = '';
+    this.urlLabelInput = '';
+    this.urlValueInput = '';
+    this.editingLoginId = '';
+    this.activeLoginMenuId = '';
+    this.pendingDuplicateLoginId = '';
+    this.loginTitle = '';
+    this.loginUsername = '';
+    this.loginPassword = '';
+    this.loginNotes = '';
+    this.loginOtpId = '';
+    this.backupText = '';
+    this.backupPassword = '';
+    this.pendingLocalImportText = '';
+    this.pendingLocalImportOtpCount = 0;
+    this.pendingLocalImportGroupCount = 0;
+    this.pendingLocalImportLoginCount = 0;
+    this.isLocalImportConflict = false;
+    this.localImportRevision = '';
+    this.webDavExternalUrl = '';
+    this.webDavInternalUrl = '';
+    this.webDavUsername = '';
+    this.webDavPassword = '';
+    this.webDavSyncPassword = '';
+    this.webDavSecretsVisible = false;
+    this.webDavDiagnosticLines = [];
+    this.webDavRestoreFolders = [];
+    this.pendingWebDavRestoreFolderName = '';
+    this.pendingWebDavRestoreFolderUrl = '';
+    this.conflictItems = [];
+    this.pendingRemoteAccounts = [];
+    this.pendingRemoteGroups = [];
+    this.pendingRemoteUrls = [];
+    this.pendingRemoteLogins = [];
+    this.pendingRemoteOtpTombstones = [];
+    this.pendingRemoteVaultTombstones = [];
+    this.pendingPullEndpointUrl = '';
+    this.pendingPullEtag = '';
+    this.pendingDeleteAccountId = '';
+    this.pendingDeleteGroupId = '';
+    this.pendingDeleteLoginId = '';
+    this.pendingRestoreLoginId = '';
+    this.pendingPermanentDeleteAccountId = '';
+    this.pendingPermanentDeleteGroupId = '';
+    this.pendingPermanentDeleteLoginId = '';
+    this.linkingAccountId = '';
   }
 
   private scheduleAppUnlock(): void {
@@ -1061,7 +1305,7 @@ struct Index {
     this.showGroupForm = true;
   }
 
-  private submitGroup(): void {
+  private async submitGroup(): Promise<void> {
     const name = this.groupNameInput.trim();
     if (name.length === 0) {
       this.toast('分组名称不能为空。');
@@ -1069,6 +1313,7 @@ struct Index {
     }
     const now = this.now();
     const urlValue = this.groupUrlInput.trim();
+    let saved: boolean;
     if (this.editingGroupId.length > 0) {
       const currentUrl = this.visibleUrls(this.editingGroupId)[0];
       let nextUrls = this.vaultUrls;
@@ -1090,7 +1335,7 @@ struct Index {
       } else if (currentUrl !== undefined) {
         nextUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.id !== currentUrl.id);
       }
-      this.saveVault(this.vaultGroups.map((group: VaultGroup): VaultGroup => {
+      saved = await this.saveVault(this.vaultGroups.map((group: VaultGroup): VaultGroup => {
         if (group.id !== this.editingGroupId) {
           return group;
         }
@@ -1115,8 +1360,13 @@ struct Index {
           sortIndex: now,
         }]);
       }
-      this.selectedVaultGroupId = group.id;
-      this.saveVault(this.vaultGroups.concat([group]), this.vaultLogins, nextUrls);
+      saved = await this.saveVault(this.vaultGroups.concat([group]), this.vaultLogins, nextUrls);
+      if (saved) {
+        this.selectedVaultGroupId = group.id;
+      }
+    }
+    if (!saved) {
+      return;
     }
     this.showGroupForm = false;
     this.groupNameInput = '';
@@ -1130,7 +1380,7 @@ struct Index {
     this.showUrlForm = true;
   }
 
-  private submitGroupUrl(): void {
+  private async submitGroupUrl(): Promise<void> {
     const group = this.vaultGroups.find((item: VaultGroup): boolean => item.id === this.selectedVaultGroupId);
     const urlValue = this.urlValueInput.trim();
     if (group === undefined || group.deletedAtEpochSeconds > 0) {
@@ -1143,13 +1393,16 @@ struct Index {
     }
     const now = this.now();
     const label = this.urlLabelInput.trim().length === 0 ? group.name : this.urlLabelInput.trim();
-    this.saveVault(this.vaultGroups, this.vaultLogins, this.vaultUrls.concat([{
+    const saved = await this.saveVault(this.vaultGroups, this.vaultLogins, this.vaultUrls.concat([{
       id: this.newId('url'),
       groupId: group.id,
       label,
       url: urlValue,
       sortIndex: now,
     }]));
+    if (!saved) {
+      return;
+    }
     this.showUrlForm = false;
     this.urlLabelInput = '';
     this.urlValueInput = '';
@@ -1172,39 +1425,46 @@ struct Index {
       }
       return this.copyGroup(item, { deletedAtEpochSeconds: now, updatedAtEpochSeconds: now });
     });
-    const nextLogins = this.vaultLogins.map((item: VaultLogin): VaultLogin => {
-      if (item.groupId !== group.id || item.deletedAtEpochSeconds > 0) {
-        return item;
-      }
-      return this.copyLogin(item, { deletedAtEpochSeconds: now, updatedAtEpochSeconds: now });
-    });
     if (this.selectedVaultGroupId === group.id) {
       this.selectedVaultGroupId = '';
     }
+    this.deletedVaultTombstones = this.upsertVaultTombstone(
+      this.deletedVaultTombstones, 'GROUP', group.id, now);
     this.pendingDeleteGroupId = '';
-    this.saveVault(nextGroups, nextLogins);
+    this.saveVault(nextGroups, this.vaultLogins);
     this.toast('分组已移入回收站。');
   }
 
   private restoreGroup(group: VaultGroup): void {
     const now = this.now();
     this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'GROUP', group.id);
+    const nextLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+      if (login.groupId !== group.id || login.deletedAtEpochSeconds !== group.deletedAtEpochSeconds) {
+        return login;
+      }
+      this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id);
+      return this.copyLogin(login, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
+    });
     this.saveVault(this.vaultGroups.map((item: VaultGroup): VaultGroup => {
       if (item.id !== group.id) {
         return item;
       }
       return this.copyGroup(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
-    }), this.vaultLogins);
+    }), nextLogins);
   }
 
   private permanentlyDeleteGroup(group: VaultGroup): void {
-    const deletedAt = group.deletedAtEpochSeconds > 0 ? group.deletedAtEpochSeconds : this.now();
+    const deletedAt = this.now();
     this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'GROUP', group.id, deletedAt);
+    this.vaultUrls
+      .filter((url: VaultGroupUrl): boolean => url.groupId === group.id)
+      .forEach((url: VaultGroupUrl) => {
+        this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'URL', url.id, deletedAt);
+      });
     this.vaultLogins
       .filter((login: VaultLogin): boolean => login.groupId === group.id)
       .forEach((login: VaultLogin) => {
-        const loginDeletedAt = login.deletedAtEpochSeconds > 0 ? login.deletedAtEpochSeconds : deletedAt;
-        this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id, loginDeletedAt);
+        this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id, deletedAt);
       });
     this.vaultGroups = this.vaultGroups.filter((item: VaultGroup): boolean => item.id !== group.id);
     this.vaultUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId !== group.id);
@@ -1218,6 +1478,7 @@ struct Index {
   }
 
   private openLoginForm(login: VaultLogin | undefined = undefined): void {
+    this.pendingDuplicateLoginId = '';
     this.showAddMenu = false;
     if (this.selectedVaultGroupId.length === 0 && login === undefined) {
       this.toast('请先创建分组。');
@@ -1242,15 +1503,37 @@ struct Index {
     this.showLoginForm = true;
   }
 
-  private submitLogin(): void {
+  private async submitLogin(overwriteDuplicate: boolean = false, allowDuplicate: boolean = false): Promise<void> {
     const title = this.loginTitle.trim();
     if (title.length === 0) {
       this.toast('账号标题不能为空。');
       return;
     }
+    if (this.loginUsername.trim().length === 0) {
+      this.toast('用户名不能为空。');
+      return;
+    }
+    if (this.loginPassword.length === 0) {
+      this.toast('密码不能为空。');
+      return;
+    }
+    const duplicate = this.vaultLogins.find((login: VaultLogin): boolean =>
+      login.groupId === this.selectedVaultGroupId && login.deletedAtEpochSeconds === 0 &&
+      login.title.trim().toLowerCase() === title.toLowerCase() &&
+      login.username.trim().toLowerCase() === this.loginUsername.trim().toLowerCase());
+    if (this.editingLoginId.length === 0 && duplicate !== undefined && !allowDuplicate) {
+      if (!overwriteDuplicate || this.pendingDuplicateLoginId !== duplicate.id) {
+        this.pendingDuplicateLoginId = duplicate.id;
+        return;
+      }
+      // 覆盖保留原 id 和创建时间，OTP 关联与当前表单一起更新。
+      this.editingLoginId = duplicate.id;
+    }
+    this.pendingDuplicateLoginId = '';
     const now = this.now();
+    let saved: boolean;
     if (this.editingLoginId.length > 0) {
-      this.saveVault(this.vaultGroups, this.vaultLogins.map((login: VaultLogin): VaultLogin => {
+      saved = await this.saveVault(this.vaultGroups, this.vaultLogins.map((login: VaultLogin): VaultLogin => {
         if (login.id !== this.editingLoginId) {
           return login;
         }
@@ -1277,13 +1560,18 @@ struct Index {
         updatedAtEpochSeconds: now,
         deletedAtEpochSeconds: 0,
       };
-      this.saveVault(this.vaultGroups, this.vaultLogins.concat([login]));
+      saved = await this.saveVault(this.vaultGroups, this.vaultLogins.concat([login]));
+    }
+    if (!saved) {
+      return;
     }
     this.showLoginForm = false;
   }
 
   private moveLoginToTrash(login: VaultLogin): void {
     const now = this.now();
+    this.deletedVaultTombstones = this.upsertVaultTombstone(
+      this.deletedVaultTombstones, 'LOGIN', login.id, now);
     this.saveVault(this.vaultGroups, this.vaultLogins.map((item: VaultLogin): VaultLogin => {
       if (item.id !== login.id) {
         return item;
@@ -1361,7 +1649,7 @@ struct Index {
   }
 
   private permanentlyDeleteLogin(login: VaultLogin): void {
-    const deletedAt = login.deletedAtEpochSeconds > 0 ? login.deletedAtEpochSeconds : this.now();
+    const deletedAt = this.now();
     this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id, deletedAt);
     this.vaultLogins = this.vaultLogins.filter((item: VaultLogin): boolean => item.id !== login.id);
     this.enqueueSync('VAULT_LOGIN_DELETE', '密码账号已彻底删除', 'VAULT_LOGIN', login.id);
@@ -1369,9 +1657,17 @@ struct Index {
   }
 
   private copySensitiveText(text: string, label: string): void {
+    const systemPasteboard = pasteboard.getSystemPasteboard();
     const data = pasteboard.createPlainTextData(text);
-    pasteboard.getSystemPasteboard().setData(data).then(() => {
+    systemPasteboard.setData(data).then(() => {
+      const generation = ++this.clipboardWriteGeneration;
       this.toast(`已复制${label}`);
+      setTimeout(() => {
+        if (this.clipboardWriteGeneration === generation) {
+          systemPasteboard.clearData().catch(() => {
+          });
+        }
+      }, 30 * 1000);
     }).catch(() => {
       this.toast('复制失败。');
     });
@@ -1432,28 +1728,8 @@ struct Index {
     this.showBackupDialog = true;
   }
 
-  private exportBackupToClipboard(): void {
-    if (!this.hasActiveBackupData()) {
-      this.toast('没有可备份的数据。');
-      return;
-    }
-    const plainText = this.backupText.trim().length > 0 ? this.backupText : this.createExportJson();
-    if (this.backupPassword.trim().length === 0) {
-      this.backupText = plainText;
-      this.toast('将进行明文导出。');
-      this.copySensitiveText(this.backupText, '备份文本');
-      return;
-    }
-    WebDavSyncCrypto.encrypt(plainText, this.backupPassword).then((encryptedText: string) => {
-      this.backupText = encryptedText;
-      this.copySensitiveText(encryptedText, '加密备份文本');
-      this.toast('已输出加密 JSON 备份。');
-    }).catch((error: Error) => {
-      this.toast(error.message);
-    });
-  }
-
   private exportBackupToFile(): void {
+    const generation = this.unlockedDataGeneration;
     if (!this.hasActiveBackupData()) {
       this.toast('没有可备份的数据。');
       return;
@@ -1466,6 +1742,7 @@ struct Index {
       return;
     }
     WebDavSyncCrypto.encrypt(plainText, this.backupPassword).then((encryptedText: string) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.backupText = encryptedText;
       this.saveBackupTextToFile(encryptedText);
     }).catch((error: Error) => {
@@ -1495,15 +1772,18 @@ struct Index {
   }
 
   private importBackupFromFile(): void {
+    const generation = this.unlockedDataGeneration;
     const selectOptions = new picker.DocumentSelectOptions();
     selectOptions.maxSelectNumber = 1;
     selectOptions.fileSuffixFilters = ['备份文件|.json,.txt'];
     const documentPicker = new picker.DocumentViewPicker(getContext(this));
     documentPicker.select(selectOptions).then((uris: string[]) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       if (uris.length === 0) {
         return;
       }
       fileIo.readText(uris[0]).then((text: string) => {
+        if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
         this.backupText = text;
         this.importBackupText();
       }).catch((error: Error) => {
@@ -1526,6 +1806,7 @@ struct Index {
   }
 
   private importBackupText(): void {
+    const generation = this.unlockedDataGeneration;
     try {
       const trimmed = this.backupText.trim();
       if (this.isEncryptedWebDavBackup(trimmed)) {
@@ -1534,25 +1815,134 @@ struct Index {
           return;
         }
         WebDavSyncCrypto.decrypt(trimmed, this.backupPassword).then((plainText: string) => {
-          if (this.tryImportHarmonyBackup(plainText)) {
-            this.showBackupDialog = false;
-            return;
-          }
-          this.importOtpText(plainText);
-          this.showBackupDialog = false;
+          if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
+          this.prepareLocalImportPreview(plainText);
         }).catch((error: Error) => {
           this.toast(error.message);
         });
         return;
       }
-      if (this.tryImportHarmonyBackup(this.backupText)) {
-        this.showBackupDialog = false;
-        return;
-      }
-      this.importOtpText(this.backupText);
-      this.showBackupDialog = false;
+      this.prepareLocalImportPreview(this.backupText);
     } catch (error) {
       this.toast((error as Error).message);
+    }
+  }
+
+  private prepareLocalImportPreview(text: string): void {
+    const trimmed = text.trim();
+    const root = trimmed.startsWith('{') ? JSON.parse(trimmed) as Record<string, Object> : undefined;
+    const format = root === undefined ? '' : `${root['format'] ?? ''}`;
+    if (format === 'com.liaofl.2fa.harmony.plaintext' || format === 'com.liaofl.2fa.webdav-sync.plaintext' ||
+      (root !== undefined && root['vault'] !== undefined)) {
+      const payload = this.parseHarmonyBackupPayload(trimmed);
+      this.pendingLocalImportOtpCount = payload.accounts.length;
+      this.pendingLocalImportGroupCount = payload.vaultGroups.length;
+      this.pendingLocalImportLoginCount = payload.vaultLogins.length;
+    } else {
+      this.pendingLocalImportOtpCount = this.parseImportText(trimmed).length;
+      this.pendingLocalImportGroupCount = 0;
+      this.pendingLocalImportLoginCount = 0;
+    }
+    this.isLocalImportConflict = false;
+    this.localImportRevision = '';
+    this.pendingLocalImportText = trimmed;
+    this.showBackupDialog = false;
+  }
+
+  private async confirmLocalImport(): Promise<void> {
+    if (this.isLocalImportRunning || this.isWebDavSyncing || !this.isUnlocked || !this.appDataLoaded) {
+      this.toast('请等待同步结束并解锁后重试。');
+      return;
+    }
+    const text = this.pendingLocalImportText;
+    const generation = this.unlockedDataGeneration;
+    this.isLocalImportRunning = true;
+    try {
+      const root = text.startsWith('{') ? JSON.parse(text) as Record<string, Object> : undefined;
+      const format = root === undefined ? '' : `${root['format'] ?? ''}`;
+      if (format !== 'com.liaofl.2fa.harmony.plaintext' && format !== 'com.liaofl.2fa.webdav-sync.plaintext' &&
+        (root === undefined || root['vault'] === undefined)) {
+        this.pendingLocalImportText = '';
+        this.importOtpText(text);
+        return;
+      }
+      const localData: HarmonyBackupPayload = { accounts: this.accounts, vaultGroups: this.vaultGroups,
+        vaultUrls: this.vaultUrls, vaultLogins: this.vaultLogins, deletedOtpTombstones: this.currentOtpTombstones(),
+        deletedVaultTombstones: this.currentVaultTombstones(), deviceId: '' };
+      const local = this.payloadToWebDavSyncText(localData);
+      const choices = this.isLocalImportConflict && this.localImportRevision === local ? this.conflictItems : [];
+      const decisions: WebDavMergeDecisionJson[] = choices.map((item: SyncConflictItem): WebDavMergeDecisionJson => {
+        return { key: item.key, choice: item.choice };
+      });
+      const options: LocalImportOptions = { mode: 'LOCAL_IMPORT', imported_at: new Date().toISOString(), decisions };
+      const result = mergeWebDavSnapshot(local, this.payloadToWebDavSyncText(this.parseHarmonyBackupPayload(text)), JSON.stringify(options));
+      const conflicts = (result['conflicts'] ?? []) as Record<string, Object>[];
+      const missing = conflicts.some((item: Record<string, Object>): boolean =>
+        !choices.some((choice: SyncConflictItem): boolean => choice.key === `${item['key']}`));
+      if (missing) {
+        this.conflictItems = conflicts.map((item: Record<string, Object>): SyncConflictItem => {
+          const key = `${item['key']}`;
+          const previous = choices.find((choice: SyncConflictItem): boolean => choice.key === key);
+          return { key, entityType: key.split(':')[0], title: `${item['title']}`,
+            localSummary: `${item['local_summary']}`, remoteSummary: `${item['remote_summary']}`,
+            localUpdatedAtEpochSeconds: 0, remoteUpdatedAtEpochSeconds: 0,
+            choice: previous === undefined ? 'LOCAL' : previous.choice };
+        });
+        this.localImportRevision = local;
+        this.isLocalImportConflict = true;
+        this.showConflictDialog = true;
+        return;
+      }
+      const delta = this.parseWebDavPayload(result['snapshot'] as Record<string, Object>);
+      const count = delta.accounts.length + delta.vaultGroups.length + delta.vaultUrls.length + delta.vaultLogins.length;
+      if (count > 0) {
+        // 构造独立候选快照，保存成功前不修改页面数据；一次写入包含账号、关联和同步队列。
+        const data: HarmonyAppData = {
+          otpAccounts: this.accounts.filter((a: OtpDisplayAccount): boolean => !delta.accounts.some((v: OtpDisplayAccount): boolean => v.id === a.id)).concat(delta.accounts),
+          vaultGroups: this.vaultGroups.filter((g: VaultGroup): boolean => !delta.vaultGroups.some((v: VaultGroup): boolean => v.id === g.id)).concat(delta.vaultGroups),
+          vaultUrls: this.vaultUrls.filter((u: VaultGroupUrl): boolean => !delta.vaultUrls.some((v: VaultGroupUrl): boolean => v.id === u.id)).concat(delta.vaultUrls),
+          vaultLogins: this.vaultLogins.filter((l: VaultLogin): boolean => !delta.vaultLogins.some((v: VaultLogin): boolean => v.id === l.id))
+            .map((l: VaultLogin): VaultLogin => delta.vaultLogins.some((v: VaultLogin): boolean =>
+              v.linkedOtpAccountId.length > 0 && v.linkedOtpAccountId === l.linkedOtpAccountId) ?
+              this.copyLogin(l, { linkedOtpAccountId: '', updatedAtEpochSeconds: this.now() }) : l).concat(delta.vaultLogins),
+          deletedOtpTombstones: this.deletedOtpTombstones.filter((t: DeletedOtpTombstonePayload): boolean =>
+            !delta.accounts.some((v: OtpDisplayAccount): boolean => v.id === t.accountId || this.accountSecretHash(v) === t.secretHash)),
+          deletedVaultTombstones: this.deletedVaultTombstones.filter((t: DeletedVaultTombstonePayload): boolean =>
+            !(t.entityType === 'GROUP' && delta.vaultGroups.some((v: VaultGroup): boolean => v.id === t.entityId)) &&
+            !(t.entityType === 'URL' && delta.vaultUrls.some((v: VaultGroupUrl): boolean => v.id === t.entityId)) &&
+            !(t.entityType === 'LOGIN' && delta.vaultLogins.some((v: VaultLogin): boolean => v.id === t.entityId))),
+          webDavConfig: this.webDavConfig, syncOutbox: this.syncOutbox.concat([{
+            id: this.newId('sync'), operation: 'BACKUP_IMPORT', operationLabel: '已导入本地备份',
+            entityType: 'BACKUP', entityId: 'local', status: 'PENDING', createdAtEpochSeconds: this.now(),
+            updatedAtEpochSeconds: this.now(), attempts: 0, lastError: '',
+          }]), security: defaultAppData().security,
+        };
+        await OtpStore.saveAppData(getContext(this), data);
+        if (generation === this.unlockedDataGeneration && this.isUnlocked) {
+          this.accounts = this.sortAccounts(data.otpAccounts);
+          this.vaultGroups = this.sortGroups(data.vaultGroups);
+          this.vaultUrls = data.vaultUrls;
+          this.vaultLogins = this.sortLogins(data.vaultLogins);
+          this.deletedOtpTombstones = data.deletedOtpTombstones;
+          this.deletedVaultTombstones = data.deletedVaultTombstones;
+          this.syncOutbox = data.syncOutbox;
+        }
+      }
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked) return;
+      this.pendingLocalImportText = '';
+      this.showConflictDialog = false;
+      this.isLocalImportConflict = false;
+      this.conflictItems = [];
+      this.localImportRevision = '';
+      if (this.isUnlocked) {
+        this.toast(`已完成合并导入，写入 ${count} 条数据。`);
+      }
+    } catch (error) {
+      if (this.isUnlocked) {
+        this.toast(`导入失败，未完成保存，请重试：${(error as Error).message}`);
+      }
+    } finally {
+      this.isLocalImportRunning = false;
     }
   }
 
@@ -1562,31 +1952,11 @@ struct Index {
     }
     try {
       const root = JSON.parse(text) as Record<string, Object>;
-      return `${root['format'] ?? ''}` === 'com.liaofl.2fa.webdav-sync';
+      const format = `${root['format'] ?? ''}`;
+      return format === 'com.liaofl.2fa.webdav-sync' || format === 'com.liaofl.2fa.backup';
     } catch (_error) {
       return false;
     }
-  }
-
-  private tryImportHarmonyBackup(text: string): boolean {
-    const trimmed = text.trim();
-    if (!trimmed.startsWith('{')) {
-      return false;
-    }
-    const root = JSON.parse(trimmed) as Record<string, Object>;
-    const format = `${root['format'] ?? ''}`;
-    if (format !== 'com.liaofl.2fa.harmony.plaintext' && format !== 'com.liaofl.2fa.webdav-sync.plaintext') {
-      return false;
-    }
-    const payload = this.parseHarmonyBackupPayload(text);
-    if (payload.accounts.length === 0 && payload.vaultGroups.length === 0 && payload.vaultUrls.length === 0 && payload.vaultLogins.length === 0) {
-      return false;
-    }
-    this.applyRemotePayload(payload, []);
-    this.enqueueSync('BACKUP_IMPORT', '已导入本地备份', 'BACKUP', 'local');
-    this.saveAll();
-    this.toast(`已导入 ${payload.accounts.length} 个验证码账号和 ${payload.vaultLogins.length} 个密码账号。`);
-    return true;
   }
 
   private parseHarmonyBackupPayload(text: string): HarmonyBackupPayload {
@@ -1596,6 +1966,9 @@ struct Index {
     }
     const root = JSON.parse(trimmed) as Record<string, Object>;
     if (`${root['format'] ?? ''}` === 'com.liaofl.2fa.harmony.plaintext') {
+      if (root['version'] !== 1) {
+        throw new Error('本地备份版本不受支持。');
+      }
       const payload = root['payload'] as Record<string, Object>;
       const accountObjects = (payload['accounts'] ?? []) as Object[];
       const groupObjects = (payload['vaultGroups'] ?? []) as VaultGroup[];
@@ -1626,6 +1999,9 @@ struct Index {
       };
     }
     if (`${root['format'] ?? ''}` === 'com.liaofl.2fa.webdav-sync.plaintext') {
+      if (root['version'] !== 1) {
+        throw new Error('WebDAV 明文备份版本不受支持。');
+      }
       try {
         const decoded = decodePlaintextImport(trimmed);
         const snapshot = decoded['snapshot'] as Record<string, Object>;
@@ -1678,8 +2054,9 @@ struct Index {
     this.webDavExternalUrl = this.webDavConfig.externalUrl;
     this.webDavInternalUrl = this.webDavConfig.internalUrl;
     this.webDavUsername = this.webDavConfig.username;
-    this.webDavPassword = this.webDavConfig.password;
-    this.webDavSyncPassword = this.webDavConfig.syncPassword;
+    this.webDavPassword = '';
+    this.webDavSyncPassword = '';
+    this.webDavSecretsVisible = false;
     this.webDavEnabled = this.webDavConfig.enabled;
     this.webDavAllowUntrustedHttps = this.webDavConfig.allowUntrustedHttps;
     this.showWebDavDialog = true;
@@ -1694,11 +2071,13 @@ struct Index {
       this.toast('WebDAV 用户名不能为空。');
       return;
     }
-    if (this.webDavEnabled && this.webDavPassword.length === 0) {
+    const password = this.webDavPassword.length > 0 ? this.webDavPassword : this.webDavConfig.password;
+    const syncPassword = this.webDavSyncPassword.length > 0 ? this.webDavSyncPassword : this.webDavConfig.syncPassword;
+    if (this.webDavEnabled && password.length === 0) {
       this.toast('WebDAV 密码不能为空。');
       return;
     }
-    if (this.webDavEnabled && this.webDavSyncPassword.length < 8) {
+    if (this.webDavEnabled && syncPassword.length < 8) {
       this.toast('同步加密密码至少需要 8 个字符。');
       return;
     }
@@ -1716,8 +2095,8 @@ struct Index {
       externalUrl,
       internalUrl,
       username: this.webDavUsername.trim(),
-      password: this.webDavPassword,
-      syncPassword: this.webDavSyncPassword,
+      password,
+      syncPassword,
       enabled: this.webDavEnabled,
       allowUntrustedHttps: this.webDavAllowUntrustedHttps,
       updatedAtEpochSeconds: now,
@@ -1727,43 +2106,102 @@ struct Index {
       lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
       deviceId: this.webDavConfig.deviceId,
     };
-    this.enqueueSync('WEBDAV_CONFIG', 'WebDAV 配置已更新', 'WEBDAV', 'config');
+    // 配置变更不是数据变更；新设备应先恢复，不能自动上传空快照覆盖远端。
     this.showWebDavDialog = false;
     this.saveAll();
   }
 
-  private triggerWebDavPush(): void {
-    if (!this.webDavConfig.enabled) {
-      this.toast('请先启用 WebDAV 同步。');
-      return;
-    }
-    if (this.webDavConfig.syncPassword.length < 8) {
-      this.toast('请先配置至少 8 位 WebDAV 同步加密密码。');
+  private testWebDavConnection(): void {
+    if (this.isWebDavSyncing || !this.webDavConfig.enabled) {
       return;
     }
     this.isWebDavSyncing = true;
-    this.enqueueSync('WEBDAV_PUSH', '上传到 WebDAV', 'WEBDAV', 'snapshot');
-    const activeAccountCount = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0).length;
-    const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
-    WebDavSyncService.push(
-      this.webDavConfig,
-      this.createWebDavSyncPayload(true, this.ensureWebDavDeviceId()),
-      this.createWebDavManifest(activeAccountCount, activeLoginCount),
-    ).then((result: WebDavSyncResult) => {
-      this.completePendingSync();
-      this.updateWebDavSuccess(result.endpointUrl, result.etag);
-      this.saveAll();
-      this.toast(`${result.message} ${result.endpointUrl}`);
+    WebDavSyncService.testConnection(this.webDavConfig).then((endpoint: string) => {
+      this.reportWebDavStep(`连接成功：${endpoint}`);
+      this.toast('WebDAV 连接成功。');
     }).catch((error: Error) => {
-      this.markSyncFailure(error.message);
-      this.saveAll();
+      this.reportWebDavStep(error.message);
       this.toast(error.message);
     }).finally(() => {
       this.isWebDavSyncing = false;
     });
   }
 
+  private async triggerWebDavPush(automatic: boolean = false): Promise<void> {
+    if (this.isWebDavSyncing || this.showConflictDialog || !this.appDataLoaded) {
+      return;
+    }
+    // 自动重试有间隔，失败不弹提示，不会每秒反复请求。
+    this.nextAutoSyncAt = this.now() + 15 * 60;
+    this.syncOutbox = expireSyncItems(this.syncOutbox, this.now(), this.webDavOutboxRetrySeconds());
+    if (automatic && !this.syncOutbox.some((item: SyncOutboxItem): boolean => item.status === 'PENDING')) {
+      await this.saveAll(true);
+      return;
+    }
+    if (!this.webDavConfig.enabled) {
+      if (!automatic) this.toast('请先启用 WebDAV 同步。');
+      return;
+    }
+    if (this.webDavConfig.syncPassword.length < 8) {
+      if (!automatic) this.toast('请先配置至少 8 位 WebDAV 同步加密密码。');
+      return;
+    }
+    if (!this.hasActiveBackupData() && this.currentOtpTombstones().length === 0 &&
+      this.currentVaultTombstones().length === 0) {
+      if (!automatic) this.toast('本机没有可上传的数据，请先从远端恢复。');
+      return;
+    }
+    this.isWebDavSyncing = true;
+    if (!automatic) {
+      this.enqueueSync('WEBDAV_PUSH', '上传到 WebDAV', 'WEBDAV', 'snapshot');
+    }
+    this.nextAutoSyncAt = this.now() + 15 * 60;
+    const uploadedIds = this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.status === 'PENDING')
+      .map((item: SyncOutboxItem): string => item.id);
+    try {
+      // 待同步记录必须先持久化；否则上传成功但本机落盘失败会丢失重试依据。
+      if (!await this.saveAll(true)) {
+        throw new Error('本地待同步状态未能持久化，已取消本次上传。');
+      }
+      const deviceId = this.ensureWebDavDeviceId();
+      const config = this.webDavConfig;
+      const activeAccountCount = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0).length;
+      const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
+      const result = await WebDavSyncService.push(
+        config,
+        this.createWebDavSyncPayload(true, deviceId),
+        this.createWebDavManifest(activeAccountCount, activeLoginCount),
+      );
+      // 请求期间若更换同步配置，旧服务器的成功不能确认新配置下的待同步数据。
+      const pendingBeforeSuccess = this.syncOutbox;
+      const sameConfig = this.webDavConfig === config;
+      if (sameConfig) {
+        this.syncOutbox = completeSyncItems(this.syncOutbox, uploadedIds);
+        this.updateWebDavSuccess(result.endpointUrl, result.etag);
+      }
+      if (!await this.saveAll(true)) {
+        this.syncOutbox = pendingBeforeSuccess;
+        if (sameConfig) this.webDavConfig = config;
+        throw new Error('远端上传成功，但本地状态未保存；将保留待同步记录以便重试。');
+      }
+      if (!automatic) this.toast(`${result.message} ${result.endpointUrl}`);
+    } catch (error) {
+      this.markSyncFailure((error as Error).message, uploadedIds);
+      await this.saveAll(true);
+      if (!automatic) this.toast((error as Error).message);
+    } finally {
+      this.isWebDavSyncing = false;
+      // 上传期间新增的数据继续同步；原请求失败则沿用重试间隔。
+      if (this.syncOutbox.some((item: SyncOutboxItem): boolean =>
+        item.status === 'PENDING' && uploadedIds.indexOf(item.id) < 0)) {
+        this.nextAutoSyncAt = this.now() + 5;
+      }
+    }
+  }
+
   private triggerWebDavPull(): void {
+    if (this.isWebDavSyncing || this.showConflictDialog || !this.isUnlocked || !this.appDataLoaded || !this.isForeground) return;
+    const generation = this.unlockedDataGeneration;
     if (!this.webDavConfig.enabled) {
       this.toast('请先启用 WebDAV 同步。');
       return;
@@ -1775,7 +2213,10 @@ struct Index {
     this.isWebDavSyncing = true;
     this.webDavDiagnosticLines = [];
     this.reportWebDavStep('开始从远端恢复。');
-    WebDavSyncService.pull(this.webDavConfig, (message: string) => this.reportWebDavStep(message)).then((result: WebDavPullResult) => {
+    WebDavSyncService.pull(this.webDavConfig, (message: string) => {
+      if (generation === this.unlockedDataGeneration && this.isUnlocked && this.isForeground) this.reportWebDavStep(message);
+    }).then(async (result: WebDavPullResult): Promise<void> => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.appDataLoaded || !this.isForeground) return;
       this.reportWebDavStep('步骤5 指令：解析远端备份 JSON。提示：开始。');
       let payload: HarmonyBackupPayload;
       try {
@@ -1784,7 +2225,12 @@ struct Index {
         throw new Error(`步骤5 指令：解析远端备份 JSON。提示：停止：${(error as Error).message}`);
       }
       payload = this.normalizeRemotePayloadOtpLinks(payload);
-      this.reportWebDavStep(`步骤5 提示：解析成功，验证码 ${payload.accounts.length} 个，密码账号 ${payload.vaultLogins.length} 个。`);
+      const remoteLinkedLoginCount = payload.vaultLogins.filter((login: VaultLogin): boolean => login.linkedOtpAccountId.length > 0).length;
+      this.reportWebDavStep(`步骤5 提示：解析成功，验证码 ${payload.accounts.length} 个，密码分组 ${payload.vaultGroups.length} 个，密码账号 ${payload.vaultLogins.length} 个，其中关联 2FA ${remoteLinkedLoginCount} 个。`);
+      if (payload.accounts.length === 0 && payload.vaultGroups.length === 0 && payload.vaultLogins.length === 0 &&
+        payload.deletedOtpTombstones.length === 0 && payload.deletedVaultTombstones.length === 0) {
+        throw new Error('远端快照为空，未更改本地数据；请确认安卓端备份仍在此 WebDAV 地址。');
+      }
       this.reportWebDavStep('步骤6 指令：检查本地与远端冲突。提示：开始。');
       const conflicts = this.buildSyncConflicts(payload);
       this.reportWebDavStep(`步骤6 提示：发现 ${conflicts.length} 条冲突。`);
@@ -1804,17 +2250,16 @@ struct Index {
       }
       this.reportWebDavStep('步骤7 指令：写入本地数据。提示：开始。');
       try {
-        this.applyRemotePayload(payload, []);
-        this.updateWebDavSuccess(result.endpointUrl, result.etag);
-        this.saveAll();
+        await this.persistWebDavRestore(payload, [], result.endpointUrl, result.etag, false);
       } catch (error) {
         throw new Error(`步骤7 指令：写入本地数据。提示：停止：${(error as Error).message}`);
       }
-      this.reportWebDavStep('步骤7 提示：本地写入完成。');
-      this.toast(`已从 WebDAV 同步：${result.endpointUrl}`);
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
+      const localLinkedLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.linkedOtpAccountId.length > 0).length;
+      this.reportWebDavStep(`步骤7 提示：本地写入完成，当前验证码 ${this.activeOtpCount()} 个，密码分组 ${this.vaultGroups.length} 个，密码账号 ${this.vaultLogins.length} 个，其中关联 2FA ${localLinkedLoginCount} 个。`);
+      this.toast(`已从 WebDAV 同步：${this.activeOtpCount()} 个验证码，${this.vaultLogins.length} 个密码账号。`);
     }).catch((error: Error) => {
-      this.markSyncFailure(error.message);
-      this.saveAll();
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.reportWebDavStep(`停止：${error.message}`);
       this.toast('从远端恢复失败，请查看 WebDAV 诊断日志。');
     }).finally(() => {
@@ -1840,40 +2285,8 @@ struct Index {
       this.createWebDavPlaintextBackupText(),
       folderName,
     ).then((result: WebDavSyncResult) => {
-      this.webDavConfig = {
-        externalUrl: this.webDavConfig.externalUrl,
-        internalUrl: this.webDavConfig.internalUrl,
-        username: this.webDavConfig.username,
-        password: this.webDavConfig.password,
-        syncPassword: this.webDavConfig.syncPassword,
-        enabled: this.webDavConfig.enabled,
-        allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
-        updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
-        lastSuccessAtEpochSeconds: this.now(),
-        lastError: '',
-        lastEndpointUrl: result.endpointUrl,
-        lastRemoteEtag: result.etag,
-        deviceId: this.webDavConfig.deviceId,
-      };
-      this.saveAll();
       this.toast(`${result.message} ${result.endpointUrl}`);
     }).catch((error: Error) => {
-      this.webDavConfig = {
-        externalUrl: this.webDavConfig.externalUrl,
-        internalUrl: this.webDavConfig.internalUrl,
-        username: this.webDavConfig.username,
-        password: this.webDavConfig.password,
-        syncPassword: this.webDavConfig.syncPassword,
-        enabled: this.webDavConfig.enabled,
-        allowUntrustedHttps: this.webDavConfig.allowUntrustedHttps,
-        updatedAtEpochSeconds: this.webDavConfig.updatedAtEpochSeconds,
-        lastSuccessAtEpochSeconds: this.webDavConfig.lastSuccessAtEpochSeconds,
-        lastError: error.message,
-        lastEndpointUrl: this.webDavConfig.lastEndpointUrl,
-        lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
-        deviceId: this.webDavConfig.deviceId,
-      };
-      this.saveAll();
       this.toast(error.message);
     }).finally(() => {
       this.isWebDavSyncing = false;
@@ -1881,12 +2294,15 @@ struct Index {
   }
 
   private triggerWebDavPlaintextRestorePicker(): void {
+    if (this.isWebDavSyncing || !this.isUnlocked || !this.appDataLoaded || !this.isForeground) return;
+    const generation = this.unlockedDataGeneration;
     if (this.webDavConfig.internalUrl.trim().length === 0) {
       this.toast('请先配置 WebDAV 内网地址。');
       return;
     }
     this.isWebDavSyncing = true;
     WebDavSyncService.listInternalPlaintextBackupFolders(this.webDavConfig).then((folders: WebDavPlaintextBackupFolder[]) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       if (folders.length === 0) {
         this.toast('未找到 WebDAV 明文备份目录。');
         return;
@@ -1896,6 +2312,7 @@ struct Index {
       this.pendingWebDavRestoreFolderUrl = '';
       this.showWebDavRestoreDialog = true;
     }).catch((error: Error) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.toast(error.message);
     }).finally(() => {
       this.isWebDavSyncing = false;
@@ -1908,6 +2325,8 @@ struct Index {
   }
 
   private confirmWebDavPlaintextRestore(): void {
+    if (this.isWebDavSyncing || !this.isUnlocked || !this.appDataLoaded || !this.isForeground) return;
+    const generation = this.unlockedDataGeneration;
     const folder = this.webDavRestoreFolders.find((item: WebDavPlaintextBackupFolder): boolean => {
       return item.url === this.pendingWebDavRestoreFolderUrl;
     });
@@ -1920,20 +2339,27 @@ struct Index {
     WebDavSyncService.pullInternalPlaintextBackup(
       this.webDavConfig,
       folder,
-      (message: string) => this.reportWebDavStep(message),
-    ).then((result: WebDavPullResult) => {
+      (message: string) => {
+        if (generation === this.unlockedDataGeneration && this.isUnlocked && this.isForeground) this.reportWebDavStep(message);
+      },
+    ).then(async (result: WebDavPullResult): Promise<void> => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.appDataLoaded || !this.isForeground) return;
       this.reportWebDavStep('步骤3 指令：解析明文备份。提示：开始。');
       const payload = this.parseHarmonyBackupPayload(result.backupText);
       this.reportWebDavStep(`步骤3 提示：解析成功，验证码 ${payload.accounts.length} 个，密码账号 ${payload.vaultLogins.length} 个。`);
-      this.replaceLocalPayload(payload);
-      this.updateWebDavSuccess(result.endpointUrl, result.etag);
-      this.syncOutbox = [];
-      this.saveAll();
+      if (payload.accounts.length === 0 && payload.vaultGroups.length === 0 && payload.vaultLogins.length === 0) {
+        throw new Error('备份内容为空，未覆盖本地数据。');
+      }
+      await this.persistWebDavRestore(payload, [], result.endpointUrl, result.etag, true);
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.showWebDavRestoreDialog = false;
       this.pendingWebDavRestoreFolderName = '';
       this.pendingWebDavRestoreFolderUrl = '';
-      this.toast(`已从 ${folder.name} 覆盖恢复：${payload.accounts.length} 个验证码，${payload.vaultLogins.length} 个账号。`);
+      if (this.isUnlocked) {
+        this.toast(`已从 ${folder.name} 覆盖恢复：${payload.accounts.length} 个验证码，${payload.vaultLogins.length} 个账号。`);
+      }
     }).catch((error: Error) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.reportWebDavStep(`停止：${error.message}`);
       this.toast(error.message);
     }).finally(() => {
@@ -1968,7 +2394,8 @@ struct Index {
     const activeGroups = this.vaultGroups.filter((group: VaultGroup): boolean => group.deletedAtEpochSeconds === 0);
     const activeGroupIds = activeGroups.map((group: VaultGroup): string => group.id);
     const activeUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => activeGroupIds.indexOf(url.groupId) >= 0);
-    const activeLogins = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0);
+    const activeLogins = this.vaultLogins.filter((login: VaultLogin): boolean =>
+      login.deletedAtEpochSeconds === 0 && activeGroupIds.indexOf(login.groupId) >= 0);
     const payload: WebDavSyncPayloadJson = {
       schema_version: 1,
       device_id: deviceId,
@@ -2762,6 +3189,58 @@ struct Index {
     });
   }
 
+  // 与 Android 的恢复事务对齐：先规划独立快照，落盘成功后才提交到页面。
+  private async persistWebDavRestore(
+    payload: HarmonyBackupPayload, conflicts: SyncConflictItem[], endpointUrl: string, etag: string, replace: boolean,
+  ): Promise<void> {
+    if (!this.isUnlocked || !this.appDataLoaded || !this.isForeground) {
+      throw new Error('恢复已取消，请解锁后重新恢复。');
+    }
+    const generation = this.unlockedDataGeneration;
+    const before: HarmonyAppData = {
+      otpAccounts: this.accounts, vaultGroups: this.vaultGroups, vaultUrls: this.vaultUrls, vaultLogins: this.vaultLogins,
+      deletedOtpTombstones: this.deletedOtpTombstones, deletedVaultTombstones: this.deletedVaultTombstones,
+      webDavConfig: this.webDavConfig, syncOutbox: this.syncOutbox, security: defaultAppData().security,
+    };
+    let candidate: HarmonyAppData;
+    try {
+      if (replace) {
+        this.replaceLocalPayload(payload);
+        this.syncOutbox = [];
+      } else {
+        this.applyRemotePayload(payload, conflicts);
+        if (conflicts.length > 0) this.clearRemoteAcceptedPendingItems(conflicts);
+      }
+      this.updateWebDavSuccess(endpointUrl, etag);
+      this.applyRetentionPolicy();
+      candidate = {
+        otpAccounts: this.accounts, vaultGroups: this.vaultGroups, vaultUrls: this.vaultUrls, vaultLogins: this.vaultLogins,
+        deletedOtpTombstones: this.deletedOtpTombstones, deletedVaultTombstones: this.deletedVaultTombstones,
+        webDavConfig: this.webDavConfig, syncOutbox: this.syncOutbox, security: before.security,
+      };
+    } finally {
+      this.accounts = before.otpAccounts;
+      this.vaultGroups = before.vaultGroups;
+      this.vaultUrls = before.vaultUrls;
+      this.vaultLogins = before.vaultLogins;
+      this.deletedOtpTombstones = before.deletedOtpTombstones;
+      this.deletedVaultTombstones = before.deletedVaultTombstones;
+      this.webDavConfig = before.webDavConfig;
+      this.syncOutbox = before.syncOutbox;
+    }
+    await OtpStore.saveAppData(getContext(this), candidate);
+    if (generation === this.unlockedDataGeneration && this.isUnlocked && this.appDataLoaded && this.isForeground) {
+      this.accounts = candidate.otpAccounts;
+      this.vaultGroups = candidate.vaultGroups;
+      this.vaultUrls = candidate.vaultUrls;
+      this.vaultLogins = candidate.vaultLogins;
+      this.deletedOtpTombstones = candidate.deletedOtpTombstones;
+      this.deletedVaultTombstones = candidate.deletedVaultTombstones;
+      this.webDavConfig = candidate.webDavConfig;
+      this.syncOutbox = candidate.syncOutbox;
+    }
+  }
+
   private filterAccountsByLocalTombstones(accounts: OtpDisplayAccount[]): OtpDisplayAccount[] {
     const tombstones = this.currentOtpTombstones();
     return accounts.filter((account: OtpDisplayAccount): boolean => {
@@ -2798,7 +3277,8 @@ struct Index {
       accounts: payload.accounts,
       vaultGroups: payload.vaultGroups,
       vaultUrls: payload.vaultUrls,
-      vaultLogins: this.sanitizeLoginOtpLinks(payload.vaultLogins, payload.accounts, this.accounts),
+      // 新设备本地 OTP 为空时必须先保留远端关联；最终合并后再映射稳定的本地 OTP id。
+      vaultLogins: this.sanitizeLoginOtpLinks(payload.vaultLogins, payload.accounts, payload.accounts),
       deletedOtpTombstones: payload.deletedOtpTombstones,
       deletedVaultTombstones: payload.deletedVaultTombstones,
       deviceId: payload.deviceId,
@@ -3007,7 +3487,13 @@ struct Index {
     });
   }
 
-  private confirmConflictChoices(): void {
+  private async confirmConflictChoices(): Promise<void> {
+    if (!this.isUnlocked || !this.appDataLoaded || !this.isForeground) return;
+    const generation = this.unlockedDataGeneration;
+    if (this.isLocalImportConflict) {
+      await this.confirmLocalImport();
+      return;
+    }
     const payload: HarmonyBackupPayload = {
       accounts: this.pendingRemoteAccounts,
       vaultGroups: this.pendingRemoteGroups,
@@ -3017,9 +3503,13 @@ struct Index {
       deletedVaultTombstones: this.pendingRemoteVaultTombstones,
       deviceId: '',
     };
-    this.applyRemotePayload(payload, this.conflictItems);
-    this.clearRemoteAcceptedPendingItems(this.conflictItems);
-    this.updateWebDavSuccess(this.pendingPullEndpointUrl, this.pendingPullEtag);
+    try {
+      await this.persistWebDavRestore(payload, this.conflictItems, this.pendingPullEndpointUrl, this.pendingPullEtag, false);
+    } catch (error) {
+      if (this.isUnlocked) this.toast(`本地数据未能持久化：${(error as Error).message}`);
+      return;
+    }
+    if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
     this.showConflictDialog = false;
     this.pendingRemoteAccounts = [];
     this.pendingRemoteGroups = [];
@@ -3030,8 +3520,7 @@ struct Index {
     this.pendingPullEndpointUrl = '';
     this.pendingPullEtag = '';
     this.conflictItems = [];
-    this.saveAll();
-    this.toast('冲突已按选择同步。');
+    if (this.isUnlocked) this.toast('冲突已按选择同步。');
   }
 
   private copyConflictItem(item: SyncConflictItem, choice: string): SyncConflictItem {
@@ -3163,6 +3652,7 @@ struct Index {
 
   private enqueueSync(operation: string, label: string, entityType: string, entityId: string): void {
     const now = this.now();
+    this.nextAutoSyncAt = now + 5;
     let operationLabel = label;
     try {
       const rustLabel = syncOperationLabel(operation);
@@ -3183,15 +3673,11 @@ struct Index {
     }]);
   }
 
-  private completePendingSync(): void {
-    this.syncOutbox = this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.status !== 'PENDING');
-  }
-
-  private markSyncFailure(message: string): void {
+  private markSyncFailure(message: string, attemptedIds: string[] = []): void {
     const now = this.now();
     const retrySeconds = this.webDavOutboxRetrySeconds();
     this.syncOutbox = this.syncOutbox.map((item: SyncOutboxItem): SyncOutboxItem => {
-      if (item.status !== 'PENDING') {
+      if (item.status !== 'PENDING' || (attemptedIds.length > 0 && attemptedIds.indexOf(item.id) < 0)) {
         return item;
       }
       return {
@@ -3920,23 +4406,18 @@ struct Index {
               action: () => this.openLoginForm(login),
             },
             {
+              value: '扫码关联 2FA',
+              action: () => this.startCameraScan(login),
+            },
+            {
               value: '删除',
               action: () => this.requestDeleteLogin(login),
             },
           ])
       }
       Row() {
-        if (login.username.length > 0) {
-          Button('复制用户名')
-            .height(30)
-            .backgroundColor(Color.Transparent)
-            .fontColor(APP_BLUE)
-            .borderRadius(15)
-            .onClick(() => this.copySensitiveText(login.username, '用户名'))
-        }
         Button('复制密码')
           .height(30)
-          .margin({ left: login.username.length > 0 ? 16 : 0 })
           .backgroundColor(Color.Transparent)
           .fontColor(APP_BLUE)
           .borderRadius(15)
@@ -4123,6 +4604,17 @@ struct Index {
           .onClick(() => this.triggerWebDavPull())
       }
       .margin({ top: 14 })
+      Row({ space: 10 }) {
+        Button('测试连接')
+          .enabled(this.webDavConfig.enabled && !this.isWebDavSyncing)
+          .onClick(() => this.testWebDavConnection())
+        Button('同步详情')
+          .onClick(() => {
+            this.syncOutbox = expireSyncItems(this.syncOutbox, this.now(), this.webDavOutboxRetrySeconds());
+            this.showSyncDetails = true;
+          })
+      }
+      .margin({ top: 10 })
       Button('内网明文备份')
         .height(38)
         .backgroundColor('#ECFDF5')
@@ -4130,7 +4622,7 @@ struct Index {
         .borderRadius(19)
         .margin({ top: 10 })
         .enabled(!this.isWebDavSyncing)
-        .onClick(() => this.triggerWebDavInternalPlaintextBackup())
+        .onClick(() => this.showPlaintextWebDavBackupConfirm = true)
       Button('WebDAV 备份恢复')
         .height(38)
         .backgroundColor('#FEF2F2')
@@ -4186,6 +4678,54 @@ struct Index {
     .borderRadius(8)
     .border({ width: 1, color: APP_BORDER })
     .width('100%')
+  }
+
+  @Builder
+  private SyncDetailsDialog() {
+    this.ModalScrim()
+    Column({ space: 12 }) {
+      Text('同步详情').fontSize(20).fontWeight(FontWeight.Bold)
+      Scroll() {
+        Column({ space: 12 }) {
+          if (this.syncOutbox.length === 0) {
+            Text('暂无待同步或已放弃记录。')
+          }
+          ForEach(this.syncOutbox, (item: SyncOutboxItem) => {
+            Column({ space: 4 }) {
+              Text(item.operationLabel).fontWeight(FontWeight.Bold)
+              Text(`${item.status === 'EXPIRED' ? '已放弃' : '待同步'} · 尝试 ${item.attempts} 次`)
+              Text(`${item.entityType} · ${item.entityId}`).fontSize(12)
+              Text(new Date(item.updatedAtEpochSeconds * 1000).toLocaleString()).fontSize(12)
+              if (item.lastError.length > 0) {
+                Text(item.lastError).fontColor(APP_RED).fontSize(12)
+              }
+            }.width('100%').alignItems(HorizontalAlign.Start)
+          }, (item: SyncOutboxItem) => item.id)
+        }.width('100%')
+      }.height(300).width('100%')
+      Row({ space: 8 }) {
+        Button('复制详情').enabled(this.syncOutbox.length > 0).onClick(() => {
+          const details = this.syncOutbox.map((item: SyncOutboxItem): string =>
+            `${item.operationLabel}\n${item.status} · 尝试 ${item.attempts} 次\n${item.entityType} · ${item.entityId}\n${new Date(item.updatedAtEpochSeconds * 1000).toLocaleString()}\n${item.lastError}`).join('\n\n');
+          this.copySensitiveText(details, '同步详情');
+        })
+        Button('清除已放弃')
+          .enabled(this.syncOutbox.some((item: SyncOutboxItem): boolean => item.status === 'EXPIRED'))
+          .onClick(() => {
+            this.syncOutbox = this.syncOutbox.filter((item: SyncOutboxItem): boolean => item.status !== 'EXPIRED');
+            this.saveAll();
+          })
+      }
+      Row({ space: 8 }) {
+        Button('立即重试')
+          .enabled(this.webDavConfig.enabled && !this.isWebDavSyncing &&
+            this.syncOutbox.some((item: SyncOutboxItem): boolean => item.status === 'PENDING'))
+          .onClick(() => this.triggerWebDavPush())
+        Button('关闭').onClick(() => this.showSyncDetails = false)
+      }
+    }
+    .padding(20).width('92%').backgroundColor(CARD_BACKGROUND).borderRadius(12)
+    .align(Alignment.Center).zIndex(40)
   }
 
   @Builder
@@ -4284,7 +4824,7 @@ struct Index {
         .fontColor(APP_RED)
         .borderRadius(16)
         .margin({ left: 8 })
-        .onClick(() => this.permanentlyDelete(account))
+        .onClick(() => this.pendingPermanentDeleteAccountId = account.id)
     }
     .margin({ top: 8 })
     .width('100%')
@@ -4316,7 +4856,7 @@ struct Index {
         .fontColor(APP_RED)
         .borderRadius(16)
         .margin({ left: 8 })
-        .onClick(() => this.permanentlyDeleteGroup(group))
+        .onClick(() => this.pendingPermanentDeleteGroupId = group.id)
     }
     .margin({ top: 8 })
     .width('100%')
@@ -4341,7 +4881,7 @@ struct Index {
         .fontColor(APP_RED)
         .borderRadius(16)
         .margin({ left: 8 })
-        .onClick(() => this.permanentlyDeleteLogin(login))
+        .onClick(() => this.pendingPermanentDeleteLoginId = login.id)
     }
     .margin({ top: 8 })
     .width('100%')
@@ -4456,7 +4996,9 @@ struct Index {
             .margin({ left: 12 })
             .backgroundColor(APP_BLUE)
             .fontColor(Color.White)
-            .onClick(() => this.submitForm())
+            .onClick(() => {
+              this.submitForm();
+            })
         }
         .margin({ top: 18 })
       }
@@ -4534,7 +5076,9 @@ struct Index {
             .margin({ left: 12 })
             .backgroundColor(APP_BLUE)
             .fontColor(Color.White)
-            .onClick(() => this.submitGroup())
+            .onClick(() => {
+              this.submitGroup();
+            })
         }
         .margin({ top: 18 })
       }
@@ -4578,7 +5122,9 @@ struct Index {
             .margin({ left: 12 })
             .backgroundColor(APP_BLUE)
             .fontColor(Color.White)
-            .onClick(() => this.submitGroupUrl())
+            .onClick(() => {
+              this.submitGroupUrl();
+            })
         }
         .margin({ top: 18 })
       }
@@ -4613,6 +5159,10 @@ struct Index {
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.loginPassword = value)
+        TextArea({ text: this.loginNotes, placeholder: '备注' })
+          .height(88)
+          .margin({ top: 10 })
+          .onChange((value: string) => this.loginNotes = value)
         Column() {
           Text('关联已有 2FA（单选）')
             .fontSize(14)
@@ -4626,27 +5176,32 @@ struct Index {
               .margin({ top: 8 })
               .width('100%')
           } else {
-            ForEach(this.availableOtpAccountsForLogin(this.editingLoginId), (account: OtpDisplayAccount) => {
-              Button(`${account.issuer} / ${account.accountName}`)
-                .height(38)
-                .width('100%')
-                .backgroundColor(this.loginOtpId === account.id ? '#ECFDF5' : '#F3F4F6')
-                .fontColor(this.loginOtpId === account.id ? APP_GREEN : APP_TEXT)
-                .borderRadius(19)
-                .margin({ top: 8 })
-                .onClick(() => {
-                  this.loginOtpId = this.loginOtpId === account.id ? '' : account.id;
-                })
-            }, (account: OtpDisplayAccount) => account.id)
+            Scroll() {
+              Column() {
+                ForEach(this.availableOtpAccountsForLogin(this.editingLoginId), (account: OtpDisplayAccount) => {
+                  Button(`${account.issuer} / ${account.accountName}`)
+                    .height(38)
+                    .width('100%')
+                    .backgroundColor(this.loginOtpId === account.id ? '#ECFDF5' : '#F3F4F6')
+                    .fontColor(this.loginOtpId === account.id ? APP_GREEN : APP_TEXT)
+                    .borderRadius(19)
+                    .margin({ top: 8 })
+                    .onClick(() => {
+                      this.loginOtpId = this.loginOtpId === account.id ? '' : account.id;
+                    })
+                }, (account: OtpDisplayAccount) => account.id)
+              }
+              .width('100%')
+              .padding({ right: 8 })
+            }
+            .height(Math.min(this.availableOtpAccountsForLogin(this.editingLoginId).length * 46, 200))
+            .width('100%')
+            .scrollBar(BarState.Auto)
           }
         }
         .alignItems(HorizontalAlign.Start)
         .margin({ top: 12 })
         .width('100%')
-        TextArea({ text: this.loginNotes, placeholder: '备注' })
-          .height(88)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.loginNotes = value)
         Row() {
           Button('取消')
             .height(42)
@@ -4660,7 +5215,9 @@ struct Index {
             .margin({ left: 12 })
             .backgroundColor(APP_BLUE)
             .fontColor(Color.White)
-            .onClick(() => this.submitLogin())
+            .onClick(() => {
+              this.submitLogin();
+            })
         }
         .margin({ top: 18 })
       }
@@ -4675,7 +5232,55 @@ struct Index {
 
   @Builder
   private DuplicateOverlay() {
-    this.ConfirmOverlay('此密钥已存在，是否覆盖', '覆盖会更新已有账号的信息。', '覆盖', () => this.submitForm(true), () => this.pendingDuplicateId = '')
+    this.ConfirmOverlay('此密钥已存在，是否覆盖', '覆盖会更新已有账号的信息。', '覆盖', () => {
+      this.submitForm(true);
+    }, () => this.pendingDuplicateId = '')
+  }
+
+  @Builder
+  private DuplicateLoginOverlay() {
+    Stack() {
+      this.ModalScrim()
+      Column() {
+        Text('账号已存在')
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(APP_TEXT)
+        Text('当前分组已有相同标题和用户名的账号。可以保留两条记录，或覆盖已有记录。')
+          .fontSize(14)
+          .fontColor(APP_MUTED)
+          .margin({ top: 8 })
+        Row({ space: 8 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .backgroundColor('#F3F4F6')
+            .fontColor(APP_TEXT)
+            .onClick(() => this.pendingDuplicateLoginId = '')
+          Button('新增')
+            .layoutWeight(1)
+            .backgroundColor(APP_BLUE)
+            .fontColor(Color.White)
+            .onClick(() => {
+              this.submitLogin(false, true);
+            })
+          Button('覆盖')
+            .layoutWeight(1)
+            .backgroundColor(APP_RED)
+            .fontColor(Color.White)
+            .onClick(() => {
+              this.submitLogin(true);
+            })
+        }
+        .margin({ top: 18 })
+        .width('100%')
+      }
+      .padding(20)
+      .backgroundColor(CARD_BACKGROUND)
+      .borderRadius(12)
+      .width('90%')
+    }
+    .width('100%')
+    .height('100%')
   }
 
   @Builder
@@ -4714,10 +5319,67 @@ struct Index {
           `“${group.name}”包含 ${this.visibleLogins(group.id).length} 个账号密码。继续后会将该分组和组内账号移入回收站，并同步到 WebDAV。30 天内可以恢复。` :
           `确认将空分组“${group.name}”移入回收站？将同步到 WebDAV。`,
         '删除',
-        () => this.confirmDeleteGroup(),
+        () => {
+          if (this.activeLogins(group.id).length === 0) {
+            this.confirmDeleteGroup();
+            return;
+          }
+          this.requestSystemAuth(
+            '删除账号分组',
+            '删除分组身份验证失败。',
+            () => this.confirmDeleteGroup(),
+          );
+        },
         () => this.pendingDeleteGroupId = '',
       )
     }, (group: VaultGroup) => group.id)
+  }
+
+  @Builder
+  private PermanentDeleteOverlays() {
+    ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === this.pendingPermanentDeleteAccountId), (account: OtpDisplayAccount) => {
+      this.ConfirmOverlay(
+        '彻底删除验证码账号',
+        `确认彻底删除“${account.issuer} / ${account.accountName}”？此操作不能撤销。`,
+        '彻底删除',
+        () => {
+          this.pendingPermanentDeleteAccountId = '';
+          this.permanentlyDelete(account);
+        },
+        () => this.pendingPermanentDeleteAccountId = '',
+      )
+    }, (account: OtpDisplayAccount) => account.id)
+    ForEach(this.vaultGroups.filter((group: VaultGroup): boolean => group.id === this.pendingPermanentDeleteGroupId), (group: VaultGroup) => {
+      this.ConfirmOverlay(
+        '彻底删除密码分组',
+        `确认彻底删除“${group.name}”？将同时删除 ${this.visibleUrls(group.id).length} 个网站地址和 ${this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === group.id).length} 个账号密码，此操作不能撤销。`,
+        '彻底删除',
+        () => {
+          const deleteGroup = (): void => {
+            this.pendingPermanentDeleteGroupId = '';
+            this.permanentlyDeleteGroup(group);
+          };
+          if (this.vaultLogins.some((login: VaultLogin): boolean => login.groupId === group.id)) {
+            this.requestSystemAuth('彻底删除账号分组', '彻底删除分组身份验证失败。', deleteGroup);
+          } else {
+            deleteGroup();
+          }
+        },
+        () => this.pendingPermanentDeleteGroupId = '',
+      )
+    }, (group: VaultGroup) => group.id)
+    ForEach(this.vaultLogins.filter((login: VaultLogin): boolean => login.id === this.pendingPermanentDeleteLoginId), (login: VaultLogin) => {
+      this.ConfirmOverlay(
+        '彻底删除密码账号',
+        `确认彻底删除“${login.title}”？此操作不能撤销。`,
+        '彻底删除',
+        () => {
+          this.pendingPermanentDeleteLoginId = '';
+          this.permanentlyDeleteLogin(login);
+        },
+        () => this.pendingPermanentDeleteLoginId = '',
+      )
+    }, (login: VaultLogin) => login.id)
   }
 
   @Builder
@@ -4945,19 +5607,9 @@ struct Index {
           .width('100%')
 
           Row() {
-            if (login.username.length > 0) {
-              Button('复制用户名')
-                .height(36)
-                .layoutWeight(1)
-                .backgroundColor('#EFF6FF')
-                .fontColor(APP_BLUE)
-                .borderRadius(18)
-                .onClick(() => this.copySensitiveText(login.username, '用户名'))
-            }
             Button('复制密码')
               .height(36)
               .layoutWeight(1)
-              .margin({ left: login.username.length > 0 ? 10 : 0 })
               .backgroundColor('#EFF6FF')
               .fontColor(APP_BLUE)
               .borderRadius(18)
@@ -5167,10 +5819,6 @@ struct Index {
           .height(44)
           .margin({ top: 14 })
           .onChange((value: string) => this.backupPassword = value)
-        TextArea({ text: this.backupText, placeholder: '备份 JSON 或 otpauth 文本' })
-          .height(220)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.backupText = value)
         Row() {
           Button('取消')
             .height(42)
@@ -5179,13 +5827,6 @@ struct Index {
             .fontColor(APP_TEXT)
             .onClick(() => this.showBackupDialog = false)
           if (this.backupMode === 'export') {
-            Button('复制导出')
-              .height(42)
-              .layoutWeight(1)
-              .margin({ left: 12 })
-              .backgroundColor('#EFF6FF')
-              .fontColor(APP_BLUE)
-              .onClick(() => this.exportBackupToClipboard())
             Button('保存文件')
               .height(42)
               .layoutWeight(1)
@@ -5201,13 +5842,6 @@ struct Index {
               .backgroundColor('#EFF6FF')
               .fontColor(APP_BLUE)
               .onClick(() => this.importBackupFromFile())
-            Button('导入文本')
-              .height(42)
-              .layoutWeight(1)
-              .margin({ left: 12 })
-              .backgroundColor(APP_BLUE)
-              .fontColor(Color.White)
-              .onClick(() => this.importBackupText())
           }
         }
         .margin({ top: 18 })
@@ -5248,14 +5882,32 @@ struct Index {
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.webDavUsername = value)
-        TextInput({ text: this.webDavPassword, placeholder: 'WebDAV 密码' })
+        TextInput({ text: this.webDavPassword, placeholder: 'WebDAV 密码（留空保持不变）' })
+          .type(this.webDavSecretsVisible ? InputType.Normal : InputType.Password)
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.webDavPassword = value)
-        TextInput({ text: this.webDavSyncPassword, placeholder: '同步加密密码' })
+        TextInput({ text: this.webDavSyncPassword, placeholder: '同步加密密码（留空保持不变）' })
+          .type(this.webDavSecretsVisible ? InputType.Normal : InputType.Password)
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.webDavSyncPassword = value)
+        if (this.webDavConfig.password.length > 0 && this.webDavConfig.syncPassword.length > 0) {
+          Button(this.webDavSecretsVisible ? '已显示已保存密码' : '验证后查看已保存密码')
+            .height(38)
+            .margin({ top: 10 })
+            .backgroundColor('#EFF6FF')
+            .fontColor(APP_BLUE)
+            .borderRadius(19)
+            .onClick(() => {
+              if (this.webDavSecretsVisible) return;
+              this.requestSystemAuth('查看 WebDAV 密码', '查看密码身份验证失败。', () => {
+                this.webDavPassword = this.webDavConfig.password;
+                this.webDavSyncPassword = this.webDavConfig.syncPassword;
+                this.webDavSecretsVisible = true;
+              });
+            })
+        }
         Button(this.webDavAllowUntrustedHttps ? '允许不受信任 HTTPS 证书' : '不允许不受信任 HTTPS 证书')
           .height(38)
           .margin({ top: 12 })
@@ -5409,12 +6061,12 @@ struct Index {
         .height('100%')
         .backgroundColor('#66000000')
       Column() {
-        Text('同步冲突确认')
+        Text(this.isLocalImportConflict ? '本地备份合并确认' : '同步冲突确认')
           .fontSize(22)
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
           .width('100%')
-        Text(`仅展示本地和远端同时变更的 ${this.conflictItems.length} 项，默认选择更新时间较晚的一侧。`)
+        Text(this.isLocalImportConflict ? '默认保留本地；选择备份可覆盖或恢复已删除条目。备份删除记录不执行。恢复父条目后可能需要继续确认子条目。' : `仅展示本地和远端同时变更的 ${this.conflictItems.length} 项，默认选择更新时间较晚的一侧。`)
           .fontSize(13)
           .fontColor(APP_MUTED)
           .margin({ top: 8 })
@@ -5427,7 +6079,7 @@ struct Index {
             .fontColor(APP_TEXT)
             .borderRadius(18)
             .onClick(() => this.selectAllConflicts('LOCAL'))
-          Button('全部选远端')
+          Button(this.isLocalImportConflict ? '全部使用备份' : '全部选远端')
             .height(36)
             .layoutWeight(1)
             .margin({ left: 10 })
@@ -5456,6 +6108,9 @@ struct Index {
             .backgroundColor('#F3F4F6')
             .fontColor(APP_TEXT)
             .onClick(() => {
+              if (this.isLocalImportRunning) return;
+              if (this.isLocalImportConflict) this.pendingLocalImportText = '';
+              this.isLocalImportConflict = false;
               this.showConflictDialog = false;
               this.conflictItems = [];
               this.pendingRemoteAccounts = [];
@@ -5467,7 +6122,7 @@ struct Index {
               this.pendingPullEndpointUrl = '';
               this.pendingPullEtag = '';
             })
-          Button('确认同步')
+          Button(this.isLocalImportConflict ? '确认合并' : '确认同步')
             .height(42)
             .layoutWeight(1)
             .margin({ left: 12 })
@@ -5511,7 +6166,7 @@ struct Index {
         .width('100%')
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(`远端：${item.remoteSummary}`)
+      Text(`${this.isLocalImportConflict ? '备份' : '远端'}：${item.remoteSummary}`)
         .fontSize(12)
         .fontColor(item.choice === 'REMOTE' ? APP_BLUE : APP_MUTED)
         .margin({ top: 6 })
@@ -5526,7 +6181,7 @@ struct Index {
           .fontColor(item.choice === 'LOCAL' ? Color.White : APP_TEXT)
           .borderRadius(17)
           .onClick(() => this.selectConflict(item.key, 'LOCAL'))
-        Button('选远端')
+        Button(this.isLocalImportConflict ? '使用备份 / 恢复' : '选远端')
           .height(34)
           .layoutWeight(1)
           .margin({ left: 10 })
@@ -5638,6 +6293,8 @@ struct Index {
       .height('100%')
       .backgroundColor('#66000000')
       .onClick(() => {
+        this.showSyncDetails = false;
+        this.pendingDuplicateLoginId = '';
         this.showAddMenu = false;
         this.showAccountForm = false;
         this.showGroupForm = false;
@@ -5647,12 +6304,16 @@ struct Index {
         this.showTrashDialog = false;
         this.showWebDavDialog = false;
         this.showWebDavRestoreDialog = false;
+        this.showPlaintextWebDavBackupConfirm = false;
         this.pendingWebDavRestoreFolderName = '';
         this.pendingWebDavRestoreFolderUrl = '';
         this.pendingDuplicateId = '';
         this.pendingDeleteAccountId = '';
         this.pendingDeleteGroupId = '';
         this.pendingDeleteLoginId = '';
+        this.pendingPermanentDeleteAccountId = '';
+        this.pendingPermanentDeleteGroupId = '';
+        this.pendingPermanentDeleteLoginId = '';
         this.pendingRestoreLoginId = '';
         this.linkingAccountId = '';
         this.viewingLoginId = '';
@@ -5742,6 +6403,15 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.isLocalImportRunning) return true;
+    if (this.pendingDuplicateLoginId.length > 0) {
+      this.pendingDuplicateLoginId = '';
+      return true;
+    }
+    if (this.showSyncDetails) {
+      this.showSyncDetails = false;
+      return true;
+    }
     if (this.showAddMenu || this.activeAccountMenuId.length > 0 || this.activeLoginMenuId.length > 0) {
       this.showAddMenu = false;
       this.activeAccountMenuId = '';
@@ -5749,10 +6419,14 @@ struct Index {
       return true;
     }
     if (this.showAccountForm || this.showGroupForm || this.showUrlForm || this.showLoginForm ||
-      this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showWebDavRestoreDialog || this.showConflictDialog ||
+      this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showWebDavRestoreDialog ||
+      this.showPlaintextWebDavBackupConfirm || this.showConflictDialog ||
       this.showQrAccountId.length > 0 || this.pendingDuplicateId.length > 0 || this.pendingDuplicateImportAccounts.length > 0 ||
       this.pendingDeleteAccountId.length > 0 || this.pendingDeleteGroupId.length > 0 ||
       this.pendingDeleteLoginId.length > 0 || this.pendingRestoreLoginId.length > 0 ||
+      this.pendingPermanentDeleteAccountId.length > 0 || this.pendingPermanentDeleteGroupId.length > 0 ||
+      this.pendingPermanentDeleteLoginId.length > 0 ||
+      this.pendingLocalImportText.length > 0 ||
       this.linkingAccountId.length > 0 || this.viewingLoginId.length > 0) {
       this.showAccountForm = false;
       this.showGroupForm = false;
@@ -5762,6 +6436,7 @@ struct Index {
       this.showTrashDialog = false;
       this.showWebDavDialog = false;
       this.showWebDavRestoreDialog = false;
+      this.showPlaintextWebDavBackupConfirm = false;
       this.showConflictDialog = false;
       this.showQrAccountId = '';
       this.pendingDuplicateId = '';
@@ -5770,6 +6445,10 @@ struct Index {
       this.pendingDeleteAccountId = '';
       this.pendingDeleteGroupId = '';
       this.pendingDeleteLoginId = '';
+      this.pendingPermanentDeleteAccountId = '';
+      this.pendingPermanentDeleteGroupId = '';
+      this.pendingPermanentDeleteLoginId = '';
+      this.pendingLocalImportText = '';
       this.pendingRestoreLoginId = '';
       this.linkingAccountId = '';
       this.viewingLoginId = '';
@@ -5821,60 +6500,108 @@ struct Index {
       if (!this.isUnlocked) {
         this.UnlockOverlay()
       }
-      if (this.showAccountForm) {
+      if (this.isUnlocked && this.showAccountForm) {
         this.AccountFormOverlay()
       }
-      if (this.showGroupForm) {
+      if (this.isUnlocked && this.showGroupForm) {
         this.GroupFormOverlay()
       }
-      if (this.showUrlForm) {
+      if (this.isUnlocked && this.showUrlForm) {
         this.UrlFormOverlay()
       }
-      if (this.showLoginForm) {
+      if (this.isUnlocked && this.showLoginForm) {
         this.LoginFormOverlay()
       }
-      if (this.pendingDuplicateId.length > 0) {
+      if (this.isUnlocked && this.pendingDuplicateLoginId.length > 0) {
+        this.DuplicateLoginOverlay()
+      }
+      if (this.isUnlocked && this.pendingDuplicateId.length > 0) {
         this.DuplicateOverlay()
       }
-      if (this.pendingDuplicateImportAccounts.length > 0) {
+      if (this.isUnlocked && this.pendingDuplicateImportAccounts.length > 0) {
         this.DuplicateImportOverlay()
       }
-      if (this.pendingDeleteAccountId.length > 0) {
+      if (this.isUnlocked && this.pendingDeleteAccountId.length > 0) {
         this.DeleteAccountOverlay()
       }
-      if (this.pendingDeleteGroupId.length > 0) {
+      if (this.isUnlocked && this.pendingDeleteGroupId.length > 0) {
         this.DeleteGroupOverlay()
       }
-      if (this.pendingDeleteLoginId.length > 0) {
+      if (this.isUnlocked && this.pendingDeleteLoginId.length > 0) {
         this.DeleteLoginOverlay()
       }
-      if (this.pendingRestoreLoginId.length > 0) {
+      if (this.isUnlocked && (this.pendingPermanentDeleteAccountId.length > 0 || this.pendingPermanentDeleteGroupId.length > 0 ||
+        this.pendingPermanentDeleteLoginId.length > 0)) {
+        this.PermanentDeleteOverlays()
+      }
+      if (this.isUnlocked && this.pendingRestoreLoginId.length > 0) {
         this.RestoreLoginWithGroupOverlay()
       }
-      if (this.linkingAccountId.length > 0) {
+      if (this.isUnlocked && this.linkingAccountId.length > 0) {
         this.LinkOtpToLoginOverlay()
       }
-      if (this.viewingLoginId.length > 0) {
+      if (this.isUnlocked && this.viewingLoginId.length > 0) {
         this.ViewLoginOverlay()
       }
-      if (this.showBackupDialog) {
+      if (this.isUnlocked && this.showBackupDialog) {
         this.BackupDialog()
       }
-      if (this.showWebDavDialog) {
+      if (this.isUnlocked && this.pendingLocalImportText.length > 0 && !this.isLocalImportConflict) {
+        this.ConfirmOverlay(
+          '确认导入备份',
+          `将导入 ${this.pendingLocalImportOtpCount} 个验证码账号、${this.pendingLocalImportGroupCount} 个密码分组和 ${this.pendingLocalImportLoginCount} 个密码账号。重复内容会在下一步单独确认。`,
+          '确认导入',
+          () => this.confirmLocalImport(),
+          () => this.pendingLocalImportText = '',
+          APP_BLUE,
+        )
+      }
+      if (this.isUnlocked && this.showWebDavDialog) {
         this.WebDavDialog()
       }
-      if (this.showWebDavRestoreDialog) {
+      if (this.isUnlocked && this.showSyncDetails) {
+        this.SyncDetailsDialog()
+      }
+      if (this.isUnlocked && this.showWebDavRestoreDialog) {
         this.WebDavRestoreDialog()
       }
-      if (this.showConflictDialog) {
+      if (this.isUnlocked && this.showPlaintextWebDavBackupConfirm) {
+        this.ConfirmOverlay(
+          '内网明文备份',
+          '明文备份会暴露所有 2FA 密钥和账号密码，任何能读取该目录的人都可以生成验证码或查看密码。是否继续？',
+          '继续备份',
+          () => {
+            this.showPlaintextWebDavBackupConfirm = false;
+            this.requestSystemAuth(
+              '内网明文备份',
+              '身份验证未通过，未执行明文备份。',
+              () => this.triggerWebDavInternalPlaintextBackup(),
+            );
+          },
+          () => this.showPlaintextWebDavBackupConfirm = false,
+          APP_GREEN,
+        )
+      }
+      if (this.isUnlocked && this.showConflictDialog) {
         this.ConflictDialog()
       }
-      if (this.showQrAccountId.length > 0) {
+      if (this.isUnlocked && this.showQrAccountId.length > 0) {
         ForEach(this.accounts.filter((account: OtpDisplayAccount): boolean => account.id === this.showQrAccountId), (account: OtpDisplayAccount) => {
           this.QrOverlay(account)
         }, (account: OtpDisplayAccount) => account.id)
       }
+      if (this.isUnlocked && this.isLocalImportRunning) {
+        Column() {
+          LoadingProgress().width(48).height(48)
+          Text('正在保存，请稍候')
+        }
+        .width('100%').height('100%').justifyContent(FlexAlign.Center)
+        .backgroundColor('#CCFFFFFF').onClick(() => {})
+      }
     }
+    .onTouch(() => {
+      this.lastInteractionEpochSeconds = this.now();
+    })
   }
 }
 

@@ -80,3 +80,7 @@
 ## 必须通过的测试
 
 所有平台实现必须通过 `test-vectors/plaintext-otpauth-export-cases.json`。
+
+## 本地完整备份恢复
+
+包含密码库的完整备份从本地文件导入时，遵循 [本地完整备份合并导入](local-backup-import.md)。默认合并、忽略备份删除记录，冲突及恢复已删除条目需要确认；保存完成后才报告成功。

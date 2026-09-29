@@ -40,7 +40,7 @@ Android 当前实现使用 Room 保存账号元数据，使用 Android Keystore 
 - 语言: ArkTS。
 - 工程模型: Stage 模型。
 
-HarmonyOS 当前是工程初始化阶段。后续必须使用 HUKS 或平台密钥服务保护 secret，不能明文持久化。
+HarmonyOS 已实现验证码、密码库、备份导入导出、系统身份验证和 WebDAV 同步。Preferences 保存 AES-256-GCM 密文，数据密钥由 HUKS 主密钥包裹；支持旧版本密钥迁移。功能范围、自动同步调度和验证边界见 [HarmonyOS 客户端](../apps/harmony/README.md)。
 
 ## macOS 基线
 

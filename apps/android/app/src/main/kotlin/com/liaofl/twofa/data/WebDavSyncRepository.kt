@@ -1,5 +1,6 @@
 package com.liaofl.twofa.data
 
+import androidx.room.withTransaction
 import com.liaofl.twofa.core.rust.RustOtpCore
 import com.liaofl.twofa.core.totp.TotpAccount
 import java.io.IOException
@@ -21,6 +22,7 @@ class WebDavSyncRepository(
     private val totpRepository: TotpAccountRepository,
     private val vaultRepository: VaultRepository,
     private val secretCipher: SecretCipher,
+    private val database: TwoFaDatabase,
 ) {
     fun observeConfig(): Flow<WebDavSyncConfig?> =
         dao.observeConfig()
@@ -60,6 +62,7 @@ class WebDavSyncRepository(
         password: String,
         syncPassword: String,
         allowUntrustedHttps: Boolean,
+        enabled: Boolean = true,
     ) = withContext(Dispatchers.IO) {
         val normalizedExternalUrl = externalUrl.trim().takeIf { value -> value.isNotEmpty() }?.let(::normalizeWebDavRootUrl).orEmpty()
         val normalizedInternalUrl = internalUrl.trim().takeIf { value -> value.isNotEmpty() }?.let(::normalizeWebDavRootUrl).orEmpty()
@@ -94,7 +97,7 @@ class WebDavSyncRepository(
                 encryptedSyncPassword = syncPasswordSecret.ciphertext,
                 syncPasswordIv = syncPasswordSecret.iv,
                 allowUntrustedHttps = allowUntrustedHttps,
-                enabled = true,
+                enabled = enabled,
                 updatedAtEpochSeconds = currentEpochSeconds(),
             ),
         )
@@ -127,8 +130,10 @@ class WebDavSyncRepository(
     suspend fun pushNow(appVersion: String): String = withContext(Dispatchers.IO) {
         val config = requireActiveConfig()
         expireOldOutbox()
+        val uploadedIds = dao.getPendingOutbox().map { entry -> entry.id }
         val deviceId = getOrCreateDeviceId()
         val snapshot = buildSnapshot()
+        require(hasSyncData(snapshot)) { "本机没有可上传的数据，请先从远端恢复。" }
         val encryptedBackup = WebDavSyncBackupCodec.encrypt(
             snapshot = snapshot,
             password = config.syncPassword,
@@ -162,24 +167,30 @@ class WebDavSyncRepository(
                 )
                 rootUrl to backupResponse.etag
             }
-            dao.clearPendingOutbox()
-            updateStateSuccess(endpoint.first, endpoint.second)
+            if (dao.getConfig()?.let(::configIdentity) == config.identity) {
+                if (uploadedIds.isNotEmpty()) {
+                    dao.clearPendingOutboxByIds(uploadedIds)
+                }
+                updateStateSuccess(endpoint.first, endpoint.second)
+            }
             endpoint.first
         } catch (error: IOException) {
-            markSyncFailure(error.message ?: "WebDAV 上传失败。")
+            markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
             throw error
         } catch (error: IllegalArgumentException) {
-            markSyncFailure(error.message ?: "WebDAV 上传失败。")
+            markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
             throw error
         }
     }
 
-    suspend fun syncPendingIfPossible(appVersion: String) = withContext(Dispatchers.IO) {
+    suspend fun syncPendingIfPossible(appVersion: String): Boolean = withContext(Dispatchers.IO) {
+        expireOldOutbox()
         val pending = dao.getPendingOutbox()
         if (pending.isEmpty()) {
-            return@withContext
+            return@withContext false
         }
         pushNow(appVersion)
+        dao.countPendingOutbox() > 0
     }
 
     suspend fun exportLocalPlaintextBackup(appVersion: String): String = withContext(Dispatchers.IO) {
@@ -209,15 +220,17 @@ class WebDavSyncRepository(
         text: String,
         password: String? = null,
         overwriteExisting: Boolean = false,
+        localChoices: Map<String, String> = emptyMap(),
+        localRevision: String? = null,
     ): Int = withContext(Dispatchers.IO) {
         when (PlaintextBackupCodec.detect(text)) {
             BackupImportFormat.FullEncryptedJson -> {
                 val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
-                importLocalSnapshot(WebDavSyncBackupCodec.decrypt(text, backupPassword))
+                importLocalSnapshot(WebDavSyncBackupCodec.decrypt(text, backupPassword), localChoices, localRevision)
             }
 
             BackupImportFormat.FullPlaintextJson -> {
-                importLocalSnapshot(WebDavSyncBackupCodec.decodePlaintextJson(text))
+                importLocalSnapshot(WebDavSyncBackupCodec.decodePlaintextJson(text), localChoices, localRevision)
             }
 
             BackupImportFormat.EncryptedJson,
@@ -232,6 +245,37 @@ class WebDavSyncRepository(
             }
         }
     }
+
+    suspend fun previewLocalDetectedBackup(
+        text: String,
+        password: String? = null,
+    ): LocalBackupImportPreview = withContext(Dispatchers.IO) {
+        when (PlaintextBackupCodec.detect(text)) {
+            BackupImportFormat.FullEncryptedJson -> {
+                val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
+                WebDavSyncBackupCodec.decrypt(text, backupPassword).toLocalBackupImportPreview()
+            }
+
+            BackupImportFormat.FullPlaintextJson ->
+                WebDavSyncBackupCodec.decodePlaintextJson(text).toLocalBackupImportPreview()
+
+            BackupImportFormat.EncryptedJson,
+            BackupImportFormat.PlaintextJson,
+            BackupImportFormat.OtpAuthText,
+            BackupImportFormat.TwoFasJson -> LocalBackupImportPreview(
+                otpCount = totpRepository.previewDetectedBackupCount(text, password),
+                vaultGroupCount = 0,
+                vaultLoginCount = 0,
+            )
+        }
+    }
+
+    private fun WebDavSyncSnapshot.toLocalBackupImportPreview(): LocalBackupImportPreview =
+        LocalBackupImportPreview(
+            otpCount = accounts.size,
+            vaultGroupCount = vault.groups.size,
+            vaultLoginCount = vault.logins.size,
+        )
 
     suspend fun preparePullPreview(): WebDavPullPreview = withContext(Dispatchers.IO) {
         val config = requireActiveConfig()
@@ -250,6 +294,7 @@ class WebDavSyncRepository(
             throw error
         }
         val snapshot = WebDavSyncBackupCodec.decrypt(remote.second, config.syncPassword)
+        require(hasSyncData(snapshot)) { "远端快照为空，未更改本地数据。" }
         val localSnapshot = buildSnapshot()
         val lastSyncedAtEpochSeconds = dao.getState()?.lastSuccessAtEpochSeconds
         WebDavPullPreview(
@@ -279,7 +324,7 @@ class WebDavSyncRepository(
     suspend fun applyPullPreview(
         preview: WebDavPullPreview,
         choices: Map<String, WebDavConflictChoice>,
-    ): Int = withContext(Dispatchers.IO) {
+    ): Int = database.withTransaction {
         val effectiveChoices = preview.conflicts.associate { conflict ->
             conflict.key to (choices[conflict.key] ?: conflict.defaultChoice)
         }
@@ -300,7 +345,7 @@ class WebDavSyncRepository(
                 enqueueSync = false,
             )
             updateStateSuccess(preview.endpointUrl, preview.remoteEtag)
-            return@withContext importedOtpCount + mergedSnapshot.vault.logins.size
+            return@withTransaction importedOtpCount + mergedSnapshot.vault.logins.size
         }
 
         val localSelections = preview.conflicts.filter { conflict ->
@@ -421,6 +466,7 @@ class WebDavSyncRepository(
         )
         val backup = client.getText(appendWebDavPath(folder.url, PLAINTEXT_BACKUP_FILE))
         val snapshot = WebDavSyncBackupCodec.decodePlaintextJson(backup.text)
+        require(hasBackupData(snapshot)) { "备份内容为空，未覆盖本地数据。" }
         val backupData = snapshot.toReplacementData(
             state = WebDavSyncStateEntity(
                 lastSuccessAtEpochSeconds = currentEpochSeconds(),
@@ -616,32 +662,69 @@ class WebDavSyncRepository(
             deletedAtEpochSeconds = deletedAtEpochSeconds,
         )
 
-    private suspend fun importLocalSnapshot(snapshot: WebDavSyncSnapshot): Int {
-        val activeSnapshot = snapshot.copy(
-            deletedOtpTombstones = emptyList(),
-            vault = snapshot.vault.copy(deletedTombstones = emptyList()),
-        )
-        val importedOtpCount = totpRepository.importSyncSnapshot(
-            importedAccounts = activeSnapshot.accounts,
-            remoteTombstones = emptyList(),
-        )
-        vaultRepository.importSyncSnapshot(
-            snapshot = activeSnapshot.vault,
-            enqueueSync = false,
-        )
-        dao.insertOutbox(
-            SyncOutboxEntity(
-                id = UUID.randomUUID().toString(),
-                operation = "BACKUP_IMPORT",
-                operationLabel = syncOperationLabel("BACKUP_IMPORT"),
-                status = SyncOutboxStatus.PENDING.name,
-                createdAtEpochSeconds = currentEpochSeconds(),
-                updatedAtEpochSeconds = currentEpochSeconds(),
-                attempts = 0,
-                lastError = null,
-            ),
-        )
-        return importedOtpCount + activeSnapshot.vault.logins.size
+    // 规划与落盘处于同一个事务；任何密码加密、账号或关联写入失败都会回滚。
+    private suspend fun importLocalSnapshot(
+        snapshot: WebDavSyncSnapshot,
+        choices: Map<String, String>,
+        revision: String?,
+    ): Int = database.withTransaction {
+        val stored = buildSnapshot()
+        val local = stored.copy(accounts = totpRepository.exportLocalImportAccounts(), vault = stored.vault.copy(
+            deletedTombstones = stored.vault.deletedTombstones +
+                stored.vault.groups.mapNotNull { g -> g.deletedAtEpochSeconds?.let { DeletedVaultTombstone(VaultTombstoneType.GROUP, g.id, it) } } +
+                stored.vault.logins.mapNotNull { l -> l.deletedAtEpochSeconds?.let { DeletedVaultTombstone(VaultTombstoneType.LOGIN, l.id, it) } },
+        ))
+        val localPayload = WebDavSyncBackupCodec.exportSnapshotPayloadJson(local, "android", "")
+        val currentRevision = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(localPayload.toString().toByteArray()).joinToString("") { "%02x".format(it) }
+        val effectiveChoices = if (revision == currentRevision) choices else emptyMap()
+        val options = JSONObject().put("mode", "LOCAL_IMPORT")
+            .put("imported_at", Instant.now().toString())
+            .put("decisions", JSONArray().apply {
+                effectiveChoices.forEach { (key, choice) -> put(JSONObject().put("key", key).put("choice", choice)) }
+            })
+        val result = requireNotNull(RustOtpCore.mergeWebDavSnapshotJsonOrNull(
+            localPayload, WebDavSyncBackupCodec.exportSnapshotPayloadJson(snapshot, "android", ""), options,
+        )) { "本地备份规划失败，未修改数据。" }
+        val conflicts = result.getJSONArray("conflicts")
+        val items = (0 until conflicts.length()).map { index ->
+            val item = conflicts.getJSONObject(index)
+            LocalBackupConflict(item.getString("key"), item.getString("title"),
+                item.getString("local_summary"), item.getString("remote_summary"))
+        }
+        if (items.any { it.key !in effectiveChoices }) {
+            throw LocalBackupConflictException(items, currentRevision, effectiveChoices)
+        }
+        val delta = WebDavSyncBackupCodec.decodeSnapshotPayloadJson(result.getJSONObject("snapshot"))
+        val data = delta.toReplacementData(WebDavSyncStateEntity(deviceId = ""))
+        data.otpAccounts.forEach { dao.upsertTotpAccount(it) }
+        delta.accounts.forEach { account ->
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(account.secret)
+                .joinToString("") { "%02x".format(it) }
+            local.deletedOtpTombstones.filter { it.accountId == account.id || it.secretHash == hash }
+                .forEach { dao.deleteDeletedOtpTombstone(it.accountId) }
+        }
+        data.vaultGroups.forEach { dao.upsertVaultGroup(it); dao.deleteDeletedVaultTombstone("GROUP", it.id) }
+        data.vaultUrls.forEach { dao.upsertVaultUrl(it); dao.deleteDeletedVaultTombstone("URL", it.id) }
+        data.vaultLogins.forEach {
+            dao.upsertVaultLogin(it)
+            dao.deleteDeletedVaultTombstone("LOGIN", it.id)
+            database.vaultDao().clearOtpLinks(it.id)
+        }
+        data.vaultOtpLinks.forEach {
+            database.vaultDao().clearLoginLinksForOtp(it.totpAccountId)
+            dao.insertVaultOtpLink(it)
+        }
+        val count = data.otpAccounts.size + data.vaultGroups.size + data.vaultUrls.size + data.vaultLogins.size
+        if (count > 0) {
+            val now = currentEpochSeconds()
+            dao.insertOutbox(SyncOutboxEntity(
+                id = UUID.randomUUID().toString(), operation = "BACKUP_IMPORT",
+                operationLabel = syncOperationLabel("BACKUP_IMPORT"), status = SyncOutboxStatus.PENDING.name,
+                createdAtEpochSeconds = now, updatedAtEpochSeconds = now, attempts = 0, lastError = null,
+            ))
+        }
+        count
     }
 
     private fun hasBackupData(snapshot: WebDavSyncSnapshot): Boolean =
@@ -649,6 +732,11 @@ class WebDavSyncRepository(
             snapshot.vault.groups.isNotEmpty() ||
             snapshot.vault.urls.isNotEmpty() ||
             snapshot.vault.logins.isNotEmpty()
+
+    private fun hasSyncData(snapshot: WebDavSyncSnapshot): Boolean =
+        hasBackupData(snapshot) ||
+            snapshot.deletedOtpTombstones.isNotEmpty() ||
+            snapshot.vault.deletedTombstones.isNotEmpty()
 
     private fun JSONArray.toConflictItems(): List<WebDavConflictItem> =
         buildList {
@@ -690,8 +778,23 @@ class WebDavSyncRepository(
                 EncryptedSecret(entity.encryptedSyncPassword, entity.syncPasswordIv),
             ).toString(Charsets.UTF_8),
             allowUntrustedHttps = entity.allowUntrustedHttps,
+            identity = configIdentity(entity),
         )
     }
+
+    private fun configIdentity(entity: WebDavSyncConfigEntity): String =
+        listOf(
+            entity.externalUrl,
+            entity.internalUrl,
+            entity.username,
+            entity.encryptedPassword.contentHashCode().toString(),
+            entity.passwordIv.contentHashCode().toString(),
+            entity.encryptedSyncPassword.contentHashCode().toString(),
+            entity.syncPasswordIv.contentHashCode().toString(),
+            entity.allowUntrustedHttps.toString(),
+            entity.enabled.toString(),
+            entity.updatedAtEpochSeconds.toString(),
+        ).joinToString("\u0000")
 
     private suspend fun expireOldOutbox() {
         val now = currentEpochSeconds()
@@ -724,9 +827,13 @@ class WebDavSyncRepository(
         )
     }
 
-    private suspend fun markSyncFailure(message: String) {
+    private suspend fun markSyncFailure(message: String, attemptedIds: List<String>? = null) {
         val now = currentEpochSeconds()
-        dao.markPendingFailed(message = message, nowEpochSeconds = now)
+        if (attemptedIds == null) {
+            dao.markPendingFailed(message = message, nowEpochSeconds = now)
+        } else if (attemptedIds.isNotEmpty()) {
+            dao.markPendingFailedByIds(ids = attemptedIds, message = message, nowEpochSeconds = now)
+        }
         dao.upsertState(
             WebDavSyncStateEntity(
                 lastSuccessAtEpochSeconds = dao.getState()?.lastSuccessAtEpochSeconds,
@@ -826,6 +933,7 @@ class WebDavSyncRepository(
         val password: String,
         val syncPassword: String,
         val allowUntrustedHttps: Boolean,
+        val identity: String,
     )
 
     private data class WebDavReplacementData(

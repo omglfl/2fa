@@ -25,5 +25,5 @@
 
 - OTP、URI、备份、同步语义必须对齐 `specs/`。
 - HarmonyOS 页面和状态模型不能反向污染跨平台 specs。
-- secret 后续必须使用 HUKS 或平台密钥服务保护，不能明文持久化。
+- secret 必须加密持久化；本地数据密钥由 HUKS 主密钥包裹，禁止回退为 Preferences 明文密钥。
 - 本工程不共享 Android UI 代码；只复用需求、规格和测试向量。

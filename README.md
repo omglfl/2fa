@@ -2,7 +2,7 @@
 
 原生多端 2FA 验证器。
 
-Android 是第一个实现目标；HarmonyOS 和 macOS 已开始原生工程初始化，后续可扩展到 iOS 和 Windows。
+Android 是第一个实现目标；HarmonyOS 和 macOS 已实现原生客户端核心功能，当前进度与验证边界见各客户端 README，后续可扩展到 iOS 和 Windows。
 
 ## 仓库结构
 

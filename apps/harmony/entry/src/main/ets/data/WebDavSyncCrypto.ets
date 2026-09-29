@@ -31,7 +31,7 @@ export class WebDavSyncCrypto {
 
 function validatePassword(password: string): void {
   if (password.length < MIN_PASSWORD_LENGTH) {
-    throw new Error('同步加密密码至少需要 8 个字符。');
+    throw new Error('加密密码至少需要 8 个字符。');
   }
 }
 

@@ -5,7 +5,8 @@ use std::process;
 use twofa_core::facade::{
     twofa_build_webdav_conflicts, twofa_decode_encrypted_backup, twofa_decode_plaintext_import,
     twofa_encode_encrypted_backup, twofa_format_otpauth_uri, twofa_generate_otp,
-    twofa_parse_google_migration, twofa_parse_otpauth_uri, twofa_seconds_remaining,
+    twofa_merge_webdav_snapshot, twofa_parse_google_migration, twofa_parse_otpauth_uri,
+    twofa_seconds_remaining,
 };
 
 fn main() {
@@ -41,6 +42,12 @@ fn main() {
             let password = required_arg(args.next(), "password");
             let input = read_stdin();
             twofa_encode_encrypted_backup(&input, &password)
+        }
+        "merge-webdav-snapshot" => {
+            let input = read_stdin();
+            let (local, remote) = read_snapshot_pair(&input);
+            let root: Value = serde_json::from_str(&input).expect("snapshot pair JSON");
+            twofa_merge_webdav_snapshot(&local, &remote, &root["options"].to_string())
         }
         "build-webdav-conflicts" => {
             let last_sync_json = args.next().unwrap_or_else(|| "null".to_string());

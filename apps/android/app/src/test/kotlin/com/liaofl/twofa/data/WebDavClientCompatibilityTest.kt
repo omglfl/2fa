@@ -28,4 +28,19 @@ class WebDavClientCompatibilityTest {
             normalizeWebDavRootUrl("ftp://example.com/home")
         }
     }
+
+    @Test
+    fun webDavCollectionXmlRejectsDoctypeAndExternalEntities() {
+        val malicious = """
+            <?xml version="1.0"?>
+            <!DOCTYPE multistatus [<!ENTITY local SYSTEM "file:///etc/passwd">]>
+            <multistatus xmlns="DAV:">
+              <response><href>&local;</href><resourcetype><collection/></resourcetype></response>
+            </multistatus>
+        """.trimIndent()
+
+        assertThrows(Exception::class.java) {
+            parseCollectionEntries("https://example.com/2fa/", malicious)
+        }
+    }
 }

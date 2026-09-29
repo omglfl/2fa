@@ -1,0 +1,1410 @@
+{
+  "description": "本地完整备份合并导入：跨平台共享行为向量",
+  "cases": [
+    {
+      "name": "新增完整备份",
+      "local": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [],
+      "expected_ids": {
+        "accounts": [
+          "a"
+        ],
+        "groups": [
+          "g"
+        ],
+        "urls": [
+          "u"
+        ],
+        "logins": [
+          "l"
+        ]
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "相同内容跳过且本地独有条目保留",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "忽略备份全部删除记录",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [
+          {
+            "account_id": "a",
+            "secret_hash": "9b5f5e290d20abec27e456dc5142c11ed40e1d90fe7e27f3ebd1cebc5e7056a7",
+            "deleted_at": "2026-09-22T00:00:00Z"
+          }
+        ],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": [
+            {
+              "entity_type": "GROUP",
+              "entity_id": "g",
+              "deleted_at": "2026-09-22T00:00:00Z"
+            }
+          ]
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "旧备份内容冲突不自动覆盖",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Backup",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2020-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "OTP:a"
+      ],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "明确选择旧备份可覆盖",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Backup",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2020-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": [
+          {
+            "key": "OTP:a",
+            "choice": "REMOTE"
+          }
+        ]
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "OTP:a"
+      ],
+      "expected_ids": {
+        "accounts": [
+          "a"
+        ],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {
+        "/snapshot/accounts/0/issuer": "Backup",
+        "/snapshot/accounts/0/updated_at": "2026-09-22T00:00:00Z"
+      }
+    },
+    {
+      "name": "删除条目默认不恢复",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [
+          {
+            "account_id": "a",
+            "secret_hash": "9b5f5e290d20abec27e456dc5142c11ed40e1d90fe7e27f3ebd1cebc5e7056a7",
+            "deleted_at": "2026-09-22T00:00:00Z"
+          }
+        ],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "OTP:a"
+      ],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "明确恢复删除条目保留本地id",
+      "local": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [
+          {
+            "account_id": "a",
+            "secret_hash": "9b5f5e290d20abec27e456dc5142c11ed40e1d90fe7e27f3ebd1cebc5e7056a7",
+            "deleted_at": "2026-09-22T00:00:00Z"
+          }
+        ],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "remote-a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": [
+          {
+            "key": "OTP:remote-a",
+            "choice": "REMOTE"
+          }
+        ]
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "OTP:remote-a"
+      ],
+      "expected_ids": {
+        "accounts": [
+          "a"
+        ],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "OTP去重后映射账号关联",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "remote-a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "remote-a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": [
+          "l"
+        ]
+      },
+      "expected_values": {
+        "/snapshot/vault/logins/0/linked_otp_account_ids": [
+          "a"
+        ]
+      }
+    },
+    {
+      "name": "保留分组删除则不导入子条目",
+      "local": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": [
+            {
+              "entity_type": "GROUP",
+              "entity_id": "g",
+              "deleted_at": "2026-09-22T00:00:00Z"
+            }
+          ]
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "GROUP:g"
+      ],
+      "expected_ids": {
+        "accounts": [
+          "a"
+        ],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "恢复分组并导入子条目",
+      "local": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": [
+            {
+              "entity_type": "GROUP",
+              "entity_id": "g",
+              "deleted_at": "2026-09-22T00:00:00Z"
+            }
+          ]
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": [
+          {
+            "key": "GROUP:g",
+            "choice": "REMOTE"
+          }
+        ]
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "GROUP:g"
+      ],
+      "expected_ids": {
+        "accounts": [
+          "a"
+        ],
+        "groups": [
+          "g"
+        ],
+        "urls": [
+          "u"
+        ],
+        "logins": [
+          "l"
+        ]
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "网站变更也需要确认",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://changed.example",
+              "sort_index": 0
+            }
+          ],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "URL:u"
+      ],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "密码冲突不展示明文",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "different-fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "LOGIN:l"
+      ],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "关联占用需单独确认",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [
+            {
+              "id": "u",
+              "group_id": "g",
+              "label": "site",
+              "url": "https://example.com",
+              "sort_index": 0
+            }
+          ],
+          "logins": [
+            {
+              "id": "l",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [
+            {
+              "id": "g",
+              "name": "Group",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "urls": [],
+          "logins": [
+            {
+              "id": "other",
+              "group_id": "g",
+              "title": "Login",
+              "username": "alice",
+              "password": "fixture-password",
+              "notes": "",
+              "sort_index": 0,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z",
+              "linked_otp_account_ids": [
+                "a"
+              ]
+            }
+          ],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [
+        "LINK:other"
+      ],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": [
+          "other"
+        ]
+      },
+      "expected_values": {
+        "/snapshot/vault/logins/0/linked_otp_account_ids": []
+      }
+    },
+    {
+      "name": "拒绝重复OTP身份",
+      "local": {
+        "schema_version": 1,
+        "accounts": [],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          },
+          {
+            "id": "b",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": false,
+      "expected_conflicts": [],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    },
+    {
+      "name": "只有更新时间变化时跳过",
+      "local": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "backup": {
+        "schema_version": 1,
+        "accounts": [
+          {
+            "id": "a",
+            "issuer": "Example",
+            "account_name": "alice",
+            "secret_base32": "JBSWY3DPEHPK3PXP",
+            "token_type": "TOTP",
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period_seconds": 30,
+            "counter": 0,
+            "favorite": false,
+            "sort_index": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-09-22T00:00:00Z"
+          }
+        ],
+        "deleted_otp_tombstones": [],
+        "vault": {
+          "groups": [],
+          "urls": [],
+          "logins": [],
+          "deleted_vault_tombstones": []
+        }
+      },
+      "options": {
+        "mode": "LOCAL_IMPORT",
+        "imported_at": "2026-09-22T00:00:00Z",
+        "decisions": []
+      },
+      "valid": true,
+      "expected_conflicts": [],
+      "expected_ids": {
+        "accounts": [],
+        "groups": [],
+        "urls": [],
+        "logins": []
+      },
+      "expected_values": {}
+    }
+  ]
+}

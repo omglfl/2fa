@@ -143,6 +143,20 @@ class TotpAccountRepository(
     fun detectBackupFormat(text: String): BackupImportFormat =
         PlaintextBackupCodec.detect(text)
 
+    fun previewDetectedBackupCount(text: String, password: String? = null): Int =
+        when (PlaintextBackupCodec.detect(text)) {
+            BackupImportFormat.EncryptedJson -> {
+                val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
+                EncryptedBackupCodec.decrypt(json = text, password = backupPassword).size
+            }
+
+            BackupImportFormat.PlaintextJson -> PlaintextBackupCodec.decodePlaintextJson(text).size
+            BackupImportFormat.OtpAuthText -> PlaintextBackupCodec.decodeOtpAuthText(text).size
+            BackupImportFormat.TwoFasJson -> PlaintextBackupCodec.decodeTwoFasJson(text).size
+            BackupImportFormat.FullEncryptedJson,
+            BackupImportFormat.FullPlaintextJson -> throw IllegalArgumentException("完整备份请通过应用备份导入。")
+        }
+
     suspend fun importDetectedBackup(
         text: String,
         password: String? = null,
@@ -183,6 +197,11 @@ class TotpAccountRepository(
         dao.getAll()
             .map { entity -> entity.toDomain() }
             .firstOrNull { account -> account.secret.contentEquals(secret) }
+    }
+
+    // 本地恢复需要识别回收站里的原 id，避免恢复时制造重复记录。
+    suspend fun exportLocalImportAccounts(): List<TotpAccount> = withContext(Dispatchers.IO) {
+        dao.getAllIncludingDeleted().map { entity -> entity.toDomain() }
     }
 
     suspend fun exportSyncAccounts(): List<TotpAccount> = withContext(Dispatchers.IO) {

@@ -60,8 +60,8 @@ interface WebDavSyncDao {
     )
     suspend fun expirePendingBefore(cutoffEpochSeconds: Long, nowEpochSeconds: Long)
 
-    @Query("DELETE FROM sync_outbox WHERE status = 'PENDING'")
-    suspend fun clearPendingOutbox()
+    @Query("DELETE FROM sync_outbox WHERE status = 'PENDING' AND id IN (:ids)")
+    suspend fun clearPendingOutboxByIds(ids: List<String>)
 
     @Query("DELETE FROM sync_outbox")
     suspend fun clearAllOutbox()
@@ -79,6 +79,17 @@ interface WebDavSyncDao {
         """,
     )
     suspend fun markPendingFailed(message: String, nowEpochSeconds: Long)
+
+    @Query(
+        """
+        UPDATE sync_outbox
+        SET attempts = attempts + 1,
+            updated_at_epoch_seconds = :nowEpochSeconds,
+            last_error = :message
+        WHERE status = 'PENDING' AND id IN (:ids)
+        """,
+    )
+    suspend fun markPendingFailedByIds(ids: List<String>, message: String, nowEpochSeconds: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDeletedOtpTombstone(tombstone: DeletedOtpTombstoneEntity)

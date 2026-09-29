@@ -76,6 +76,12 @@ data class WebDavSyncSecrets(
     val syncPassword: String,
 )
 
+data class LocalBackupImportPreview(
+    val otpCount: Int,
+    val vaultGroupCount: Int,
+    val vaultLoginCount: Int,
+)
+
 data class WebDavSyncState(
     val lastSuccessAtEpochSeconds: Long?,
     val lastError: String?,

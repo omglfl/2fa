@@ -1,4 +1,5 @@
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { huks } from '@kit.UniversalKeystoreKit';
 
 interface EncryptedLocalStoreDocument {
   format: string;
@@ -46,7 +47,51 @@ const LOCAL_KEY_BYTES = 32;
 const NONCE_BYTES = 12;
 const VERSION = 1;
 
+// HUKS 主密钥不可导出，仅包裹本地数据密钥，不进入跨平台备份。
+const HUKS_KEY_ALIAS = 'twofa_local_store_wrap_v1';
+
 export class LocalStoreCrypto {
+  static async wrapKey(keyBytes: Uint8Array): Promise<string> {
+    validateKey(keyBytes);
+    const properties: huks.HuksParam[] = [
+      { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+      { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+      { tag: huks.HuksTag.HUKS_TAG_PURPOSE,
+        value: huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT | huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT },
+      { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+      { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
+    ];
+    let keyExists = false;
+    try {
+      keyExists = await huks.isKeyItemExist(HUKS_KEY_ALIAS, { properties: [] });
+    } catch (error) {
+      // HUKS reports a missing alias as 12000011 instead of returning false.
+      const code = (error as Object as Record<string, Object>)['code'];
+      if (Number(code) !== 12000011) {
+        throw error as Error;
+      }
+    }
+    if (!keyExists) {
+      await huks.generateKeyItem(HUKS_KEY_ALIAS, { properties });
+    }
+    const nonce = randomBytes(NONCE_BYTES);
+    const wrapped = await cryptLocalKey(keyBytes, nonce, true);
+    return JSON.stringify({ nonce: base64Encode(nonce), payload: base64Encode(wrapped) } as WrappedLocalKey);
+  }
+
+  static async unwrapKey(document: string): Promise<Uint8Array> {
+    const wrapped = JSON.parse(document) as WrappedLocalKey;
+    const nonce = base64Decode(wrapped.nonce);
+    const payload = base64Decode(wrapped.payload);
+    if (nonce.length !== NONCE_BYTES || payload.length !== LOCAL_KEY_BYTES + GCM_TAG_BYTES) {
+      throw new Error('本地密钥保护数据无效。');
+    }
+    // 解密失败必须向上报告，不能生成新密钥覆盖仍可恢复的旧数据。
+    const keyBytes = await cryptLocalKey(payload, nonce, false);
+    validateKey(keyBytes);
+    return keyBytes;
+  }
+
   static randomKey(): Uint8Array {
     return randomBytes(LOCAL_KEY_BYTES);
   }
@@ -331,4 +376,45 @@ function utf8String(bytes: Uint8Array): string {
     }
   }
   return output;
+}
+
+interface WrappedLocalKey {
+  nonce: string;
+  payload: string;
+}
+
+// HUKS GCM 加密返回 ciphertext || tag，解密时 tag 通过参数单独提供。
+async function cryptLocalKey(input: Uint8Array, nonce: Uint8Array, encrypt: boolean): Promise<Uint8Array> {
+  const properties: huks.HuksParam[] = [
+    { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
+    { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
+    { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: encrypt ?
+      huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT : huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT },
+    { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
+    { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
+    { tag: huks.HuksTag.HUKS_TAG_NONCE, value: nonce },
+    { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: new Uint8Array([50, 102, 97]) },
+  ];
+  if (!encrypt) {
+    properties.push({ tag: huks.HuksTag.HUKS_TAG_AE_TAG, value: input.slice(input.length - GCM_TAG_BYTES) });
+  }
+  const session = await huks.initSession(HUKS_KEY_ALIAS, { properties });
+  try {
+    const result = await huks.finishSession(session.handle, {
+      properties,
+      inData: encrypt ? input : input.slice(0, input.length - GCM_TAG_BYTES),
+    });
+    if (result.outData === undefined || result.outData.length !== (encrypt ? 48 : 32)) {
+      throw new Error('HUKS 本地密钥保护结果无效。');
+    }
+    return result.outData;
+  } catch (error) {
+    try {
+      await huks.abortSession(session.handle, { properties: [] });
+    } catch (_) {
+      // finishSession 可能已释放会话，保留最初的失败原因。
+    }
+    const cause = error as Record<string, Object>;
+    throw new Error(`HUKS ${encrypt ? '加密' : '解密'}失败：${cause['code'] ?? ''} ${(error as Error).message ?? ''}`.trim());
+  }
 }

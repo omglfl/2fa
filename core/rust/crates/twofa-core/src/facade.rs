@@ -155,6 +155,15 @@ pub fn twofa_merge_webdav_snapshot(
         let local = parse_snapshot_json(local_snapshot_json)?;
         let remote = parse_snapshot_json(remote_snapshot_json)?;
         let decisions = parse_decisions_json(decisions_json)?;
+        // 本地导入仅规划新增/覆盖，不执行同步删除和时间戳优先规则。
+        let options = if decisions_json.trim().is_empty() {
+            Value::Null
+        } else {
+            parse_json(decisions_json)?
+        };
+        if options.get("mode").and_then(Value::as_str) == Some("LOCAL_IMPORT") {
+            return crate::local_import::plan(&local, &remote, &options);
+        }
         let result = merge_webdav_snapshots(
             &local,
             &remote,
@@ -362,7 +371,7 @@ fn parse_snapshot_json(text: &str) -> CoreResult<WebDavSyncSnapshot> {
     decode_webdav_plaintext_backup(&wrapper.to_string())
 }
 
-fn snapshot_to_json(snapshot: &WebDavSyncSnapshot) -> CoreResult<Value> {
+pub(crate) fn snapshot_to_json(snapshot: &WebDavSyncSnapshot) -> CoreResult<Value> {
     let document = export_webdav_plaintext_backup(snapshot, "rust-core", "0.0.0", "", true, 0)?;
     let root = parse_json(&document)?;
     root.get("payload")

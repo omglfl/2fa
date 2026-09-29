@@ -20,6 +20,7 @@ const ACCOUNTS_KEY = 'otp_accounts';
 const APP_DATA_ENCRYPTED_KEY = 'app_data_v3_encrypted';
 const APP_DATA_KEY = 'app_data_v2';
 const LOCAL_STORE_KEY = 'local_store_key_v1';
+const WRAPPED_STORE_KEY = 'local_store_key_huks_v1';
 
 interface StoredOtpAccount {
   id: string;
@@ -39,58 +40,64 @@ interface StoredOtpAccount {
 }
 
 export class OtpStore {
+  // 串行写入并在入队时冻结快照，避免较慢的旧保存覆盖新状态。
+  private static pendingSave: Promise<void> = Promise.resolve();
+  static keyProtectionWarning: string = '';
+
   static async loadAppData(context: Context): Promise<HarmonyAppData> {
     const store = await preferences.getPreferences(context, { name: STORE_NAME });
     const keyBytes = await getOrCreateLocalStoreKey(store);
-    const encryptedValue = await store.get(APP_DATA_ENCRYPTED_KEY, '');
-    let encryptedError: Error | undefined = undefined;
-    if (typeof encryptedValue === 'string' && encryptedValue.trim().length > 0) {
+    try {
+      const encryptedValue = await store.get(APP_DATA_ENCRYPTED_KEY, '');
+      let data: HarmonyAppData;
+      if (typeof encryptedValue === 'string' && encryptedValue.trim().length > 0) {
+        data = parseAppData(await LocalStoreCrypto.decrypt(encryptedValue, keyBytes));
+      } else {
+        const rawValue = await store.get(APP_DATA_KEY, '');
+        if (typeof rawValue === 'string' && rawValue.trim().length > 0) {
+          data = parseAppData(rawValue);
+          await persistEncryptedAppData(store, keyBytes, data);
+        } else {
+          data = defaultAppData();
+          data.otpAccounts = await loadLegacyAccounts(store);
+          if (data.otpAccounts.length > 0) {
+            await persistEncryptedAppData(store, keyBytes, data);
+          }
+        }
+      }
+
+      // 已确认原始数据可读后再迁移密钥；迁移失败不阻止查看已有账号。
       try {
-        return parseAppData(await LocalStoreCrypto.decrypt(encryptedValue, keyBytes));
+        await protectLocalStoreKey(store, keyBytes);
+        OtpStore.keyProtectionWarning = '';
       } catch (error) {
-        encryptedError = error as Error;
+        const code = (error as Object as Record<string, Object>)['code'];
+        OtpStore.keyProtectionWarning = `密钥保护升级未完成${code === undefined ? '' : ` (${code})`}：${(error as Error).message}`;
       }
+      return data;
+    } finally {
+      keyBytes.fill(0);
     }
-
-    const rawValue = await store.get(APP_DATA_KEY, '');
-    if (typeof rawValue === 'string' && rawValue.trim().length > 0) {
-      try {
-        const data = parseAppData(rawValue);
-        await persistEncryptedAppData(store, keyBytes, data);
-        return data;
-      } catch (_) {
-        return defaultAppData();
-      }
-    }
-
-    const accounts = await loadLegacyAccounts(store);
-    const migrated = defaultAppData();
-    migrated.otpAccounts = accounts;
-    if (accounts.length > 0) {
-      await persistEncryptedAppData(store, keyBytes, migrated);
-    } else if (encryptedError !== undefined) {
-      throw encryptedError;
-    }
-    return migrated;
   }
 
-  static async saveAppData(context: Context, data: HarmonyAppData): Promise<void> {
-    const store = await preferences.getPreferences(context, { name: STORE_NAME });
-    const keyBytes = await getOrCreateLocalStoreKey(store);
-    await persistEncryptedAppData(store, keyBytes, data);
+  static saveAppData(context: Context, data: HarmonyAppData): Promise<void> {
+    const snapshot = JSON.stringify(data);
+    const save = OtpStore.pendingSave.then(async (): Promise<void> => {
+      const store = await preferences.getPreferences(context, { name: STORE_NAME });
+      const keyBytes = await getOrCreateLocalStoreKey(store);
+      try {
+        await protectLocalStoreKey(store, keyBytes);
+        await persistEncryptedAppData(store, keyBytes, JSON.parse(snapshot) as HarmonyAppData);
+      } finally {
+        keyBytes.fill(0);
+      }
+    });
+    OtpStore.pendingSave = save.catch(() => {});
+    return save;
   }
 
   static async load(context: Context): Promise<OtpDisplayAccount[]> {
-    const store = await preferences.getPreferences(context, { name: STORE_NAME });
-    const keyBytes = await getOrCreateLocalStoreKey(store);
-    const encryptedValue = await store.get(APP_DATA_ENCRYPTED_KEY, '');
-    if (typeof encryptedValue === 'string' && encryptedValue.trim().length > 0) {
-      try {
-        return parseAppData(await LocalStoreCrypto.decrypt(encryptedValue, keyBytes)).otpAccounts;
-      } catch (_) {
-      }
-    }
-    return loadLegacyAccounts(store);
+    return (await OtpStore.loadAppData(context)).otpAccounts;
   }
 
   static async save(context: Context, accounts: OtpDisplayAccount[]): Promise<void> {
@@ -101,17 +108,66 @@ export class OtpStore {
 }
 
 async function getOrCreateLocalStoreKey(store: preferences.Preferences): Promise<Uint8Array> {
-  const stored = await store.get(LOCAL_STORE_KEY, '');
-  if (typeof stored === 'string' && stored.trim().length > 0) {
+  const wrapped = await store.get(WRAPPED_STORE_KEY, '');
+  if (typeof wrapped === 'string' && wrapped.length > 0) {
     try {
-      return LocalStoreCrypto.decodeKey(stored);
-    } catch (_) {
+      return await LocalStoreCrypto.unwrapKey(wrapped);
+    } catch (error) {
+      const legacy = await store.get(LOCAL_STORE_KEY, '');
+      if (typeof legacy !== 'string' || legacy.length === 0) {
+        throw new Error(`HUKS 解包本地密钥失败：${(error as Error).message}`);
+      }
+      // 升级中断时旧密钥仍可恢复原数据，确认解密成功后才替换坏的包裹记录。
+      return LocalStoreCrypto.decodeKey(legacy);
     }
   }
+  const stored = await store.get(LOCAL_STORE_KEY, '');
+  const encrypted = await store.get(APP_DATA_ENCRYPTED_KEY, '');
+  if ((typeof stored !== 'string' || stored.length === 0) &&
+    typeof encrypted === 'string' && encrypted.length > 0) {
+    throw new Error('本地加密密钥缺失，请从备份恢复；原始数据已保留。');
+  }
+  if (typeof stored === 'string' && stored.length > 0) {
+    return LocalStoreCrypto.decodeKey(stored);
+  }
   const keyBytes = LocalStoreCrypto.randomKey();
-  await store.put(LOCAL_STORE_KEY, LocalStoreCrypto.encodeKey(keyBytes));
-  await store.flush();
+  await protectLocalStoreKey(store, keyBytes);
   return keyBytes;
+}
+
+async function protectLocalStoreKey(store: preferences.Preferences, keyBytes: Uint8Array): Promise<void> {
+  const existing = await store.get(WRAPPED_STORE_KEY, '');
+  if (typeof existing === 'string' && existing.length > 0) {
+    try {
+      const verified = await LocalStoreCrypto.unwrapKey(existing);
+      const matches = keyBytes.every((value: number, index: number): boolean => value === verified[index]);
+      verified.fill(0);
+      if (matches) {
+        const legacy = await store.get(LOCAL_STORE_KEY, '');
+        if (typeof legacy === 'string' && legacy.length > 0) {
+          // 升级中断时 Preferences 可能仍持有未落盘的包裹记录。
+          await store.flush();
+          await store.delete(LOCAL_STORE_KEY);
+          await store.flush();
+        }
+        return;
+      }
+    } catch (_) {
+      // 有旧密钥且已用它读出原始数据时，可以修复中断的包裹记录。
+    }
+  }
+  const protectedKey = await LocalStoreCrypto.wrapKey(keyBytes);
+  // 先验证包裹结果并落盘，再删除旧密钥。迁移中断仍能沿用同一数据密钥。
+  const verifiedKey = await LocalStoreCrypto.unwrapKey(protectedKey);
+  const matches = keyBytes.every((value: number, index: number): boolean => value === verifiedKey[index]);
+  verifiedKey.fill(0);
+  if (!matches) {
+    throw new Error('本地密钥迁移校验失败。');
+  }
+  await store.put(WRAPPED_STORE_KEY, protectedKey);
+  await store.flush();
+  await store.delete(LOCAL_STORE_KEY);
+  await store.flush();
 }
 
 async function persistEncryptedAppData(
@@ -120,10 +176,26 @@ async function persistEncryptedAppData(
   data: HarmonyAppData,
 ): Promise<void> {
   const encrypted = await LocalStoreCrypto.encrypt(JSON.stringify(data), keyBytes);
-  await store.put(APP_DATA_ENCRYPTED_KEY, encrypted);
-  await store.delete(APP_DATA_KEY);
-  await store.delete(ACCOUNTS_KEY);
-  await store.flush();
+  const previous = await store.get(APP_DATA_ENCRYPTED_KEY, '');
+  const legacy = await store.get(APP_DATA_KEY, '');
+  const accounts = await store.get(ACCOUNTS_KEY, '');
+  try {
+    await store.put(APP_DATA_ENCRYPTED_KEY, encrypted);
+    await store.delete(APP_DATA_KEY);
+    await store.delete(ACCOUNTS_KEY);
+    await store.flush();
+  } catch (error) {
+    // flush 失败也会留下 Preferences 内存缓存；恢复原值，防止重读或后续 flush 提交失败的导入。
+    await store.put(APP_DATA_ENCRYPTED_KEY, previous);
+    await store.put(APP_DATA_KEY, legacy);
+    await store.put(ACCOUNTS_KEY, accounts);
+    try {
+      await store.flush();
+    } catch (_rollbackError) {
+      // 原错误仍交给调用方；磁盘持续不可写时只能保留恢复后的内存缓存。
+    }
+    throw new Error((error as Error).message);
+  }
 }
 
 async function loadLegacyAccounts(store: preferences.Preferences): Promise<OtpDisplayAccount[]> {

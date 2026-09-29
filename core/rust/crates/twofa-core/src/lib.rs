@@ -8,6 +8,7 @@ pub mod ffi;
 pub mod google_migration;
 pub mod hotp;
 pub mod import;
+mod local_import;
 pub mod model;
 pub mod otpauth_uri;
 pub mod steam;

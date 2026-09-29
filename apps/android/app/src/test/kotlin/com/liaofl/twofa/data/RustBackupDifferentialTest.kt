@@ -12,6 +12,43 @@ import org.junit.Test
 
 class RustBackupDifferentialTest {
     @Test
+    fun localBackupMergeVectorsMatchNativeAndCli() {
+        val cases = readVector("local-backup-merge-cases.json").getJSONArray("cases")
+        for (index in 0 until cases.length()) {
+            val case = cases.getJSONObject(index)
+            val result = RustOtpCore.mergeWebDavSnapshotJsonOrNull(
+                case.getJSONObject("local"), case.getJSONObject("backup"), case.getJSONObject("options"),
+            )
+            if (!case.getBoolean("valid")) {
+                assertEquals(case.getString("name"), null, result)
+                continue
+            }
+            val actual = requireNotNull(result) { case.getString("name") }
+            val cli = rustOkValue("merge-webdav-snapshot", emptyList(), JSONObject()
+                .put("local", case.getJSONObject("local")).put("remote", case.getJSONObject("backup"))
+                .put("options", case.getJSONObject("options")).toString())
+            assertEquals(case.getString("name"), normalizedJson(cli), normalizedJson(actual))
+            val conflicts = actual.getJSONArray("conflicts")
+            val keys = JSONArray((0 until conflicts.length()).map { conflicts.getJSONObject(it).getString("key") })
+            assertEquals(case.getString("name"), normalizedJson(case.getJSONArray("expected_conflicts")), normalizedJson(keys))
+            val snapshot = actual.getJSONObject("snapshot")
+            for (kind in listOf("accounts", "groups", "urls", "logins")) {
+                val entries = (if (kind == "accounts") snapshot else snapshot.getJSONObject("vault")).getJSONArray(kind)
+                val ids = JSONArray((0 until entries.length()).map { entries.getJSONObject(it).getString("id") })
+                assertEquals("${case.getString("name")} / $kind",
+                    normalizedJson(case.getJSONObject("expected_ids").getJSONArray(kind)), normalizedJson(ids))
+            }
+        }
+    }
+
+    private fun normalizedJson(value: Any?): Any? = when (value) {
+        is JSONObject -> value.keys().asSequence().sorted().associateWith { normalizedJson(value.get(it)) }
+        is JSONArray -> (0 until value.length()).map { normalizedJson(value.get(it)) }
+        JSONObject.NULL -> null
+        else -> value
+    }
+
+    @Test
     fun plaintextImportResultsMatchRustFacade() {
         val vector = readVector("plaintext-otpauth-export-cases.json")
 

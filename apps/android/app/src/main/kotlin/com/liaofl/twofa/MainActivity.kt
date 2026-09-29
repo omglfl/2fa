@@ -16,7 +16,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -106,9 +110,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
@@ -141,6 +145,8 @@ import com.liaofl.twofa.core.totp.TotpAccount
 import com.liaofl.twofa.core.totp.TotpAlgorithm
 import com.liaofl.twofa.data.BackupImportFormat
 import com.liaofl.twofa.data.DuplicateOtpSecretException
+import com.liaofl.twofa.data.LocalBackupConflictException
+import com.liaofl.twofa.data.LocalBackupImportPreview
 import com.liaofl.twofa.data.SecretCipher
 import com.liaofl.twofa.data.SyncOutboxItem
 import com.liaofl.twofa.data.TotpAccountRepository
@@ -173,6 +179,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             TwoFaApp()
         }
@@ -209,14 +216,18 @@ private fun TwoFaApp() {
             totpRepository = repository,
             vaultRepository = vaultRepository,
             secretCipher = secretCipher,
+            database = database,
         )
     }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    var localImportConflict by remember { mutableStateOf<LocalBackupConflictException?>(null) }
+    var isLocalImportRunning by remember { mutableStateOf(false) }
     var accounts by remember { mutableStateOf(emptyList<TotpAccount>()) }
     var deletedAccounts by remember { mutableStateOf(emptyList<TotpAccount>()) }
     var vaultGroups by remember { mutableStateOf(emptyList<VaultGroup>()) }
     var vaultUrls by remember { mutableStateOf(emptyList<VaultGroupUrl>()) }
+    var allVaultUrls by remember { mutableStateOf(emptyList<VaultGroupUrl>()) }
     var vaultLogins by remember { mutableStateOf(emptyList<VaultLogin>()) }
     var allVaultLogins by remember { mutableStateOf(emptyList<VaultLogin>()) }
     var deletedVaultGroups by remember { mutableStateOf(emptyList<VaultGroup>()) }
@@ -269,6 +280,7 @@ private fun TwoFaApp() {
     var backupAction by rememberSaveable { mutableStateOf<BackupAction?>(null) }
     var pendingExportPassword by remember { mutableStateOf<String?>(null) }
     var pendingImportText by remember { mutableStateOf<String?>(null) }
+    var pendingLocalBackupImport by remember { mutableStateOf<PendingLocalBackupImport?>(null) }
     var pendingDuplicateImport by remember { mutableStateOf<PendingDuplicateImport?>(null) }
     var isUnlocked by remember { mutableStateOf(false) }
     var isUnlockPromptVisible by rememberSaveable { mutableStateOf(false) }
@@ -282,6 +294,7 @@ private fun TwoFaApp() {
     var selectedTab by rememberSaveable { mutableStateOf(HomeTab.Codes) }
     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.Main) }
     var nowSeconds by remember { mutableLongStateOf(currentEpochSeconds()) }
+    var lastInteractionAtMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val appVersion = remember(context) { context.appVersionName() }
     val vaultLoginsByOtpId = allVaultLogins
         .flatMap { login -> login.linkedOtpAccountIds.map { otpId -> otpId to login } }
@@ -303,10 +316,14 @@ private fun TwoFaApp() {
     }
     val selectedVaultGroup = vaultGroups.firstOrNull { group -> group.id == selectedVaultGroupId }
     val vaultLoginsByGroupId = allVaultLogins.groupBy { login -> login.groupId }
+    val vaultUrlsByGroupId = allVaultUrls.groupBy { url -> url.groupId }
     val visibleVaultGroups = vaultGroups.filter { group ->
         val query = vaultSearchQuery.trim()
         query.isEmpty() ||
             group.name.contains(query, ignoreCase = true) ||
+            vaultUrlsByGroupId[group.id].orEmpty().any { url ->
+                url.label.contains(query, ignoreCase = true) || url.url.contains(query, ignoreCase = true)
+            } ||
             vaultLoginsByGroupId[group.id].orEmpty().any { login -> login.matchesVaultLoginQuery(query) }
     }
     val visibleVaultLogins = vaultLogins.filter { login ->
@@ -379,8 +396,11 @@ private fun TwoFaApp() {
                     BackupImportFormat.PlaintextJson,
                     BackupImportFormat.OtpAuthText,
                     BackupImportFormat.TwoFasJson -> {
-                        val importedCount = webDavSyncRepository.importLocalDetectedBackup(backupText)
-                        snackbarHostState.showLatestSnackbar("已导入 $importedCount 条数据。")
+                        pendingLocalBackupImport = PendingLocalBackupImport(
+                            text = backupText,
+                            password = null,
+                            preview = webDavSyncRepository.previewLocalDetectedBackup(backupText),
+                        )
                     }
                 }
             } catch (duplicate: DuplicateOtpSecretException) {
@@ -399,10 +419,12 @@ private fun TwoFaApp() {
                 Lifecycle.Event.ON_RESUME -> {
                     isForeground = true
                     isDeviceSecure = context.isDeviceSecure()
+                    lastInteractionAtMillis = System.currentTimeMillis()
                 }
 
                 Lifecycle.Event.ON_STOP -> {
                     isForeground = false
+                    isUnlocked = false
                 }
 
                 else -> Unit
@@ -471,6 +493,17 @@ private fun TwoFaApp() {
 
         vaultRepository.observeAllLogins().collect { storedLogins ->
             allVaultLogins = storedLogins
+        }
+    }
+
+    LaunchedEffect(vaultRepository, isUnlocked) {
+        if (!isUnlocked) {
+            allVaultUrls = emptyList()
+            return@LaunchedEffect
+        }
+
+        vaultRepository.observeAllUrls().collect { storedUrls ->
+            allVaultUrls = storedUrls
         }
     }
 
@@ -567,13 +600,24 @@ private fun TwoFaApp() {
             return@LaunchedEffect
         }
 
+        delay(5_000)
         isAutoWebDavSyncRunning = true
         try {
-            webDavSyncRepository.syncPendingIfPossible(appVersion = appVersion)
-        } catch (_: IllegalArgumentException) {
-            // 自动同步失败只记录到同步状态，避免打断用户当前操作。
-        } catch (_: IOException) {
-            // 自动同步失败只记录到同步状态，避免打断用户当前操作。
+            while (isUnlocked && webDavConfig?.enabled == true) {
+                val hasMorePending = try {
+                    webDavSyncRepository.syncPendingIfPossible(appVersion = appVersion)
+                } catch (_: IllegalArgumentException) {
+                    delay(15 * 60 * 1_000L)
+                    true
+                } catch (_: IOException) {
+                    delay(15 * 60 * 1_000L)
+                    true
+                }
+                if (!hasMorePending) {
+                    break
+                }
+                delay(5_000)
+            }
         } finally {
             isAutoWebDavSyncRunning = false
         }
@@ -595,6 +639,7 @@ private fun TwoFaApp() {
         activity.authenticateForAppUnlock(
             onSuccess = {
                 isUnlocked = true
+                lastInteractionAtMillis = System.currentTimeMillis()
                 isUnlockPromptVisible = false
                 unlockMessage = null
             },
@@ -611,6 +656,9 @@ private fun TwoFaApp() {
     LaunchedEffect(Unit) {
         while (true) {
             nowSeconds = currentEpochSeconds()
+            if (isUnlocked && System.currentTimeMillis() - lastInteractionAtMillis >= 5 * 60 * 1_000L) {
+                isUnlocked = false
+            }
             delay(1_000)
         }
     }
@@ -625,7 +673,18 @@ private fun TwoFaApp() {
             outlineVariant = Color(0xFFDDE3EC),
         ),
     ) {
-        Surface(modifier = Modifier.fillMaxSize()) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent()
+                            lastInteractionAtMillis = System.currentTimeMillis()
+                        }
+                    }
+                },
+        ) {
             if (!isUnlocked) {
                 AppLockScreen(
                     isDeviceSecure = isDeviceSecure,
@@ -1464,7 +1523,7 @@ private fun TwoFaApp() {
                             )
                         }
                     },
-                    onSave = { externalUrl, internalUrl, username, password, syncPassword, allowUntrustedHttps ->
+                    onSave = { externalUrl, internalUrl, username, password, syncPassword, allowUntrustedHttps, enabled ->
                         scope.launch {
                             try {
                                 webDavSyncRepository.saveConfig(
@@ -1474,6 +1533,7 @@ private fun TwoFaApp() {
                                     password = password,
                                     syncPassword = syncPassword,
                                     allowUntrustedHttps = allowUntrustedHttps,
+                                    enabled = enabled,
                                 )
                                 webDavConfigSecrets = null
                                 showWebDavConfigDialog = false
@@ -1658,12 +1718,13 @@ private fun TwoFaApp() {
                                 } else {
                                     scope.launch {
                                         try {
-                                            val importedCount = webDavSyncRepository.importLocalDetectedBackup(backupText, password)
-                                            snackbarHostState.showLatestSnackbar("已导入 $importedCount 条数据。")
-                                        } catch (duplicate: DuplicateOtpSecretException) {
-                                            pendingDuplicateImport = duplicate.toPendingImport()
+                                            pendingLocalBackupImport = PendingLocalBackupImport(
+                                                text = backupText,
+                                                password = password,
+                                                preview = webDavSyncRepository.previewLocalDetectedBackup(backupText, password),
+                                            )
                                         } catch (error: IllegalArgumentException) {
-                                            snackbarHostState.showLatestSnackbar(error.message ?: "导入失败。")
+                                            snackbarHostState.showLatestSnackbar(error.message ?: "备份预览失败。")
                                         }
                                     }
                                 }
@@ -1671,6 +1732,46 @@ private fun TwoFaApp() {
                         }
                     },
                 )
+            }
+
+            pendingLocalBackupImport?.let { pending ->
+                val performImport: (Map<String, String>, String?) -> Unit = { choices, revision ->
+                    if (!isLocalImportRunning) {
+                        isLocalImportRunning = true
+                        scope.launch {
+                            try {
+                                val count = webDavSyncRepository.importLocalDetectedBackup(
+                                    text = pending.text, password = pending.password,
+                                    localChoices = choices, localRevision = revision,
+                                )
+                                pendingLocalBackupImport = null
+                                localImportConflict = null
+                                snackbarHostState.showLatestSnackbar("已完成合并导入，写入 $count 条数据。")
+                            } catch (conflict: LocalBackupConflictException) {
+                                localImportConflict = conflict
+                            } catch (duplicate: DuplicateOtpSecretException) {
+                                pendingLocalBackupImport = null
+                                pendingDuplicateImport = duplicate.toPendingImport()
+                            } catch (error: Exception) {
+                                snackbarHostState.showLatestSnackbar("导入失败，未完成保存，请重试。")
+                            } finally {
+                                isLocalImportRunning = false
+                            }
+                        }
+                    }
+                }
+                val conflict = localImportConflict
+                if (conflict == null) {
+                    LocalBackupImportPreviewDialog(
+                        preview = pending.preview,
+                        onDismiss = { if (!isLocalImportRunning) pendingLocalBackupImport = null },
+                        onConfirm = { performImport(emptyMap(), null) },
+                    )
+                } else {
+                    LocalBackupConflictDialog(conflict, isLocalImportRunning,
+                        onDismiss = { if (!isLocalImportRunning) { pendingLocalBackupImport = null; localImportConflict = null } },
+                        onConfirm = { performImport(it, conflict.revision) })
+                }
             }
         }
     }
@@ -4121,6 +4222,7 @@ private fun WebDavConfigDialog(
         password: String,
         syncPassword: String,
         allowUntrustedHttps: Boolean,
+        enabled: Boolean,
     ) -> Unit,
 ) {
     var externalUrl by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf(config?.externalUrl.orEmpty()) }
@@ -4130,6 +4232,9 @@ private fun WebDavConfigDialog(
     var syncPassword by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf("") }
     var allowUntrustedHttps by rememberSaveable(config?.updatedAtEpochSeconds) {
         mutableStateOf(config?.allowUntrustedHttps ?: false)
+    }
+    var enabled by rememberSaveable(config?.updatedAtEpochSeconds) {
+        mutableStateOf(config?.enabled ?: true)
     }
     var error by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf<String?>(null) }
     val isEditing = config != null
@@ -4268,6 +4373,23 @@ private fun WebDavConfigDialog(
                         },
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = "启用 WebDAV 同步",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AppText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                    )
+                }
                 Text(
                     text = "自动同步只上传加密快照；内网明文备份需手动确认。",
                     style = MaterialTheme.typography.bodySmall,
@@ -4296,7 +4418,7 @@ private fun WebDavConfigDialog(
                     } else if (syncPassword.isNotBlank() && syncPassword.length < 8) {
                         error = "同步加密密码至少需要 8 个字符。"
                     } else {
-                        onSave(externalUrl, internalUrl, username, password, syncPassword, allowUntrustedHttps)
+                        onSave(externalUrl, internalUrl, username, password, syncPassword, allowUntrustedHttps, enabled)
                     }
                 },
             ) {
@@ -4563,6 +4685,33 @@ private fun BackupPasswordDialog(
                 },
             ) {
                 Text(text = confirmText)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun LocalBackupImportPreviewDialog(
+    preview: LocalBackupImportPreview,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "确认导入备份") },
+        text = {
+            Text(
+                text = "将导入 ${preview.otpCount} 个验证码账号、${preview.vaultGroupCount} 个密码分组和 ${preview.vaultLoginCount} 个密码账号。重复内容会在下一步单独确认。",
+            )
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text(text = "确认导入")
             }
         },
         dismissButton = {
@@ -5605,10 +5754,7 @@ private fun formatCode(code: String): String =
     }
 
 private fun copyCode(context: Context, account: TotpAccount, code: String) {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(
-        ClipData.newPlainText("${account.issuer} ${account.accountName}", code),
-    )
+    setSensitiveClipboard(context, "${account.issuer} ${account.accountName}", code)
     Toast.makeText(context, "已复制验证码", Toast.LENGTH_SHORT).show()
 }
 
@@ -5625,11 +5771,29 @@ private fun parseOtpImportViaRust(value: String): List<TotpAccount> =
     RustOtpCore.parseOtpImportOrNull(value) ?: OtpAuthImportParser.parse(value)
 
 private fun copyPassword(context: Context, login: VaultLogin) {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(
-        ClipData.newPlainText("${login.title} password", login.password),
-    )
+    setSensitiveClipboard(context, "${login.title} password", login.password)
     Toast.makeText(context, "已复制密码", Toast.LENGTH_SHORT).show()
+}
+
+private fun setSensitiveClipboard(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val clip = ClipData.newPlainText(label, text)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean("android.content.extra.IS_SENSITIVE", true)
+        }
+    }
+    clipboard.setPrimaryClip(clip)
+    Handler(Looper.getMainLooper()).postDelayed({
+        val currentText = clipboard.primaryClip
+            ?.takeIf { current -> current.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+        if (currentText == text) {
+            clipboard.clearPrimaryClip()
+        }
+    }, 30_000)
 }
 
 private fun copyText(context: Context, label: String, text: String) {
@@ -5889,6 +6053,12 @@ private data class PendingDuplicateImport(
     val duplicateCount: Int,
 )
 
+private data class PendingLocalBackupImport(
+    val text: String,
+    val password: String?,
+    val preview: LocalBackupImportPreview,
+)
+
 private data class PendingVaultLoginAdd(
     val groupId: String,
     val title: String,
@@ -5913,4 +6083,32 @@ private enum class HomeTab {
 private enum class SettingsPage {
     Main,
     Trash,
+}
+
+@Composable
+private fun LocalBackupConflictDialog(
+    conflict: LocalBackupConflictException,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (Map<String, String>) -> Unit,
+) {
+    var choices by remember(conflict) { mutableStateOf(conflict.conflicts.associate { it.key to (conflict.choices[it.key] ?: "LOCAL") }) }
+    AlertDialog(onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("本地备份合并确认") },
+        text = {
+            Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("默认保留本地。选择备份可覆盖或恢复已删除条目；备份删除记录不会执行。父条目恢复后，可能需要继续确认子条目。")
+                conflict.conflicts.forEach { item ->
+                    Text(item.title, fontWeight = FontWeight.Bold)
+                    ConflictChoiceCard("保留本地", item.localSummary, choices[item.key] == "LOCAL") {
+                        if (!busy) choices = choices + (item.key to "LOCAL")
+                    }
+                    ConflictChoiceCard("使用备份 / 确认恢复", item.backupSummary, choices[item.key] == "REMOTE") {
+                        if (!busy) choices = choices + (item.key to "REMOTE")
+                    }
+                }
+            }
+        },
+        confirmButton = { Button(enabled = !busy, onClick = { onConfirm(choices) }) { Text(if (busy) "保存中" else "确认合并") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } })
 }

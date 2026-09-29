@@ -163,13 +163,19 @@ class WebDavClient(
     }
 }
 
-private fun parseCollectionEntries(rootUrl: String, body: String): List<WebDavCollectionEntry> {
+internal fun parseCollectionEntries(rootUrl: String, body: String): List<WebDavCollectionEntry> {
     if (body.isBlank()) {
         return emptyList()
     }
     val rootUri = URI(rootUrl)
     val document = DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = true
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        setFeature("http://xml.org/sax/features/external-general-entities", false)
+        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+        isXIncludeAware = false
+        isExpandEntityReferences = false
     }.newDocumentBuilder().parse(InputSource(StringReader(body)))
     val responses = document.getElementsByTagNameNS("*", "response")
     return buildList {
