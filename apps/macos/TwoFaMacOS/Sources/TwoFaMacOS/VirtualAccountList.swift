@@ -72,6 +72,9 @@ struct VirtualAccountList: NSViewRepresentable {
             guard let scrollView else { return }
             coordinator?.updateItemWidth(in: scrollView)
         }
+        scrollView.onScroll = { [weak coordinator = context.coordinator] in
+            coordinator?.refreshHoverState()
+        }
 
         context.coordinator.collectionView = collectionView
         context.coordinator.layout = layout
@@ -173,6 +176,7 @@ struct VirtualAccountList: NSViewRepresentable {
                   items.indices.contains(indexPath.item) else { return }
             let entry = items[indexPath.item]
             configure(item, with: entry)
+            item.refreshHoverState()
             onVisible(entry.id)
         }
 
@@ -197,6 +201,13 @@ struct VirtualAccountList: NSViewRepresentable {
             }
         }
 
+        func refreshHoverState() {
+            guard let collectionView else { return }
+            for indexPath in collectionView.indexPathsForVisibleItems() {
+                (collectionView.item(at: indexPath) as? AccountCollectionItem)?.refreshHoverState()
+            }
+        }
+
         // 固定行高并只随可视区域宽度更新，避免滚动时反复测量全部账号。
         func updateItemWidth(in scrollView: NSScrollView) {
             guard let layout else { return }
@@ -211,10 +222,16 @@ struct VirtualAccountList: NSViewRepresentable {
 
 final class VirtualAccountScrollView: NSScrollView {
     var onLayout: (() -> Void)?
+    var onScroll: (() -> Void)?
 
     override func layout() {
         super.layout()
         onLayout?()
+    }
+
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        onScroll?()
     }
 }
 
@@ -239,6 +256,13 @@ final class AccountCollectionItem: NSCollectionViewItem {
         onToggleFavorite: @escaping (String) -> Void,
         onMove: @escaping (String, Int) -> Void
     ) {
+        if let representedAccount,
+           representedAccount.hasSameRowStructure(as: item),
+           let accountRow {
+            accountRow.updateCode(with: item)
+            self.representedAccount = item
+            return
+        }
         releaseContent()
         let row = AccountRowView(
             item: item,
@@ -267,6 +291,10 @@ final class AccountCollectionItem: NSCollectionViewItem {
         accountRow = nil
     }
 
+    func refreshHoverState() {
+        accountRow?.refreshHoverState()
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         releaseContent()
@@ -274,9 +302,21 @@ final class AccountCollectionItem: NSCollectionViewItem {
     }
 }
 
+private extension AccountListEntry {
+    func hasSameRowStructure(as other: AccountListEntry) -> Bool {
+        id == other.id
+            && issuer == other.issuer
+            && accountName == other.accountName
+            && tokenType == other.tokenType
+            && favorite == other.favorite
+    }
+}
+
 final class AccountRowView: NSView {
     private var trackingAreaReference: NSTrackingArea?
     private let actionStack = NSStackView()
+    private let codeLabel: ActionButton
+    private let detailLabel = NSTextField(labelWithString: "")
     private var isHovered = false {
         didSet { updateAppearance() }
     }
@@ -291,6 +331,7 @@ final class AccountRowView: NSView {
         onToggleFavorite: @escaping (String) -> Void,
         onMove: @escaping (String, Int) -> Void
     ) {
+        codeLabel = ActionButton(title: item.code) { onCopy(item.id) }
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 7
@@ -314,18 +355,14 @@ final class AccountRowView: NSView {
         labels.orientation = .vertical
         labels.alignment = .leading
         labels.spacing = 2
+        labels.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
-        let codeLabel = ActionButton(title: item.code) { onCopy(item.id) }
         codeLabel.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
         codeLabel.alignment = .right
         codeLabel.isBordered = false
         codeLabel.bezelStyle = .inline
         codeLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        let detail = item.tokenType == .hotp
-            ? "计数器 \(item.counter)"
-            : item.secondsRemaining.map { "\($0) 秒" } ?? item.tokenType.rawValue
-        let detailLabel = NSTextField(labelWithString: detail)
         detailLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.alignment = .right
@@ -333,6 +370,7 @@ final class AccountRowView: NSView {
         codeStack.orientation = .vertical
         codeStack.alignment = .trailing
         codeStack.spacing = 1
+        codeStack.setContentHuggingPriority(.required, for: .horizontal)
 
         let favoriteButton = ActionButton(
             symbol: item.favorite ? "star.fill" : "star",
@@ -357,8 +395,13 @@ final class AccountRowView: NSView {
         actionStack.orientation = .horizontal
         actionStack.alignment = .centerY
         actionStack.spacing = 3
+        actionStack.setContentHuggingPriority(.required, for: .horizontal)
 
-        let row = NSStackView(views: [iconView, labels, actionStack, codeStack])
+        let flexibleSpace = NSView()
+        flexibleSpace.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        flexibleSpace.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [iconView, labels, flexibleSpace, actionStack, codeStack])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 12
@@ -372,6 +415,7 @@ final class AccountRowView: NSView {
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             row.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+        updateCode(with: item)
         updateAppearance()
     }
 
@@ -395,16 +439,32 @@ final class AccountRowView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        isHovered = true
+        refreshHoverState()
     }
 
     override func mouseExited(with event: NSEvent) {
-        isHovered = false
+        refreshHoverState()
+    }
+
+    func refreshHoverState() {
+        guard let window else {
+            isHovered = false
+            return
+        }
+        let mouseLocation = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        isHovered = bounds.contains(mouseLocation)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateAppearance()
+    }
+
+    func updateCode(with item: AccountListEntry) {
+        codeLabel.title = item.code
+        detailLabel.stringValue = item.tokenType == .hotp
+            ? "计数器 \(item.counter)"
+            : item.secondsRemaining.map { "\($0) 秒" } ?? item.tokenType.rawValue
     }
 
     private func updateAppearance() {

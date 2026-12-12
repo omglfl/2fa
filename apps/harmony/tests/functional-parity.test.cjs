@@ -16,6 +16,9 @@ function fixture(extraStubs = {}) {
   let failWrap = false;
   let failFlush = false;
   let missingKeyThrows = false;
+  let failArchive = false;
+  const archives = new Map();
+  let archivePath = "";
   const enumProxy = new Proxy({}, { get: (_, name) => name });
   const huks = {
     HuksTag: enumProxy, HuksKeyAlg: enumProxy, HuksKeySize: enumProxy,
@@ -80,6 +83,10 @@ function fixture(extraStubs = {}) {
   };
   const cache = new Map();
   const stubs = {
+    '@kit.CoreFileKit': { fileIo: { OpenMode: { CREATE: 1, WRITE_ONLY: 2 },
+      accessSync: path => archives.has(path), openSync: path => { archivePath = path; return { fd: 1 }; }, closeSync() {},
+      writeSync: (_fd, text) => { archives.set(archivePath, text); return text.length; },
+      fsyncSync() { if (failArchive) throw new Error('archive disk full'); events.push('archive:fsync'); } } },
     '@kit.ArkData': { preferences: { getPreferences: async () => store } },
     '@kit.CryptoArchitectureKit': { cryptoFramework },
     '@kit.UniversalKeystoreKit': { huks },
@@ -97,7 +104,7 @@ function fixture(extraStubs = {}) {
       module, module.exports);
     return module.exports;
   }
-  return { load, values, events, keys, setFailWrap: v => failWrap = v,
+  return { load, values, events, keys, archives, setFailArchive: v => failArchive = v, setFailWrap: v => failWrap = v,
     setFailFlush: v => failFlush = v, setMissingKeyThrows: v => missingKeyThrows = v };
 }
 
@@ -224,6 +231,59 @@ test('连续保存按入队快照顺序完成，失败后后续保存仍可继�
   assert.equal((await OtpStore.loadAppData({})).webDavConfig.username, 'not-saved');
 });
 
+test('重新读取等待已入队的全部保存，失败后读取最近成功快照', async () => {
+  for (const failLastSave of [false, true]) {
+    const f = fixture();
+    const { OtpStore, defaultAppData } = f.load('data/OtpStore.ets');
+    const { LocalStoreCrypto } = f.load('data/LocalStoreCrypto.ets');
+    await OtpStore.saveAppData({}, defaultAppData());
+    const encrypt = LocalStoreCrypto.encrypt;
+    let finish, entered;
+    const started = new Promise(resolve => entered = resolve);
+    let call = 0;
+    LocalStoreCrypto.encrypt = async (...args) => {
+      if (++call === 1) {
+        entered();
+        await new Promise(resolve => finish = resolve);
+      }
+      if (call === 2 && failLastSave) throw new Error('disk full');
+      return encrypt(...args);
+    };
+    const first = defaultAppData(); first.webDavConfig.username = 'first';
+    const second = defaultAppData(); second.webDavConfig.username = 'second';
+    const saves = Promise.allSettled([OtpStore.saveAppData({}, first), OtpStore.saveAppData({}, second)]);
+    await started;
+    let readCompleted = false;
+    const reading = OtpStore.loadAppData({}).then(data => { readCompleted = true; return data; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(readCompleted, false);
+    finish();
+    await saves;
+    const loaded = await reading;
+    assert.equal(loaded.webDavConfig.username, failLastSave ? 'first' : 'second');
+    LocalStoreCrypto.encrypt = encrypt;
+    await OtpStore.saveAppData({}, loaded);
+    assert.equal((await OtpStore.loadAppData({})).webDavConfig.username, loaded.webDavConfig.username);
+  }
+});
+
+test('旧格式损坏或类型错误拒绝加载并保留原记录，不作为空数据库迁移', async () => {
+  for (const raw of ['{broken', '{}', 'null', '[null]', 123]) {
+    const f = fixture();
+    const { OtpStore } = f.load('data/OtpStore.ets');
+    f.values.set('otp_accounts', raw);
+    await assert.rejects(OtpStore.loadAppData({}), /旧版账号数据/);
+    assert.equal(f.values.get('otp_accounts'), raw);
+    assert.equal(f.values.has(encryptedKey), false);
+    assert.equal(f.events.includes('delete:otp_accounts'), false);
+  }
+  const f = fixture();
+  const { OtpStore } = f.load('data/OtpStore.ets');
+  assert.deepEqual((await OtpStore.loadAppData({})).otpAccounts, []);
+  f.values.set('otp_accounts', '[]');
+  assert.deepEqual((await OtpStore.loadAppData({})).otpAccounts, []);
+});
+
 function item(id, created = 100) {
   return { id, operation: 'OTP_UPSERT', operationLabel: '变更', entityType: 'OTP', entityId: 'otp', status: 'PENDING', createdAtEpochSeconds: created, updatedAtEpochSeconds: created, attempts: 0, lastError: '' };
 }
@@ -278,7 +338,8 @@ function linkedOtpHarness() {
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
   const methods = ['normalizeRemotePayloadOtpLinks', 'sanitizeLoginOtpLinks', 'resolveLinkedOtpAccountId', 'copyLogin'];
   const snippets = methods.map(name => {
-    const start = source.search(new RegExp(`  private ${name}\\(`));
+    const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
+    assert.notEqual(start, -1, `missing page method ${name}`);
     assert.ok(start >= 0);
     return source.slice(start, source.indexOf('\n  private ', start + 1));
   });
@@ -415,11 +476,12 @@ test('鸿蒙 Rust 调用边界通过本地合并共享向量', () => {
   }
 });
 
-test('分组软删除保留子账号，彻底删除补齐 URL tombstone', () => {
+test('分组软删除保留子账号，彻底删除补齐 URL tombstone', async () => {
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
   const names = ['confirmDeleteGroup', 'permanentlyDeleteGroup'];
   const snippets = names.map(name => {
-    const start = source.search(new RegExp(`  private ${name}\\(`));
+    const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
+    assert.notEqual(start, -1, `missing page method ${name}`);
     return source.slice(start, source.indexOf('\n  private ', start + 1));
   });
   const js = ts.transpileModule(`class Page {${snippets.join('\n')}}`, {
@@ -434,13 +496,13 @@ test('分组软删除保留子账号，彻底删除补齐 URL tombstone', () => 
     pendingDeleteGroupId: 'group', selectedVaultGroupId: '', vaultGroups: [group], vaultLogins: [login], vaultUrls: [url],
     deletedVaultTombstones: [], now: () => 100, toast() {}, enqueueSync() {}, saveAll() {},
     copyGroup: (value, patch) => ({ ...value, ...patch }),
-    saveVault(groups, logins) { this.vaultGroups = groups; this.vaultLogins = logins; },
+    async saveVault(groups, logins) { this.vaultGroups = groups; this.vaultLogins = logins; return true; },
     upsertVaultTombstone: (items, type, id, deletedAt) => items.concat([{ entityType: type, entityId: id, deletedAtEpochSeconds: deletedAt }]),
   });
-  page.confirmDeleteGroup();
+  await page.confirmDeleteGroup();
   assert.equal(page.vaultGroups[0].deletedAtEpochSeconds, 100);
   assert.equal(page.vaultLogins[0].deletedAtEpochSeconds, 0);
-  page.permanentlyDeleteGroup(page.vaultGroups[0]);
+  await page.permanentlyDeleteGroup(page.vaultGroups[0]);
   assert.deepEqual([...new Set(page.deletedVaultTombstones.map(item => item.entityType))].sort(), ['GROUP', 'LOGIN', 'URL']);
 });
 
@@ -467,27 +529,17 @@ test('内网明文备份先二次确认，再通过系统身份验证触发上�
 });
 
 test('普通账号保存完成后才提示成功，失败时恢复页面状态', async () => {
-  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
-  const names = ['currentAppData', 'applyAppData', 'saveAccounts', 'submitForm'];
-  const snippets = names.map(name => {
-    const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
-    return source.slice(start, source.indexOf('\n  private ', start + 1));
-  });
-  const js = ts.transpileModule(`class Page {${snippets.join('\n')}}`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2020 },
-  }).outputText;
-  const Page = new Function('defaultAppData', `${js}; return Page;`)(() => ({ security: {} }));
   const original = { id: 'otp', issuer: 'Old', accountName: 'user', secretBase32: 'OLD', deletedAtEpochSeconds: 0 };
   const createPage = saved => {
-    const page = new Page();
-    const messages = [];
+    const { page, messages, setSave } = mutationPageHarness({ otpAccounts: [original] });
+    setSave(async () => { if (!saved) throw new Error('disk full'); });
     Object.assign(page, {
       accounts: [original], vaultGroups: [], vaultUrls: [], vaultLogins: [], deletedOtpTombstones: [],
       deletedVaultTombstones: [], webDavConfig: {}, syncOutbox: [], isUnlocked: true, appDataLoaded: true,
       localSaveGeneration: 0, editingAccountId: 'otp', pendingDuplicateId: '', showAccountForm: true,
       buildFormAccount: () => ({ ...original, issuer: 'New', secretBase32: 'NEW' }), now: () => 100,
       changedAccountIds: () => ['otp'], sortAccounts: items => items,
-      enqueueSync() { this.syncOutbox = [{ id: 'pending' }]; }, saveAll: async () => saved,
+      enqueueSync() { this.syncOutbox = [{ id: 'pending' }]; },
       copyAccount: (value, patch) => ({ ...value, ...patch }), resetForm() {}, toast: value => messages.push(value),
     });
     return { page, messages };
@@ -819,7 +871,8 @@ test('所有业务弹窗和保存遮罩都受解锁状态控制', () => {
     source.indexOf('\n    .onTouch', source.indexOf('  build()')));
   const conditions = [...overlays.matchAll(/if \(([\s\S]*?)\) \{/g)].map(match => match[1]);
   assert.ok(conditions.length > 20);
-  assert.ok(conditions.every(condition => condition.includes('this.isUnlocked')));
+  assert.ok(conditions.every(condition => condition.includes('this.isUnlocked') ||
+    condition === 'this.showLocalRecoveryDialog && this.isForeground'));
 });
 
 test('WebDAV 下载期间锁定或重新解锁，旧回调不解析、不写入、不重建冲突弹窗', async () => {
@@ -945,4 +998,447 @@ test('本地导入保存期间重新解锁，旧候选快照不覆盖新会话�
   complete(); await saving;
   assert.deepEqual(page.vaultGroups.map(group => group.id), ['new-session']);
   assert.equal(page.pendingLocalImportText, 'new-preview');
+});
+
+function mutationPageHarness(initial = {}) {
+  const f = fixture();
+  const { defaultAppData } = f.load('data/OtpStore.ets');
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  const names = ['saveAll', 'currentAppData', 'applyAppData', 'saveAccounts', 'saveVault', 'submitForm',
+    'applyOtpImportPlan', 'importAndLinkOtpText', 'moveToTrash', 'restoreAccount', 'permanentlyDelete',
+    'confirmDeleteGroup', 'restoreGroup', 'permanentlyDeleteGroup', 'moveLoginToTrash', 'confirmDeleteLogin',
+    'linkOtpToLogin', 'unlinkOtpFromLogin', 'restoreLogin', 'permanentlyDeleteLogin', 'clearUnlockedData', 'importOtpText'];
+  const snippets = names.map(name => {
+    const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
+    assert.ok(start >= 0, name);
+    return source.slice(start, source.indexOf('\n  private ', start + 1));
+  });
+  const js = ts.transpileModule(`class Page {${snippets.join('\n')}}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  let save = async () => {};
+  const writes = [];
+  const Page = new Function('defaultAppData', 'OtpStore', 'getContext', `${js}; return Page;`)(defaultAppData,
+    { saveAppData: (_context, data) => { writes.push(structuredClone(data)); return save(data); } }, () => ({}));
+  const page = new Page();
+  const data = Object.assign(defaultAppData(), initial);
+  const messages = [];
+  Object.assign(page, { isUnlocked: true, isForeground: true, appDataLoaded: true, localSaveGeneration: 0,
+    unlockedDataGeneration: 0, lastSavedAppData: structuredClone(data), now: () => 100,
+    applyRetentionPolicy() {}, sortAccounts: items => items, sortGroups: items => items,
+    sortLogins: items => items, sortUrls: items => items, changedAccountIds: () => ['otp'],
+    changedGroupIds: () => [], changedLoginIds: () => ['login'], changedUrlIds: () => [],
+    enqueueSync(operation, _label, entityType, entityId) {
+      this.syncOutbox = this.syncOutbox.concat([{ id: `${this.syncOutbox.length}`, operation, entityType, entityId }]);
+    },
+    copyAccount: (item, patch) => ({ ...item, ...patch }), copyLogin: (item, patch) => ({ ...item, ...patch }),
+    copyGroup: (item, patch) => ({ ...item, ...patch }), accountFromJson: item => item,
+    upsertOtpTombstone: (items, account, deletedAt) => items.concat([{ accountId: account.id, deletedAtEpochSeconds: deletedAt }]),
+    upsertVaultTombstone: (items, type, id, deletedAt) => items.concat([{ entityType: type, entityId: id, deletedAtEpochSeconds: deletedAt }]),
+    removeOtpTombstone: (items, account) => items.filter(item => item.accountId !== account.id),
+    removeVaultTombstone: (items, type, id) => items.filter(item => item.entityType !== type || item.entityId !== id),
+    toast: message => messages.push(message), selectedVaultGroupId: '', pendingDeleteGroupId: '',
+  });
+  page.applyAppData(data);
+  return { page, messages, writes, setSave: fn => save = fn };
+}
+
+test('连续保存按最后成功快照回滚，全部失败不能保留未落盘编辑', async () => {
+  for (const [firstSaved, secondSaved] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const { page, setSave, writes } = mutationPageHarness({ otpAccounts: [{ id: 'original' }] });
+    const finishes = [];
+    setSave(() => new Promise((resolve, reject) => finishes.push(saved => saved ? resolve() : reject(new Error('disk full')))));
+    const first = page.saveAccounts([{ id: 'first' }]);
+    const second = page.saveAccounts([{ id: 'second' }]);
+    finishes[0](firstSaved); await first;
+    finishes[1](secondSaved); await second;
+    assert.deepEqual(page.accounts.map(account => account.id), [secondSaved ? 'second' : firstSaved ? 'first' : 'original']);
+    assert.equal(writes[0].otpAccounts[0].id, 'first');
+    assert.equal(writes[1].otpAccounts[0].id, 'second');
+    if (!firstSaved && !secondSaved) {
+      setSave(async () => {});
+      await page.saveVault([{ id: 'new-group' }], []);
+      assert.deepEqual(writes[2].otpAccounts.map(account => account.id), ['original']);
+    }
+  }
+});
+
+test('OTP 和密码库交错保存均失败时，列表、关联、tombstone 与队列整体回滚', async () => {
+  const { page, setSave } = mutationPageHarness({ otpAccounts: [{ id: 'otp' }], vaultLogins: [{ id: 'login', linkedOtpAccountId: 'otp' }] });
+  const original = structuredClone(page.lastSavedAppData);
+  const finishes = [];
+  setSave(() => new Promise((_resolve, reject) => finishes.push(() => reject(new Error('disk full')))));
+  const first = page.saveAccounts([{ id: 'changed' }]);
+  page.deletedVaultTombstones = [{ entityType: 'LOGIN', entityId: 'login' }];
+  const second = page.saveVault([], [{ id: 'changed-login', linkedOtpAccountId: 'changed' }]);
+  finishes[0](); await first;
+  finishes[1](); await second;
+  assert.deepEqual(page.currentAppData(), original);
+});
+
+test('OTP 导入保存结束前不提示成功，失败整体回滚，成功才确认', async () => {
+  for (const saved of [false, true]) {
+    const { page, messages, setSave } = mutationPageHarness({ otpAccounts: [{ id: 'local' }] });
+    let finish;
+    setSave(() => new Promise((resolve, reject) => finish = () => saved ? resolve() : reject(new Error('disk full'))));
+    const importing = page.applyOtpImportPlan({ accountsToUpsert: [{ id: 'imported' }], importedCount: 1 });
+    assert.deepEqual(messages, []);
+    finish();
+    assert.equal(await importing, saved);
+    assert.equal(messages.some(message => message.includes('已导入')), saved);
+    assert.deepEqual(page.accounts.map(account => account.id), saved ? ['local', 'imported'] : ['local']);
+  }
+});
+
+test('扫码创建与关联只有一次写入，失败不留孤立 OTP 或半完成的关联', async () => {
+  for (const saved of [false, true]) {
+    const login = { id: 'login', deletedAtEpochSeconds: 0, linkedOtpAccountId: '' };
+    const account = { id: 'new-otp', secretBase32: 'SECRET', deletedAtEpochSeconds: 0 };
+    const { page, messages, writes, setSave } = mutationPageHarness({ vaultLogins: [login] });
+    page.parseImportText = () => [account];
+    setSave(async () => { if (!saved) throw new Error('disk full'); });
+    await page.importAndLinkOtpText('otpauth://', login);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].otpAccounts[0].id, 'new-otp');
+    assert.equal(writes[0].vaultLogins[0].linkedOtpAccountId, 'new-otp');
+    assert.equal(page.accounts.length, saved ? 1 : 0);
+    assert.equal(page.vaultLogins[0].linkedOtpAccountId, saved ? 'new-otp' : '');
+    assert.equal(messages.some(message => message.includes('已扫码')), saved);
+  }
+});
+
+test('软删除、恢复、彻底删除及关联保存失败时不报成功，完整状态恢复', async () => {
+  const account = { id: 'otp', issuer: 'Example', secretBase32: 'SECRET', deletedAtEpochSeconds: 0 };
+  const group = { id: 'group', name: '组', deletedAtEpochSeconds: 0 };
+  const login = { id: 'login', groupId: 'group', title: '账号', deletedAtEpochSeconds: 0, linkedOtpAccountId: 'otp' };
+  const actions = [page => page.moveToTrash(account), page => page.restoreAccount(account),
+    page => page.permanentlyDelete(account), page => page.confirmDeleteGroup(), page => page.restoreGroup(group),
+    page => page.permanentlyDeleteGroup(group), page => page.confirmDeleteLogin(login),
+    page => page.restoreLogin(login, true), page => page.permanentlyDeleteLogin(login),
+    page => page.linkOtpToLogin(account, login), page => page.unlinkOtpFromLogin(account)];
+  for (const action of actions) {
+    const { page, messages, setSave } = mutationPageHarness({ otpAccounts: [account], vaultGroups: [group],
+      vaultLogins: [login], vaultUrls: [{ id: 'url', groupId: 'group' }] });
+    const original = structuredClone(page.lastSavedAppData);
+    page.pendingDeleteGroupId = 'group';
+    setSave(async () => { throw new Error('disk full'); });
+    await action(page);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(page.currentAppData(), original);
+    assert.ok(messages.length > 0);
+    assert.ok(messages.every(message => message.startsWith('保存本地数据失败')));
+  }
+});
+
+function clipboardHarness() {
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  const start = source.indexOf('  private copySensitiveText(');
+  const snippet = source.slice(start, source.indexOf('\n  private ', start + 1));
+  const js = ts.transpileModule(`class Page {${snippet}}`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+  const timers = [];
+  let current, reads = 0, clears = 0;
+  const data = (text, mime = 'text/plain', count = 1) => ({
+    getPrimaryText: () => text, getPrimaryMimeType: () => mime, getRecordCount: () => count,
+  });
+  const board = { async setData(value) { current = value; },
+    async getData() { reads++; if (current instanceof Error) throw current; return current; },
+    async clearData() { clears++; current = data(''); } };
+  const Page = new Function('pasteboard', 'setTimeout', `${js}; return Page;`)(
+    { getSystemPasteboard: () => board, createPlainTextData: data, MIMETYPE_TEXT_PLAIN: 'text/plain' },
+    (callback, delay) => { assert.equal(delay, 30000); timers.push(callback); });
+  const page = new Page();
+  page.clipboardWriteGeneration = 0; page.toast = () => {};
+  return { page, board, data, timers, replace: value => current = value, counts: () => ({ reads, clears }) };
+}
+
+test('剪贴板仅清理本次单条纯文本，保留其他应用文本、富文本、多记录或读取失败的内容', async () => {
+  for (const replacement of ['original', 'other', 'rich', 'multiple', 'error']) {
+    const h = clipboardHarness();
+    h.page.copySensitiveText('123456', '验证码');
+    await Promise.resolve();
+    if (replacement === 'other') h.replace(h.data('其他应用内容'));
+    if (replacement === 'rich') h.replace(h.data('123456', 'text/html'));
+    if (replacement === 'multiple') h.replace(h.data('123456', 'text/plain', 2));
+    if (replacement === 'error') h.replace(new Error('permission denied'));
+    h.timers[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.counts().clears, replacement === 'original' ? 1 : 0);
+  }
+});
+
+test('读取剪贴板期间本应用又复制时，旧定时器不能清除新内容', async () => {
+  const h = clipboardHarness();
+  h.page.copySensitiveText('first', '验证码');
+  await Promise.resolve();
+  let complete;
+  h.board.getData = () => new Promise(resolve => complete = resolve);
+  h.timers[0]();
+  h.page.copySensitiveText('second', '验证码');
+  await Promise.resolve();
+  complete(h.data('first'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.counts().clears, 0);
+});
+
+function lifecyclePageHarness() {
+  const { defaultAppData } = fixture().load('data/OtpStore.ets');
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  const names = ['loadAppData', 'clearUnlockedData', 'onForegroundChanged', 'startCameraScan',
+    'startGalleryScan', 'startSystemAuth', 'requestAppUnlock'];
+  const snippets = names.map(name => {
+    const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
+    assert.ok(start >= 0, name);
+    return source.slice(start, source.indexOf('\n  private ', start + 1));
+  });
+  let finishLoad, finishCamera, finishPicker, finishDecode, authCallback;
+  const messages = [], imports = [], linkedImports = [];
+  const js = ts.transpileModule(`class Page {${snippets.join('\n')}}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const Page = new Function('OtpStore', 'getContext', 'defaultAppData', 'expireSyncItems',
+    'scanBarcode', 'photoAccessHelper', 'detectBarcode', 'userAuth', `${js}; return Page;`)(
+    { loadAppData: () => new Promise((resolve, reject) => finishLoad = { resolve, reject }), keyProtectionWarning: '' },
+    () => ({}), defaultAppData, items => items,
+    { startScanForResult: () => new Promise((resolve, reject) => finishCamera = { resolve, reject }) },
+    { PhotoViewPicker: class { select() { return new Promise((resolve, reject) => finishPicker = { resolve, reject }); } },
+      PhotoSelectOptions: class {}, PhotoViewMIMETypes: { IMAGE_TYPE: 'image' } },
+    { decode: () => new Promise((resolve, reject) => finishDecode = { resolve, reject }) },
+    { getUserAuthInstance: () => ({ on(_event, cb) { authCallback = cb; }, off() {}, start() {} }),
+      UserAuthResultCode: { SUCCESS: 0 } });
+  const page = new Page();
+  Object.assign(page, { isForeground: true, isUnlocked: true, appDataLoaded: true, appDataLoading: false,
+    unlockedDataGeneration: 0, isAuthPromptVisible: false, now: () => 100, webDavOutboxRetrySeconds: () => 604800,
+    sortAccounts: x => x, sortGroups: x => x, sortUrls: x => x, sortLogins: x => x,
+    toast: x => messages.push(x), scheduleAppUnlock() {}, createAuthChallenge: () => new Uint8Array([1]),
+    importOtpText: text => imports.push(text), importAndLinkOtpText: (text, login) => linkedImports.push({ text, login }) });
+  return { page, messages, imports, linkedImports, defaultAppData,
+    load: () => finishLoad, camera: () => finishCamera, picker: () => finishPicker, decode: () => finishDecode,
+    auth: () => authCallback };
+}
+
+test('加载期间进入后台立即失效会话，返回前台后旧加载成功或失败都不能发布', async () => {
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  assert.match(source, /@StorageLink\('twofaForeground'\) @Watch\('onForegroundChanged'\)/);
+  for (const success of [false, true]) {
+    const h = lifecyclePageHarness();
+    const data = h.defaultAppData(); data.otpAccounts = [{ id: 'old', secretBase32: 'SECRET' }];
+    h.page.loadAppData(true);
+    h.page.isForeground = false; h.page.onForegroundChanged();
+    assert.equal(h.page.isUnlocked, false);
+    h.page.isForeground = true;
+    if (success) h.load().resolve(data); else h.load().reject(new Error('old load error'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.page.isUnlocked, false);
+    assert.equal(h.page.appDataLoaded, false);
+    assert.deepEqual(h.page.accounts, []);
+    assert.equal(h.page.lastSavedAppData, undefined);
+    assert.deepEqual(h.messages, []);
+    assert.equal(h.page.appDataLoading, false);
+    h.page.loadAppData(true); h.load().resolve(data);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.page.isUnlocked, true);
+    assert.deepEqual(h.page.accounts, data.otpAccounts);
+  }
+});
+
+test('后台不发起解锁；旧系统认证成功不能解锁或触发敏感操作', () => {
+  const h = lifecyclePageHarness();
+  let requests = 0, accepted = 0;
+  h.page.requestSystemAuth = () => requests++;
+  h.page.isUnlocked = false; h.page.isForeground = false;
+  h.page.requestAppUnlock(); assert.equal(requests, 0);
+  h.page.isForeground = true;
+  h.page.startSystemAuth('test', 'failed', () => accepted++, { authTypes: [], trustLevel: 1 }, () => {});
+  h.page.isForeground = false; h.page.onForegroundChanged(); h.page.isForeground = true;
+  h.auth().onResult({ result: 0 });
+  assert.equal(accepted, 0);
+  assert.equal(h.page.isAuthPromptVisible, false);
+  assert.equal(h.page.isUnlocked, false);
+});
+
+test('相机结果跨锁定会话失效，不能普通导入或关联；当前会话仍正常导入', async () => {
+  for (const target of [undefined, { id: 'login' }]) {
+    const h = lifecyclePageHarness();
+    h.page.startCameraScan(target);
+    h.page.clearUnlockedData(); h.page.isUnlocked = true; h.page.appDataLoaded = true;
+    h.camera().resolve({ originalValue: 'secret QR' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.imports, []); assert.deepEqual(h.linkedImports, []);
+    h.page.startCameraScan(target); h.camera().resolve({ originalValue: 'current QR' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.imports.length + h.linkedImports.length, 1);
+  }
+});
+
+test('图库选择和二维码解码各自检查会话，后台或重新解锁后旧结果均丢弃', async () => {
+  for (const stage of ['picker', 'decode']) {
+    const h = lifecyclePageHarness(); h.page.startGalleryScan();
+    if (stage === 'decode') {
+      h.picker().resolve({ photoUris: ['image'] });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    h.page.isForeground = false; h.page.onForegroundChanged();
+    h.page.isForeground = true; h.page.isUnlocked = true; h.page.appDataLoaded = true;
+    if (stage === 'picker') h.picker().resolve({ photoUris: ['image'] });
+    else h.decode().resolve([{ originalValue: 'old QR' }]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.imports, []);
+    if (stage === 'picker') assert.equal(h.decode(), undefined);
+  }
+  const h = lifecyclePageHarness(); h.page.startGalleryScan();
+  h.picker().resolve({ photoUris: ['image'] }); await new Promise(resolve => setImmediate(resolve));
+  h.decode().resolve([{ originalValue: 'current QR' }]); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.imports, ['current QR']);
+});
+
+test('锁定状态下直接 OTP 导入不解析明文、不保留账号或待确认数据', async () => {
+  const { page, writes } = mutationPageHarness(); page.clearUnlockedData();
+  page.parseImportText = () => { throw new Error('must not parse'); };
+  assert.equal(await page.importOtpText('secret QR'), false);
+  assert.deepEqual(page.accounts, []);
+  assert.deepEqual(page.pendingDuplicateImportAccounts, []);
+  assert.deepEqual(writes, []);
+});
+
+test('旧账号保存完成后不能关闭、重置或提示新解锁会话的表单', async () => {
+  const { page, messages, setSave } = mutationPageHarness();
+  let finish; setSave(() => new Promise(resolve => finish = resolve));
+  Object.assign(page, { editingAccountId: '', showAccountForm: true,
+    buildFormAccount: () => ({ id: 'saved', secretBase32: 'SECRET' }),
+    resetForm() { this.formIssuer = ''; } });
+  const submitted = page.submitForm();
+  page.clearUnlockedData(); page.isUnlocked = true; page.appDataLoaded = true;
+  page.showAccountForm = true; page.formIssuer = 'new input';
+  finish(); await submitted;
+  assert.equal(page.showAccountForm, true);
+  assert.equal(page.formIssuer, 'new input');
+  assert.deepEqual(messages, []);
+  assert.deepEqual(page.accounts, []);
+  assert.equal(page.lastSavedAppData, undefined);
+});
+
+test('旧密码库保存完成返回未提交，不能驱动新会话的表单操作', async () => {
+  const { page, messages, setSave } = mutationPageHarness();
+  let finish; setSave(() => new Promise(resolve => finish = resolve));
+  const saved = page.saveVault([{ id: 'old' }], [], undefined, 'old success');
+  page.clearUnlockedData(); page.isUnlocked = true; page.appDataLoaded = true;
+  page.showLoginForm = true; page.loginPassword = 'new input';
+  finish(); assert.equal(await saved, false);
+  assert.equal(page.showLoginForm, true);
+  assert.equal(page.loginPassword, 'new input');
+  assert.deepEqual(messages, []);
+});
+
+test('读取失败的完整恢复先加密归档再替换，缺失 HUKS 密钥也可重新读取恢复数据', async () => {
+  const f = fixture();
+  const { OtpStore, defaultAppData } = f.load('data/OtpStore.ets');
+  const { LocalStoreCrypto } = f.load('data/LocalStoreCrypto.ets');
+  const original = defaultAppData(); original.otpAccounts = [];
+  await OtpStore.saveAppData({}, original);
+  f.values.set(encryptedKey, 'corrupted-original');
+  const before = Object.fromEntries(f.values);
+  f.keys.clear();
+  await assert.rejects(OtpStore.loadAppData({}));
+  const restored = defaultAppData(); restored.webDavConfig.deviceId = 'restored';
+  f.events.length = 0;
+  const file = await OtpStore.recoverUnreadableAppData({ filesDir: '/private/app' }, restored, () => true);
+  assert.ok(f.events.indexOf('archive:fsync') < f.events.indexOf(`put:${encryptedKey}`));
+  const archive = JSON.parse(f.archives.get(file));
+  assert.equal(archive.version, 1);
+  assert.equal(f.archives.get(file).includes('corrupted-original'), false);
+  const archiveKey = await LocalStoreCrypto.unwrapKey(archive.wrapped_key);
+  const recoveredOriginal = JSON.parse(await LocalStoreCrypto.decrypt(archive.encrypted_store, archiveKey));
+  assert.equal(recoveredOriginal[encryptedKey], before[encryptedKey]);
+  assert.equal(recoveredOriginal[wrappedKey], before[wrappedKey]);
+  assert.equal((await OtpStore.loadAppData({})).webDavConfig.deviceId, 'restored');
+  assert.equal(f.values.get(legacyKey), undefined);
+});
+
+test('归档失败、恢复会话过期或落盘失败都保留原始加密数据和密钥', async () => {
+  for (const fault of ['archive', 'session', 'flush', 'key']) {
+    const f = fixture();
+    const { OtpStore, defaultAppData } = f.load('data/OtpStore.ets');
+    await OtpStore.saveAppData({}, defaultAppData());
+    f.values.set(encryptedKey, 'broken');
+    const oldEncrypted = f.values.get(encryptedKey), oldWrapped = f.values.get(wrappedKey);
+    f.setFailArchive(fault === 'archive'); f.setFailFlush(fault === 'flush'); f.setFailWrap(fault === 'key');
+    let checks = 0;
+    await assert.rejects(OtpStore.recoverUnreadableAppData({ filesDir: '/private/app' }, defaultAppData(),
+      () => fault !== 'session' || ++checks < 2));
+    assert.equal(f.values.get(encryptedKey), oldEncrypted, fault);
+    assert.equal(f.values.get(wrappedKey), oldWrapped, fault);
+  }
+});
+
+test('锁定及重新解锁后旧上传成功或失败都不能修改新会话状态或提示', async () => {
+  for (const success of [false, true]) {
+    const { page, service } = pageHarness();
+    let finish, reject; service.push = () => new Promise((resolve, fail) => { finish = resolve; reject = fail; });
+    let saves = 0, messages = []; page.saveAll = async () => { saves++; return true; };
+    page.toast = text => messages.push(text);
+    const task = page.triggerWebDavPush();
+    await new Promise(resolve => setImmediate(resolve));
+    page.clearUnlockedData();
+    page.isUnlocked = true; page.appDataLoaded = true; page.isForeground = true;
+    page.webDavConfig = { enabled: true, syncPassword: 'newpassword' };
+    page.syncOutbox = [item('initial')]; page.nextAutoSyncAt = 7777;
+    if (success) finish({ endpointUrl: 'old', etag: 'old' }); else reject(new Error('old error'));
+    await task;
+    assert.equal(saves, 1);
+    assert.equal(page.syncOutbox[0].attempts, 0);
+    assert.equal(page.nextAutoSyncAt, 7777);
+    assert.equal(page.webDavConfig.syncPassword, 'newpassword');
+    assert.deepEqual(messages, []);
+    assert.equal(page.isWebDavSyncing, false);
+  }
+});
+
+test('排队保存期间锁定使上传失效，不开始远端请求', async () => {
+  const { page, service } = pageHarness();
+  let saved, pushes = 0;
+  page.saveAll = () => new Promise(resolve => saved = resolve);
+  service.push = async () => { pushes++; };
+  const task = page.triggerWebDavPush(true);
+  page.clearUnlockedData(); saved(true); await task;
+  assert.equal(pushes, 0);
+  assert.equal(page.isWebDavSyncing, false);
+});
+
+test('异常恢复拒绝 OTP-only，预览不写入，确认后等待归档保存完成才解锁', async () => {
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  const start = source.indexOf('  private async recoverLocalBackup(');
+  const snippet = source.slice(start, source.indexOf('\n  private ', start + 1));
+  const js = ts.transpileModule(`class Page {${snippet}}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const f = fixture(); const { defaultAppData } = f.load('data/OtpStore.ets');
+  let writes = 0, finish, saved, canRecover;
+  const Page = new Function('defaultAppData', 'OtpStore', 'getContext', 'WebDavSyncCrypto', 'decodePlaintextImport',
+    `${js}; return Page;`)(defaultAppData, { recoverUnreadableAppData(_context, data, guard) {
+      writes++; saved = data; canRecover = guard; return new Promise(resolve => finish = resolve);
+    } }, () => ({}), {}, text => ({ snapshot: JSON.parse(text).payload }));
+  const payload = { accounts: [{ id: 'otp' }], vaultGroups: [{ id: 'group' }], vaultUrls: [],
+    vaultLogins: [{ id: 'login', linkedOtpAccountId: 'otp' }], deletedOtpTombstones: [], deletedVaultTombstones: [] };
+  const page = new Page(); const messages = []; let loads = 0;
+  Object.assign(page, { localReadError: true, showLocalRecoveryDialog: true, isForeground: true,
+    unlockedDataGeneration: 0, isLocalRecoveryRunning: false, localRecoveryPreview: '',
+    isEncryptedWebDavBackup: () => false, parseHarmonyBackupPayload: () => payload,
+    payloadToWebDavSyncText: value => JSON.stringify(value), parseWebDavPayload: value => value,
+    sanitizeLoginOtpLinks: logins => logins, newId: () => 'recovery', now: () => 100,
+    toast: text => messages.push(text), loadAppData: () => loads++ });
+  page.backupText = JSON.stringify({ accounts: [] });
+  await page.recoverLocalBackup(); assert.equal(writes, 0); assert.equal(page.localRecoveryPreview, '');
+  assert.ok(messages[0].includes('完整备份'));
+  page.backupText = JSON.stringify({ schema_version: 1, accounts: [], vault: { groups: [], urls: [], logins: [] } });
+  await page.recoverLocalBackup();
+  assert.equal(writes, 0); assert.equal(page.pendingLocalImportOtpCount, 1);
+  assert.equal(page.pendingLocalImportGroupCount, 1); assert.equal(page.pendingLocalImportLoginCount, 1);
+  const task = page.recoverLocalBackup(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes, 1); assert.equal(loads, 0); assert.equal(page.localReadError, true);
+  assert.equal(canRecover(), true); assert.equal(saved.vaultLogins[0].linkedOtpAccountId, 'otp');
+  finish('/private/app/archive.json'); await task;
+  assert.equal(loads, 1); assert.equal(page.localReadError, false);
+  assert.equal(page.localRecoveryPreview, ''); assert.equal(page.backupText, '');
+  assert.equal(page.isLocalRecoveryRunning, false);
 });

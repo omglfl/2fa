@@ -105,6 +105,7 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.json)
+    testImplementation(libs.robolectric)
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {

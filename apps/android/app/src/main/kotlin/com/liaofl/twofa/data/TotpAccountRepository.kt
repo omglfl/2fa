@@ -18,7 +18,7 @@ class TotpAccountRepository(
     private val dao: TotpAccountDao,
     private val secretCipher: SecretCipher,
     private val syncDao: WebDavSyncDao? = null,
-    private val database: TwoFaDatabase? = null,
+    private val database: TwoFaDatabase,
 ) {
     fun observeAccounts(): Flow<List<TotpAccount>> =
         dao.observeAll().map { entities ->
@@ -30,7 +30,7 @@ class TotpAccountRepository(
             entities.map { entity -> entity.toDomain() }
         }.flowOn(Dispatchers.IO)
 
-    suspend fun add(account: TotpAccount) = withContext(Dispatchers.IO) {
+    suspend fun add(account: TotpAccount) = writeTransaction {
         addInternal(account)
         enqueueSyncChange("OTP_UPSERT")
     }
@@ -46,7 +46,7 @@ class TotpAccountRepository(
         )
     }
 
-    suspend fun update(account: TotpAccount) = withContext(Dispatchers.IO) {
+    suspend fun update(account: TotpAccount) = writeTransaction {
         updateInternal(account)
         enqueueSyncChange("OTP_UPSERT")
     }
@@ -62,7 +62,7 @@ class TotpAccountRepository(
         )
     }
 
-    suspend fun delete(account: TotpAccount) = withContext(Dispatchers.IO) {
+    suspend fun delete(account: TotpAccount) = writeTransaction {
         val deletedAt = currentEpochSeconds()
         dao.moveToTrash(
             id = account.id,
@@ -78,7 +78,7 @@ class TotpAccountRepository(
         enqueueSyncChange("OTP_DELETE")
     }
 
-    suspend fun restore(account: TotpAccount) = withContext(Dispatchers.IO) {
+    suspend fun restore(account: TotpAccount) = writeTransaction {
         dao.restoreById(
             id = account.id,
             updatedAtEpochSeconds = currentEpochSeconds(),
@@ -87,12 +87,12 @@ class TotpAccountRepository(
         enqueueSyncChange("OTP_RESTORE")
     }
 
-    suspend fun permanentlyDelete(account: TotpAccount) = withContext(Dispatchers.IO) {
+    suspend fun permanentlyDelete(account: TotpAccount) = writeTransaction {
         dao.deleteById(account.id)
         enqueueSyncChange("OTP_PERMANENT_DELETE")
     }
 
-    suspend fun purgeExpiredDeletedAccounts() = withContext(Dispatchers.IO) {
+    suspend fun purgeExpiredDeletedAccounts() = writeTransaction {
         val now = currentEpochSeconds()
         dao.deleteDeletedBefore(
             RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS),
@@ -102,18 +102,16 @@ class TotpAccountRepository(
         )
     }
 
-    suspend fun incrementHotpCounter(account: TotpAccount) = withContext(Dispatchers.IO) {
+    suspend fun incrementHotpCounter(account: TotpAccount) = writeTransaction {
         require(account.type == OtpType.HOTP) { "只有 HOTP 账号可以递增计数器。" }
-        updateInternal(
-            account.copy(
-                counter = account.counter + 1,
-                updatedAtEpochSeconds = currentEpochSeconds(),
-            ),
-        )
+        // 用数据库当前值递增，仅更新计数器，避免连续点击丢增量或覆盖账号编辑。
+        require(dao.incrementHotpCounter(account.id, currentEpochSeconds()) == 1) {
+            "HOTP 账号不存在、已删除或计数器已达到上限。"
+        }
         enqueueSyncChange("HOTP_COUNTER")
     }
 
-    suspend fun updateOrder(accounts: List<TotpAccount>) = withContext(Dispatchers.IO) {
+    suspend fun updateOrder(accounts: List<TotpAccount>) = writeTransaction {
         val now = currentEpochSeconds()
         accounts.forEachIndexed { index, account ->
             dao.updateSortIndex(
@@ -161,7 +159,7 @@ class TotpAccountRepository(
         text: String,
         password: String? = null,
         overwriteExisting: Boolean = false,
-    ): Int = withContext(Dispatchers.IO) {
+    ): Int = writeTransaction {
         val importedAccounts = when (PlaintextBackupCodec.detect(text)) {
             BackupImportFormat.EncryptedJson -> {
                 val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
@@ -185,7 +183,7 @@ class TotpAccountRepository(
         importedAccounts: List<TotpAccount>,
         overwriteExisting: Boolean = false,
         enqueueSync: Boolean = true,
-    ): Int = withContext(Dispatchers.IO) {
+    ): Int = writeTransaction {
         importAccountsInternal(
             importedAccounts = importedAccounts,
             overwriteExisting = overwriteExisting,
@@ -307,14 +305,7 @@ class TotpAccountRepository(
                 dao.upsert(account)
             }
         }
-        val db = database
-        if (db != null) {
-            db.withTransaction {
-                replaceBlock()
-            }
-        } else {
-            replaceBlock()
-        }
+        database.withTransaction { replaceBlock() }
     }
 
     private suspend fun importAccountsInternal(
@@ -492,6 +483,11 @@ class TotpAccountRepository(
             secretHash = secretHash,
             deletedAtEpochSeconds = deletedAtEpochSeconds,
         )
+
+    // 业务数据、关联关系和 outbox 必须一起提交；嵌套写入沿用同一个 Room 事务。
+    private suspend fun <T> writeTransaction(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        database.withTransaction(block)
+    }
 
     private suspend fun enqueueSyncChange(operation: String) {
         val now = currentEpochSeconds()

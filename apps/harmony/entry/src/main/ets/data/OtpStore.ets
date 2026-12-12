@@ -1,4 +1,5 @@
 import { preferences } from '@kit.ArkData';
+import { fileIo } from '@kit.CoreFileKit';
 import {
   AppSecuritySettings,
   DeletedOtpTombstone,
@@ -45,6 +46,8 @@ export class OtpStore {
   static keyProtectionWarning: string = '';
 
   static async loadAppData(context: Context): Promise<HarmonyAppData> {
+    // 重新解锁必须看到已入队保存的最终结果，不能用旧快照覆盖稍后完成的写入。
+    await OtpStore.pendingSave;
     const store = await preferences.getPreferences(context, { name: STORE_NAME });
     const keyBytes = await getOrCreateLocalStoreKey(store);
     try {
@@ -94,6 +97,63 @@ export class OtpStore {
     });
     OtpStore.pendingSave = save.catch(() => {});
     return save;
+  }
+
+  // 仅用于读取失败且用户已确认的完整覆盖恢复；归档未落盘绝不替换原数据。
+  static recoverUnreadableAppData(context: Context, data: HarmonyAppData, canRecover: () => boolean): Promise<string> {
+    const snapshot = JSON.stringify(data);
+    const recovery = OtpStore.pendingSave.then(async (): Promise<string> => {
+      if (!canRecover()) throw new Error('恢复会话已失效，请重新解锁。');
+      const store = await preferences.getPreferences(context, { name: STORE_NAME });
+      const keys = [APP_DATA_ENCRYPTED_KEY, APP_DATA_KEY, ACCOUNTS_KEY, LOCAL_STORE_KEY, WRAPPED_STORE_KEY];
+      const original: Record<string, string> = {};
+      for (const key of keys) {
+        const value = await store.get(key, '');
+        if (typeof value !== 'string') throw new Error('原始存储格式异常，无法安全归档。');
+        original[key] = value;
+      }
+      const keyBytes = LocalStoreCrypto.randomKey();
+      try {
+        const wrappedKey = await LocalStoreCrypto.wrapKey(keyBytes);
+        const verified = await LocalStoreCrypto.unwrapKey(wrappedKey);
+        const matches = keyBytes.every((value: number, index: number): boolean => value === verified[index]);
+        verified.fill(0);
+        if (!matches) throw new Error('恢复密钥校验失败。');
+        // 旧版存储可能含明文或旧密钥，整个归档也必须加密，且带独立包裹密钥。
+        const archive = JSON.stringify({ format: 'com.liaofl.2fa.harmony.unreadable-archive', version: 1,
+          wrapped_key: wrappedKey, encrypted_store: await LocalStoreCrypto.encrypt(JSON.stringify(original), keyBytes) });
+        const archivePath = `${context.filesDir}/twofa-unreadable-${Date.now()}-${LocalStoreCrypto.encodeKey(LocalStoreCrypto.randomKey()).replace(/[^a-zA-Z0-9]/g, '')}.json`;
+        if (fileIo.accessSync(archivePath)) throw new Error('归档路径已存在，请重试。');
+        const file = fileIo.openSync(archivePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+        try {
+          if (fileIo.writeSync(file.fd, archive) !== archive.length) throw new Error('原始数据归档写入不完整。');
+          fileIo.fsyncSync(file.fd);
+        } finally {
+          fileIo.closeSync(file);
+        }
+        const encrypted = await LocalStoreCrypto.encrypt(snapshot, keyBytes);
+        if (!canRecover()) throw new Error('恢复会话已失效，原始数据未替换。');
+        try {
+          await store.put(WRAPPED_STORE_KEY, wrappedKey);
+          await store.put(APP_DATA_ENCRYPTED_KEY, encrypted);
+          await store.delete(LOCAL_STORE_KEY);
+          await store.delete(APP_DATA_KEY);
+          await store.delete(ACCOUNTS_KEY);
+          if (!canRecover()) throw new Error('恢复会话已失效，取消替换原始数据。');
+          await store.flush();
+        } catch (error) {
+          for (const key of keys) await store.put(key, original[key]);
+          try { await store.flush(); } catch (_) { /* 保留原始缓存及已落盘归档，持续写入故障交由用户重试。 */ }
+          throw error as Error;
+        }
+        OtpStore.keyProtectionWarning = '';
+        return archivePath;
+      } finally {
+        keyBytes.fill(0);
+      }
+    });
+    OtpStore.pendingSave = recovery.then(() => {}).catch(() => {});
+    return recovery;
   }
 
   static async load(context: Context): Promise<OtpDisplayAccount[]> {
@@ -201,15 +261,16 @@ async function persistEncryptedAppData(
 async function loadLegacyAccounts(store: preferences.Preferences): Promise<OtpDisplayAccount[]> {
   const rawValue = await store.get(ACCOUNTS_KEY, '[]');
   if (typeof rawValue !== 'string') {
-    return [];
+    throw new Error('旧版账号数据格式错误，原始数据已保留。');
   }
   try {
     const parsed = JSON.parse(rawValue) as StoredOtpAccount[];
     return parsed.map((item: StoredOtpAccount): OtpDisplayAccount => {
       return parseStoredOtpAccount(item);
     });
-  } catch (_) {
-    return [];
+  } catch (error) {
+    // 读取失败不能伪装成空数据库，否则下一次保存会删除仍可恢复的旧记录。
+    throw new Error(`旧版账号数据读取失败，原始数据已保留：${(error as Error).message}`);
   }
 }
 

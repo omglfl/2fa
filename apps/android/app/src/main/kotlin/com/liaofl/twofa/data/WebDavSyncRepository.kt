@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +26,9 @@ class WebDavSyncRepository(
     private val secretCipher: SecretCipher,
     private val database: TwoFaDatabase,
 ) {
+    // 手动和自动上传共用锁，保证旧快照不会在新快照之后覆盖远端。
+    private val uploadMutex = Mutex()
+
     fun observeConfig(): Flow<WebDavSyncConfig?> =
         dao.observeConfig()
             .map { entity -> entity?.toSummary() }
@@ -127,59 +132,63 @@ class WebDavSyncRepository(
         }
     }
 
-    suspend fun pushNow(appVersion: String): String = withContext(Dispatchers.IO) {
-        val config = requireActiveConfig()
-        expireOldOutbox()
-        val uploadedIds = dao.getPendingOutbox().map { entry -> entry.id }
-        val deviceId = getOrCreateDeviceId()
-        val snapshot = buildSnapshot()
-        require(hasSyncData(snapshot)) { "本机没有可上传的数据，请先从远端恢复。" }
-        val encryptedBackup = WebDavSyncBackupCodec.encrypt(
-            snapshot = snapshot,
-            password = config.syncPassword,
-            appVersion = appVersion,
-            deviceId = deviceId,
-        )
-        val manifest = createManifest(
-            deviceId = deviceId,
-            appVersion = appVersion,
-            accountCount = snapshot.accounts.size,
-            vaultLoginCount = snapshot.vault.logins.size,
-        )
+    suspend fun pushNow(appVersion: String): String = uploadMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val config = requireActiveConfig()
+            expireOldOutbox()
+            val deviceId = getOrCreateDeviceId()
+            // 同一个读取事务抓取快照和对应 outbox，后续新增修改仍保留在队列中。
+            val (uploadedIds, snapshot) = database.withTransaction {
+                dao.getPendingOutbox().map { entry -> entry.id } to buildSnapshot()
+            }
+            require(hasSyncData(snapshot)) { "本机没有可上传的数据，请先从远端恢复。" }
+            val encryptedBackup = WebDavSyncBackupCodec.encrypt(
+                snapshot = snapshot,
+                password = config.syncPassword,
+                appVersion = appVersion,
+                deviceId = deviceId,
+            )
+            val manifest = createManifest(
+                deviceId = deviceId,
+                appVersion = appVersion,
+                accountCount = snapshot.accounts.size,
+                vaultLoginCount = snapshot.vault.logins.size,
+            )
 
-        try {
-            val endpoint = runWithEndpoints(config) { rootUrl ->
-                val client = WebDavClient(
-                    username = config.username,
-                    password = config.password,
-                    allowUntrustedHttps = config.allowUntrustedHttps,
-                )
-                client.ensureCollection(rootUrl)
-                val backupResponse = client.putText(
-                    url = appendWebDavPath(rootUrl, BACKUP_FILE),
-                    text = encryptedBackup,
-                    contentType = "application/json; charset=utf-8",
-                )
-                client.putText(
-                    url = appendWebDavPath(rootUrl, MANIFEST_FILE),
-                    text = manifest,
-                    contentType = "application/json; charset=utf-8",
-                )
-                rootUrl to backupResponse.etag
-            }
-            if (dao.getConfig()?.let(::configIdentity) == config.identity) {
-                if (uploadedIds.isNotEmpty()) {
-                    dao.clearPendingOutboxByIds(uploadedIds)
+            try {
+                val endpoint = runWithEndpoints(config) { rootUrl ->
+                    val client = WebDavClient(
+                        username = config.username,
+                        password = config.password,
+                        allowUntrustedHttps = config.allowUntrustedHttps,
+                    )
+                    client.ensureCollection(rootUrl)
+                    val backupResponse = client.putText(
+                        url = appendWebDavPath(rootUrl, BACKUP_FILE),
+                        text = encryptedBackup,
+                        contentType = "application/json; charset=utf-8",
+                    )
+                    client.putText(
+                        url = appendWebDavPath(rootUrl, MANIFEST_FILE),
+                        text = manifest,
+                        contentType = "application/json; charset=utf-8",
+                    )
+                    rootUrl to backupResponse.etag
                 }
-                updateStateSuccess(endpoint.first, endpoint.second)
+                if (dao.getConfig()?.let(::configIdentity) == config.identity) {
+                    if (uploadedIds.isNotEmpty()) {
+                        dao.clearPendingOutboxByIds(uploadedIds)
+                    }
+                    updateStateSuccess(endpoint.first, endpoint.second)
+                }
+                endpoint.first
+            } catch (error: IOException) {
+                markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
+                throw error
+            } catch (error: IllegalArgumentException) {
+                markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
+                throw error
             }
-            endpoint.first
-        } catch (error: IOException) {
-            markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
-            throw error
-        } catch (error: IllegalArgumentException) {
-            markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
-            throw error
         }
     }
 
@@ -222,21 +231,23 @@ class WebDavSyncRepository(
         overwriteExisting: Boolean = false,
         localChoices: Map<String, String> = emptyMap(),
         localRevision: String? = null,
+        recoverUnreadableLocalData: Boolean = false,
     ): Int = withContext(Dispatchers.IO) {
         when (PlaintextBackupCodec.detect(text)) {
             BackupImportFormat.FullEncryptedJson -> {
                 val backupPassword = requireNotNull(password) { "加密备份需要输入密码。" }
-                importLocalSnapshot(WebDavSyncBackupCodec.decrypt(text, backupPassword), localChoices, localRevision)
+                importLocalSnapshot(WebDavSyncBackupCodec.decrypt(text, backupPassword), localChoices, localRevision, recoverUnreadableLocalData)
             }
 
             BackupImportFormat.FullPlaintextJson -> {
-                importLocalSnapshot(WebDavSyncBackupCodec.decodePlaintextJson(text), localChoices, localRevision)
+                importLocalSnapshot(WebDavSyncBackupCodec.decodePlaintextJson(text), localChoices, localRevision, recoverUnreadableLocalData)
             }
 
             BackupImportFormat.EncryptedJson,
             BackupImportFormat.PlaintextJson,
             BackupImportFormat.OtpAuthText,
             BackupImportFormat.TwoFasJson -> {
+                require(!recoverUnreadableLocalData) { "本地数据无法读取，请选择包含账号和 2FA 的完整 JSON 备份恢复。" }
                 totpRepository.importDetectedBackup(
                     text = text,
                     password = password,
@@ -667,7 +678,54 @@ class WebDavSyncRepository(
         snapshot: WebDavSyncSnapshot,
         choices: Map<String, String>,
         revision: String?,
+        recoverUnreadableLocalData: Boolean = false,
     ): Int = database.withTransaction {
+        if (recoverUnreadableLocalData) {
+            require(hasBackupData(snapshot)) { "备份为空，未修改本地数据。" }
+            // 不解密损坏的旧数据。先完整保留原始记录，归档成功后才允许事务内替换。
+            val sqlite = database.openHelper.writableDatabase
+            val archive = JSONObject()
+            sqlite.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").use { tables ->
+                while (tables.moveToNext()) {
+                    val table = tables.getString(0)
+                    val rows = JSONArray()
+                    val quotedTable = table.replace("\"", "\"\"")
+                    sqlite.query("SELECT * FROM \"$quotedTable\"").use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val row = JSONObject()
+                            cursor.columnNames.forEachIndexed { index, column ->
+                                val value = when (cursor.getType(index)) {
+                                    android.database.Cursor.FIELD_TYPE_NULL -> JSONObject.NULL
+                                    android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index)
+                                    android.database.Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(index)
+                                    android.database.Cursor.FIELD_TYPE_BLOB -> JSONObject().put("base64", android.util.Base64.encodeToString(cursor.getBlob(index), android.util.Base64.NO_WRAP))
+                                    else -> cursor.getString(index)
+                                }
+                                row.put(column, value)
+                            }
+                            rows.put(row)
+                        }
+                    }
+                    archive.put(table, rows)
+                }
+            }
+            val directory = java.io.File(requireNotNull(sqlite.path)).parentFile
+            val archiveFile = java.io.File(directory, "twofa-unreadable-${UUID.randomUUID()}.json")
+            java.io.FileOutputStream(archiveFile).use { output ->
+                output.write(archive.toString().toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            val data = snapshot.toReplacementData(WebDavSyncStateEntity(deviceId = getOrCreateDeviceId()))
+            dao.replaceAllBackupData(data.otpAccounts, data.otpTombstones, data.vaultGroups,
+                data.vaultUrls, data.vaultLogins, data.vaultOtpLinks, data.vaultTombstones, data.state)
+            val now = currentEpochSeconds()
+            dao.insertOutbox(SyncOutboxEntity(
+                id = UUID.randomUUID().toString(), operation = "BACKUP_IMPORT",
+                operationLabel = syncOperationLabel("BACKUP_IMPORT"), status = SyncOutboxStatus.PENDING.name,
+                createdAtEpochSeconds = now, updatedAtEpochSeconds = now, attempts = 0, lastError = null,
+            ))
+            return@withTransaction data.otpAccounts.size + data.vaultGroups.size + data.vaultUrls.size + data.vaultLogins.size
+        }
         val stored = buildSnapshot()
         val local = stored.copy(accounts = totpRepository.exportLocalImportAccounts(), vault = stored.vault.copy(
             deletedTombstones = stored.vault.deletedTombstones +

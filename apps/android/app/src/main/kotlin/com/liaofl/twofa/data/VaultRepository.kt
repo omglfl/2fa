@@ -13,7 +13,7 @@ class VaultRepository(
     private val dao: VaultDao,
     private val secretCipher: SecretCipher,
     private val syncDao: WebDavSyncDao? = null,
-    private val database: TwoFaDatabase? = null,
+    private val database: TwoFaDatabase,
 ) {
     private companion object {
         private const val TRASH_RETENTION_SECONDS = 30L * 24 * 60 * 60
@@ -55,7 +55,7 @@ class VaultRepository(
             rows.map { row -> row.toDomain() }
         }.flowOn(Dispatchers.IO)
 
-    suspend fun addGroup(name: String, firstUrl: String?): String = withContext(Dispatchers.IO) {
+    suspend fun addGroup(name: String, firstUrl: String?): String = writeTransaction {
         val trimmedName = name.trim()
         require(trimmedName.isNotEmpty()) { "分组名称不能为空。" }
 
@@ -83,7 +83,7 @@ class VaultRepository(
         label: String,
         url: String,
         enqueueSync: Boolean = true,
-    ) = withContext(Dispatchers.IO) {
+    ) = writeTransaction {
         val trimmedUrl = url.trim()
         require(trimmedUrl.isNotEmpty()) { "网站地址不能为空。" }
         val trimmedLabel = label.trim().ifBlank { trimmedUrl }
@@ -108,7 +108,7 @@ class VaultRepository(
         password: String,
         notes: String,
         linkedOtpAccountIds: List<String>,
-    ): String = withContext(Dispatchers.IO) {
+    ): String = writeTransaction {
         val trimmedTitle = title.trim()
         val trimmedUsername = username.trim()
         require(trimmedTitle.isNotEmpty()) { "账号名称不能为空。" }
@@ -147,7 +147,7 @@ class VaultRepository(
         password: String,
         notes: String,
         linkedOtpAccountIds: List<String>,
-    ) = withContext(Dispatchers.IO) {
+    ) = writeTransaction {
         val trimmedTitle = title.trim()
         val trimmedUsername = username.trim()
         require(trimmedTitle.isNotEmpty()) { "账号名称不能为空。" }
@@ -177,7 +177,7 @@ class VaultRepository(
         enqueueSyncChange("VAULT_LOGIN_UPSERT")
     }
 
-    suspend fun deleteLogin(login: VaultLogin) = withContext(Dispatchers.IO) {
+    suspend fun deleteLogin(login: VaultLogin) = writeTransaction {
         val deletedAt = currentEpochSeconds()
         dao.moveLoginToTrash(
             loginId = login.id,
@@ -187,7 +187,7 @@ class VaultRepository(
         enqueueSyncChange("VAULT_LOGIN_DELETE")
     }
 
-    suspend fun restoreLogin(login: VaultLogin) = withContext(Dispatchers.IO) {
+    suspend fun restoreLogin(login: VaultLogin) = writeTransaction {
         dao.restoreLoginById(
             loginId = login.id,
             updatedAtEpochSeconds = currentEpochSeconds(),
@@ -196,7 +196,7 @@ class VaultRepository(
         enqueueSyncChange("VAULT_LOGIN_RESTORE")
     }
 
-    suspend fun permanentlyDeleteLogin(login: VaultLogin) = withContext(Dispatchers.IO) {
+    suspend fun permanentlyDeleteLogin(login: VaultLogin) = writeTransaction {
         val deletedAt = currentEpochSeconds()
         dao.clearOtpLinks(login.id)
         dao.deleteLogin(login.id)
@@ -208,7 +208,7 @@ class VaultRepository(
         enqueueSyncChange("VAULT_LOGIN_PERMANENT_DELETE")
     }
 
-    suspend fun purgeExpiredDeletedLogins() = withContext(Dispatchers.IO) {
+    suspend fun purgeExpiredDeletedLogins() = writeTransaction {
         val now = currentEpochSeconds()
         val cutoff = RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS)
         dao.deleteOtpLinksForExpiredTrash(cutoff)
@@ -221,7 +221,7 @@ class VaultRepository(
         )
     }
 
-    suspend fun deleteGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
+    suspend fun deleteGroup(group: VaultGroup) = writeTransaction {
         val deletedAt = currentEpochSeconds()
         dao.moveGroupToTrash(groupId = group.id, deletedAtEpochSeconds = deletedAt)
         upsertVaultTombstone(
@@ -236,7 +236,7 @@ class VaultRepository(
         )
     }
 
-    suspend fun restoreGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
+    suspend fun restoreGroup(group: VaultGroup) = writeTransaction {
         dao.restoreGroupById(
             groupId = group.id,
             updatedAtEpochSeconds = currentEpochSeconds(),
@@ -249,7 +249,7 @@ class VaultRepository(
         )
     }
 
-    suspend fun permanentlyDeleteGroup(group: VaultGroup) = withContext(Dispatchers.IO) {
+    suspend fun permanentlyDeleteGroup(group: VaultGroup) = writeTransaction {
         val deletedAt = currentEpochSeconds()
         val urls = dao.getUrlsByGroupId(group.id)
         val logins = dao.getLoginRowsByGroupId(group.id)
@@ -289,7 +289,7 @@ class VaultRepository(
         loginId: String,
         totpAccountId: String,
         enqueueSync: Boolean = true,
-    ) = withContext(Dispatchers.IO) {
+    ) = writeTransaction {
         dao.clearOtpLinks(loginId)
         dao.clearLoginLinksForOtp(totpAccountId)
         dao.insertOtpLink(
@@ -303,12 +303,12 @@ class VaultRepository(
         }
     }
 
-    suspend fun unlinkOtp(totpAccountId: String) = withContext(Dispatchers.IO) {
+    suspend fun unlinkOtp(totpAccountId: String) = writeTransaction {
         dao.clearLoginLinksForOtp(totpAccountId)
         enqueueSyncChange("VAULT_OTP_LINK_DELETE")
     }
 
-    suspend fun unlinkOtp(loginId: String, totpAccountId: String) = withContext(Dispatchers.IO) {
+    suspend fun unlinkOtp(loginId: String, totpAccountId: String) = writeTransaction {
         dao.deleteOtpLink(loginId = loginId, totpAccountId = totpAccountId)
         enqueueSyncChange("VAULT_OTP_LINK_DELETE")
     }
@@ -521,14 +521,7 @@ class VaultRepository(
                 dao.insertOtpLink(link)
             }
         }
-        val db = database
-        if (db != null) {
-            db.withTransaction {
-                replaceBlock()
-            }
-        } else {
-            replaceBlock()
-        }
+        database.withTransaction { replaceBlock() }
     }
 
     private fun VaultGroupRow.toDomain(): VaultGroup =
@@ -623,6 +616,11 @@ class VaultRepository(
 
     private suspend fun deleteVaultTombstone(entityType: VaultTombstoneType, entityId: String) {
         syncDao?.deleteDeletedVaultTombstone(entityType = entityType.name, entityId = entityId)
+    }
+
+    // 业务数据、关联关系和 outbox 必须一起提交；嵌套写入沿用同一个 Room 事务。
+    private suspend fun <T> writeTransaction(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        database.withTransaction(block)
     }
 
     private suspend fun enqueueSyncChange(

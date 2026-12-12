@@ -4,7 +4,7 @@ import SwiftUI
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 540),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 540),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -15,7 +15,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        window.minSize = NSSize(width: 560, height: 420)
+        window.minSize = NSSize(width: 620, height: 420)
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.setFrameAutosaveName("TwoFaMainWindow")

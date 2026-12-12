@@ -64,6 +64,16 @@ interface TotpAccountDao {
     )
     suspend fun restoreById(id: String, updatedAtEpochSeconds: Long)
 
+    @Query(
+        """
+        UPDATE totp_accounts
+        SET counter = counter + 1, updated_at_epoch_seconds = :updatedAtEpochSeconds
+        WHERE id = :id AND token_type = 'HOTP' AND deleted_at_epoch_seconds IS NULL
+            AND counter < 9223372036854775807
+        """,
+    )
+    suspend fun incrementHotpCounter(id: String, updatedAtEpochSeconds: Long): Int
+
     @Query("DELETE FROM totp_accounts WHERE id = :id")
     suspend fun deleteById(id: String)
 

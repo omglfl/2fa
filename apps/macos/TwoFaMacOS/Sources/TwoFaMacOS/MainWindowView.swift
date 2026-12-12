@@ -10,6 +10,7 @@ struct MainWindowView: View {
     @State private var showingVault = false
     @State private var showingBackup = false
     @State private var showingSettings = false
+    @State private var webDAVInitialAction: WebDAVInitialAction?
     @State private var pendingTrashAccountID: String?
     @StateObject private var unlockSession = UnlockSession()
     @StateObject private var viewModel = MainWindowViewModel()
@@ -64,7 +65,7 @@ struct MainWindowView: View {
                 }
             }
         }
-        .frame(minWidth: 560, minHeight: 420)
+        .frame(minWidth: 620, minHeight: 420)
         .onAppear { unlockSession.unlock() }
         .onChange(of: unlockSession.isUnlocked) { unlocked in
             viewModel.setUnlocked(unlocked)
@@ -135,6 +136,11 @@ struct MainWindowView: View {
                 unlockSession.verifySensitiveAction(reason: reason, completion: completion)
             }
         }
+        .sheet(item: $webDAVInitialAction) { action in
+            WebDAVView(initialAction: action) { reason, completion in
+                unlockSession.verifySensitiveAction(reason: reason, completion: completion)
+            }
+        }
         .confirmationDialog(
             "将账号移入回收站？",
             isPresented: Binding(
@@ -170,7 +176,7 @@ struct MainWindowView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("验证码")
                     .font(.system(size: 18, weight: .semibold))
@@ -178,10 +184,16 @@ struct MainWindowView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             Spacer(minLength: 16)
 
             Menu {
+                Button("手动添加", systemImage: "keyboard") {
+                    viewModel.beginNewAccount()
+                }
+                Divider()
                 Button("使用摄像头扫描", systemImage: "camera") {
                     showingCameraScanner = true
                 }
@@ -196,18 +208,12 @@ struct MainWindowView: View {
                     viewModel.importFromFile()
                 }
             } label: {
-                Image(systemName: "square.and.arrow.down")
-            }
-            .menuStyle(.borderlessButton)
-            .help("导入 otpauth URI")
-
-            Button {
-                viewModel.beginNewAccount()
-            } label: {
                 Image(systemName: "plus")
             }
-            .buttonStyle(.borderless)
-            .help("手动添加账号")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("添加账号")
 
             Button {
                 showingTrash = true
@@ -232,6 +238,22 @@ struct MainWindowView: View {
             }
             .buttonStyle(.borderless)
             .help("备份与恢复")
+
+            Button {
+                webDAVInitialAction = .upload
+            } label: {
+                Image(systemName: "icloud.and.arrow.up")
+            }
+            .buttonStyle(.borderless)
+            .help("同步到远程 WebDAV")
+
+            Button {
+                webDAVInitialAction = .download
+            } label: {
+                Image(systemName: "icloud.and.arrow.down")
+            }
+            .buttonStyle(.borderless)
+            .help("从远程 WebDAV 同步")
 
             Button {
                 showingSettings = true
@@ -267,7 +289,7 @@ struct MainWindowView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(width: 230, height: 30)
+            .frame(width: 210, height: 30)
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 7))
             .overlay {
                 RoundedRectangle(cornerRadius: 7)

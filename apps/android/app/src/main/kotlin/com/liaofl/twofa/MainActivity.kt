@@ -99,6 +99,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -129,6 +130,7 @@ import androidx.compose.ui.zIndex
 import androidx.annotation.DrawableRes
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.room.withTransaction
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -164,12 +166,20 @@ import com.liaofl.twofa.data.WebDavSyncSecrets
 import com.liaofl.twofa.data.WebDavSyncRepository
 import com.liaofl.twofa.data.WebDavSyncState
 import com.liaofl.twofa.scan.TotpQrScanScreen
+import com.liaofl.twofa.security.VaultSession
+import com.liaofl.twofa.security.AppUnlockRequest
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.EnumMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -219,7 +229,17 @@ private fun TwoFaApp() {
             database = database,
         )
     }
-    val scope = rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
+    val session = remember(uiScope) { VaultSession(uiScope.coroutineContext) }
+    var localReadError by remember { mutableStateOf(false) }
+    var showLocalReadError by remember { mutableStateOf(false) }
+    var localReadRetry by remember { mutableIntStateOf(0) }
+    val authenticationSignals = remember { mutableSetOf<CancellationSignal>() }
+    val appUnlockRequest = remember { AppUnlockRequest() }
+    var appUnlockSignal by remember { mutableStateOf<CancellationSignal?>(null) }
+    var unlockResultReady by remember { mutableStateOf(false) }
+    var pendingImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var pendingExportUri by remember { mutableStateOf<android.net.Uri?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     var localImportConflict by remember { mutableStateOf<LocalBackupConflictException?>(null) }
     var isLocalImportRunning by remember { mutableStateOf(false) }
@@ -278,7 +298,6 @@ private fun TwoFaApp() {
     var isWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
     var isAutoWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
     var backupAction by rememberSaveable { mutableStateOf<BackupAction?>(null) }
-    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
     var pendingImportText by remember { mutableStateOf<String?>(null) }
     var pendingLocalBackupImport by remember { mutableStateOf<PendingLocalBackupImport?>(null) }
     var pendingDuplicateImport by remember { mutableStateOf<PendingDuplicateImport?>(null) }
@@ -295,6 +314,100 @@ private fun TwoFaApp() {
     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.Main) }
     var nowSeconds by remember { mutableLongStateOf(currentEpochSeconds()) }
     var lastInteractionAtMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val scope = remember(isUnlocked, session.generation) {
+        val generation = session.generation
+        CoroutineScope(session.scope.coroutineContext + CoroutineExceptionHandler { _, error ->
+            if (error !is CancellationException && session.isCurrent(generation)) uiScope.launch {
+                snackbarHostState.showLatestSnackbar("操作失败，未完成保存，请重试。")
+            }
+        })
+    }
+
+    // 锁定是会话边界：同步取消旧任务，并销毁所有包含明文或 secret 的界面状态。
+    fun lockSession(preserveUnlockAuthentication: Boolean = false) {
+        session.lock()
+        authenticationSignals.toList().forEach { it.cancel() }
+        authenticationSignals.clear()
+        isUnlocked = false
+        if (!preserveUnlockAuthentication) {
+            appUnlockRequest.cancel()
+            appUnlockSignal?.cancel()
+            appUnlockSignal = null
+            unlockResultReady = false
+            isUnlockPromptVisible = false
+        }
+        isQrAuthPromptVisible = false
+        accounts = emptyList()
+        deletedAccounts = emptyList()
+        allVaultLogins = emptyList()
+        vaultLogins = emptyList()
+        deletedVaultLogins = emptyList()
+        vaultGroups = emptyList()
+        deletedVaultGroups = emptyList()
+        vaultUrls = emptyList()
+        allVaultUrls = emptyList()
+        webDavOutboxItems = emptyList()
+        webDavConfig = null
+        editingAccount = null
+        deletingAccount = null
+        permanentlyDeletingAccount = null
+        qrAccount = null
+        linkingOtpAccount = null
+        viewingVaultLogin = null
+        editingVaultLogin = null
+        deletingVaultLogin = null
+        permanentlyDeletingVaultLogin = null
+        deletingVaultGroup = null
+        permanentlyDeletingVaultGroup = null
+        pendingDuplicateVaultLoginAdd = null
+        webDavConfigSecrets = null
+        pendingWebDavPullPreview = null
+        pendingPlaintextWebDavRestoreFolder = null
+        plaintextWebDavRestoreFolders = emptyList()
+        pendingImportText = null
+        pendingLocalBackupImport = null
+        pendingDuplicateImport = null
+        localImportConflict = null
+        backupAction = null
+        showAddDialog = false
+        showAddVaultGroupDialog = false
+        showAddVaultUrlDialog = false
+        showAddVaultLoginDialog = false
+        showScanner = false
+        otpScanTargetLoginId = null
+        showWebDavConfigDialog = false
+        showWebDavFailureDetails = false
+        showPlaintextWebDavBackupConfirm = false
+        showPlaintextWebDavRestoreFolders = false
+        isWebDavSyncRunning = false
+        isAutoWebDavSyncRunning = false
+        isLocalImportRunning = false
+    }
+
+    fun authenticateForSessionAction(
+        title: String,
+        subtitle: String,
+        description: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit,
+        onFailure: () -> Unit,
+    ) {
+        val generation = session.generation
+        val signal = activity?.authenticateForSensitiveAction(
+            title, subtitle, description,
+            onSuccess = {
+                if (session.isCurrent(generation) && isUnlocked && isForeground) onSuccess()
+            },
+            onError = { message ->
+                if (session.isCurrent(generation) && isUnlocked && isForeground) onError(message)
+            },
+            onFailure = {
+                if (session.isCurrent(generation) && isUnlocked && isForeground) onFailure()
+            },
+        )
+        if (signal != null) authenticationSignals.add(signal)
+    }
+
     val appVersion = remember(context) { context.appVersionName() }
     val vaultLoginsByOtpId = allVaultLogins
         .flatMap { login -> login.linkedOtpAccountIds.map { otpId -> otpId to login } }
@@ -344,71 +457,40 @@ private fun TwoFaApp() {
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri ->
-        val password = pendingExportPassword
-        if (uri == null || password == null) {
-            pendingExportPassword = null
-            return@rememberLauncherForActivityResult
-        }
-        scope.launch {
-            try {
-                val backup = if (password.isBlank()) {
-                    webDavSyncRepository.exportLocalPlaintextBackup(appVersion = appVersion)
-                } else {
-                    webDavSyncRepository.exportLocalEncryptedBackup(
-                        password = password,
-                        appVersion = appVersion,
-                    )
-                }
-                context.writeText(uri = uri, text = backup)
-                val message = if (password.isBlank()) {
-                    "已导出明文 JSON 备份。"
-                } else {
-                    "已导出加密 JSON 备份。"
-                }
-                snackbarHostState.showLatestSnackbar(message)
-            } catch (error: IllegalArgumentException) {
-                snackbarHostState.showLatestSnackbar(error.message ?: "导出失败。")
-            } catch (error: IOException) {
-                snackbarHostState.showLatestSnackbar("写入备份文件失败。")
-            } finally {
-                pendingExportPassword = null
-            }
-        }
-    }
+    ) { uri -> pendingExportUri = uri }
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) {
-            return@rememberLauncherForActivityResult
-        }
-        scope.launch {
+    ) { uri -> pendingImportUri = uri }
+
+    LaunchedEffect(isUnlocked, pendingExportUri) {
+        if (isUnlocked && pendingExportUri != null) backupAction = BackupAction.Export
+    }
+    LaunchedEffect(isUnlocked, pendingImportUri) {
+        val uri = pendingImportUri
+        if (!isUnlocked || uri == null) return@LaunchedEffect
+        session.run {
+            val generation = session.generation
             try {
                 val backupText = context.readText(uri)
+                coroutineContext.ensureActive()
+                if (!session.isCurrent(generation)) return@run
                 when (repository.detectBackupFormat(backupText)) {
-                    BackupImportFormat.EncryptedJson,
-                    BackupImportFormat.FullEncryptedJson -> {
+                    BackupImportFormat.EncryptedJson, BackupImportFormat.FullEncryptedJson -> {
                         pendingImportText = backupText
                         backupAction = BackupAction.ImportEncrypted
                     }
-
-                    BackupImportFormat.FullPlaintextJson,
-                    BackupImportFormat.PlaintextJson,
-                    BackupImportFormat.OtpAuthText,
-                    BackupImportFormat.TwoFasJson -> {
-                        pendingLocalBackupImport = PendingLocalBackupImport(
-                            text = backupText,
-                            password = null,
-                            preview = webDavSyncRepository.previewLocalDetectedBackup(backupText),
-                        )
+                    else -> {
+                        val preview = webDavSyncRepository.previewLocalDetectedBackup(backupText)
+                        coroutineContext.ensureActive()
+                        if (!session.isCurrent(generation)) return@run
+                        pendingLocalBackupImport = PendingLocalBackupImport(backupText, null, preview)
                     }
                 }
-            } catch (duplicate: DuplicateOtpSecretException) {
-                pendingDuplicateImport = duplicate.toPendingImport()
-            } catch (error: IllegalArgumentException) {
-                snackbarHostState.showLatestSnackbar(error.message ?: "导入失败。")
-            } catch (error: IOException) {
-                snackbarHostState.showLatestSnackbar("读取备份文件失败。")
+                pendingImportUri = null
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                pendingImportUri = null
+                snackbarHostState.showLatestSnackbar(error.message ?: "读取备份文件失败。")
             }
         }
     }
@@ -424,7 +506,8 @@ private fun TwoFaApp() {
 
                 Lifecycle.Event.ON_STOP -> {
                     isForeground = false
-                    isUnlocked = false
+                    // 系统 PIN/密码页可能触发 ON_STOP；只保留明确发起的 App 解锁请求。
+                    lockSession(preserveUnlockAuthentication = isUnlockPromptVisible)
                 }
 
                 else -> Unit
@@ -437,151 +520,249 @@ private fun TwoFaApp() {
         }
     }
 
-    LaunchedEffect(repository, isUnlocked) {
-        if (!isUnlocked) {
-            accounts = emptyList()
-            return@LaunchedEffect
-        }
-
-        repository.observeAccounts().collect { storedAccounts ->
-            accounts = storedAccounts
-        }
-    }
-
-    LaunchedEffect(repository, isUnlocked) {
-        if (isUnlocked) {
-            repository.purgeExpiredDeletedAccounts()
+    DisposableEffect(session) {
+        onDispose {
+            session.lock()
+            appUnlockRequest.cancel()
+            appUnlockSignal?.cancel()
+            authenticationSignals.toList().forEach { it.cancel() }
+            authenticationSignals.clear()
         }
     }
 
-    LaunchedEffect(vaultRepository, isUnlocked) {
-        if (isUnlocked) {
-            vaultRepository.purgeExpiredDeletedLogins()
-        }
-    }
+    LaunchedEffect(repository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                accounts = emptyList()
+                return@run
+            }
 
-    LaunchedEffect(repository, isUnlocked) {
-        if (!isUnlocked) {
-            deletedAccounts = emptyList()
-            return@LaunchedEffect
-        }
-
-        repository.observeDeletedAccounts().collect { storedAccounts ->
-            deletedAccounts = storedAccounts
-        }
-    }
-
-    LaunchedEffect(vaultRepository, isUnlocked) {
-        if (!isUnlocked) {
-            vaultGroups = emptyList()
-            return@LaunchedEffect
-        }
-
-        vaultRepository.observeGroups().collect { storedGroups ->
-            vaultGroups = storedGroups
-            if (selectedVaultGroupId != null && storedGroups.none { group -> group.id == selectedVaultGroupId }) {
-                selectedVaultGroupId = null
+            repository.observeAccounts().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedAccounts ->
+                accounts = storedAccounts
             }
         }
     }
 
-    LaunchedEffect(vaultRepository, isUnlocked) {
-        if (!isUnlocked) {
-            allVaultLogins = emptyList()
-            return@LaunchedEffect
-        }
-
-        vaultRepository.observeAllLogins().collect { storedLogins ->
-            allVaultLogins = storedLogins
-        }
-    }
-
-    LaunchedEffect(vaultRepository, isUnlocked) {
-        if (!isUnlocked) {
-            allVaultUrls = emptyList()
-            return@LaunchedEffect
-        }
-
-        vaultRepository.observeAllUrls().collect { storedUrls ->
-            allVaultUrls = storedUrls
+    LaunchedEffect(repository, isUnlocked, localReadRetry) {
+        session.run {
+            if (isUnlocked) {
+                try {
+                    repository.purgeExpiredDeletedAccounts()
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    localReadError = true
+                    showLocalReadError = true
+                }
+            }
         }
     }
 
-    LaunchedEffect(vaultRepository, isUnlocked) {
-        if (!isUnlocked) {
-            deletedVaultGroups = emptyList()
-            return@LaunchedEffect
-        }
-
-        vaultRepository.observeDeletedGroups().collect { storedGroups ->
-            deletedVaultGroups = storedGroups
-        }
-    }
-
-    LaunchedEffect(vaultRepository, isUnlocked) {
-        if (!isUnlocked) {
-            deletedVaultLogins = emptyList()
-            return@LaunchedEffect
-        }
-
-        vaultRepository.observeDeletedLogins().collect { storedLogins ->
-            deletedVaultLogins = storedLogins
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (isUnlocked) {
+                try {
+                    vaultRepository.purgeExpiredDeletedLogins()
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    localReadError = true
+                    showLocalReadError = true
+                }
+            }
         }
     }
 
-    LaunchedEffect(vaultRepository, isUnlocked, selectedVaultGroupId) {
-        val groupId = selectedVaultGroupId
-        if (!isUnlocked || groupId == null) {
-            vaultUrls = emptyList()
-            return@LaunchedEffect
-        }
+    LaunchedEffect(repository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                deletedAccounts = emptyList()
+                return@run
+            }
 
-        vaultRepository.observeUrls(groupId).collect { storedUrls ->
-            vaultUrls = storedUrls
-        }
-    }
-
-    LaunchedEffect(vaultRepository, isUnlocked, selectedVaultGroupId) {
-        val groupId = selectedVaultGroupId
-        if (!isUnlocked || groupId == null) {
-            vaultLogins = emptyList()
-            return@LaunchedEffect
-        }
-
-        vaultRepository.observeLogins(groupId).collect { storedLogins ->
-            vaultLogins = storedLogins
+            repository.observeDeletedAccounts().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedAccounts ->
+                deletedAccounts = storedAccounts
+            }
         }
     }
 
-    LaunchedEffect(webDavSyncRepository, isUnlocked) {
-        if (!isUnlocked) {
-            webDavConfig = null
-            return@LaunchedEffect
-        }
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                vaultGroups = emptyList()
+                return@run
+            }
 
-        webDavSyncRepository.observeConfig().collect { config ->
-            webDavConfig = config
+            vaultRepository.observeGroups().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedGroups ->
+                vaultGroups = storedGroups
+                if (selectedVaultGroupId != null && storedGroups.none { group -> group.id == selectedVaultGroupId }) {
+                    selectedVaultGroupId = null
+                }
+            }
         }
     }
 
-    LaunchedEffect(webDavSyncRepository, isUnlocked) {
-        if (!isUnlocked) {
-            return@LaunchedEffect
-        }
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                allVaultLogins = emptyList()
+                return@run
+            }
 
-        webDavSyncRepository.observeStatus().collect { status ->
-            webDavSyncState = status
+            vaultRepository.observeAllLogins().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedLogins ->
+                allVaultLogins = storedLogins
+            }
         }
     }
 
-    LaunchedEffect(webDavSyncRepository, isUnlocked) {
-        if (!isUnlocked) {
-            webDavOutboxItems = emptyList()
-            return@LaunchedEffect
-        }
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                allVaultUrls = emptyList()
+                return@run
+            }
 
-        webDavSyncRepository.observeOutboxItems().collect { items ->
-            webDavOutboxItems = items
+            vaultRepository.observeAllUrls().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedUrls ->
+                allVaultUrls = storedUrls
+            }
+        }
+    }
+
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                deletedVaultGroups = emptyList()
+                return@run
+            }
+
+            vaultRepository.observeDeletedGroups().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedGroups ->
+                deletedVaultGroups = storedGroups
+            }
+        }
+    }
+
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                deletedVaultLogins = emptyList()
+                return@run
+            }
+
+            vaultRepository.observeDeletedLogins().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedLogins ->
+                deletedVaultLogins = storedLogins
+            }
+        }
+    }
+
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry, selectedVaultGroupId) {
+        session.run {
+            val groupId = selectedVaultGroupId
+            if (!isUnlocked || groupId == null) {
+                vaultUrls = emptyList()
+                return@run
+            }
+
+            vaultRepository.observeUrls(groupId).catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedUrls ->
+                vaultUrls = storedUrls
+            }
+        }
+    }
+
+    LaunchedEffect(vaultRepository, isUnlocked, localReadRetry, selectedVaultGroupId) {
+        session.run {
+            val groupId = selectedVaultGroupId
+            if (!isUnlocked || groupId == null) {
+                vaultLogins = emptyList()
+                return@run
+            }
+
+            vaultRepository.observeLogins(groupId).catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { storedLogins ->
+                vaultLogins = storedLogins
+            }
+        }
+    }
+
+    LaunchedEffect(webDavSyncRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                webDavConfig = null
+                return@run
+            }
+
+            webDavSyncRepository.observeConfig().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { config ->
+                webDavConfig = config
+            }
+        }
+    }
+
+    LaunchedEffect(webDavSyncRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                return@run
+            }
+
+            webDavSyncRepository.observeStatus().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { status ->
+                webDavSyncState = status
+            }
+        }
+    }
+
+    LaunchedEffect(webDavSyncRepository, isUnlocked, localReadRetry) {
+        session.run {
+            if (!isUnlocked) {
+                webDavOutboxItems = emptyList()
+                return@run
+            }
+
+            webDavSyncRepository.observeOutboxItems().catch { error ->
+                if (error is CancellationException) throw error
+                localReadError = true
+                showLocalReadError = true
+            }.collect { items ->
+                webDavOutboxItems = items
+            }
         }
     }
 
@@ -589,37 +770,52 @@ private fun TwoFaApp() {
         isUnlocked,
         webDavConfig?.updatedAtEpochSeconds,
         webDavSyncState.pendingCount,
+        localReadError,
+        pendingWebDavPullPreview,
+        isWebDavSyncRunning,
     ) {
-        val config = webDavConfig
-        if (
-            !isUnlocked ||
-            config?.enabled != true ||
-            webDavSyncState.pendingCount <= 0 ||
-            isAutoWebDavSyncRunning
-        ) {
-            return@LaunchedEffect
-        }
-
-        delay(5_000)
-        isAutoWebDavSyncRunning = true
-        try {
-            while (isUnlocked && webDavConfig?.enabled == true) {
-                val hasMorePending = try {
-                    webDavSyncRepository.syncPendingIfPossible(appVersion = appVersion)
-                } catch (_: IllegalArgumentException) {
-                    delay(15 * 60 * 1_000L)
-                    true
-                } catch (_: IOException) {
-                    delay(15 * 60 * 1_000L)
-                    true
-                }
-                if (!hasMorePending) {
-                    break
-                }
-                delay(5_000)
+        session.run {
+            val generation = session.generation
+            val config = webDavConfig
+            if (
+                !isUnlocked ||
+                localReadError ||
+                pendingWebDavPullPreview != null ||
+                isWebDavSyncRunning ||
+                config?.enabled != true ||
+                webDavSyncState.pendingCount <= 0 ||
+                isAutoWebDavSyncRunning
+            ) {
+                return@run
             }
-        } finally {
-            isAutoWebDavSyncRunning = false
+
+            delay(5_000)
+            isAutoWebDavSyncRunning = true
+            try {
+                // 下载及冲突确认期间暂停上传，保留远端快照供用户选择。
+                while (isUnlocked && webDavConfig?.enabled == true &&
+                    pendingWebDavPullPreview == null && !isWebDavSyncRunning) {
+                    val hasMorePending = try {
+                        webDavSyncRepository.syncPendingIfPossible(appVersion = appVersion)
+                    } catch (_: IllegalArgumentException) {
+                        delay(15 * 60 * 1_000L)
+                        true
+                    } catch (_: IOException) {
+                        delay(15 * 60 * 1_000L)
+                        true
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        snackbarHostState.showLatestSnackbar("无法读取同步数据或凭据，请重试或重新配置 WebDAV。")
+                        break
+                    }
+                    if (!hasMorePending) {
+                        break
+                    }
+                    delay(5_000)
+                }
+            } finally {
+                if (session.isCurrent(generation)) isAutoWebDavSyncRunning = false
+            }
         }
     }
 
@@ -636,28 +832,48 @@ private fun TwoFaApp() {
 
         isUnlockPromptVisible = true
         unlockMessage = null
-        activity.authenticateForAppUnlock(
+        val request = appUnlockRequest.begin()
+        appUnlockSignal = activity.authenticateForAppUnlock(
             onSuccess = {
-                isUnlocked = true
-                lastInteractionAtMillis = System.currentTimeMillis()
-                isUnlockPromptVisible = false
-                unlockMessage = null
+                if (!appUnlockRequest.isCurrent(request)) return@authenticateForAppUnlock
+                appUnlockRequest.accept(request)
+                unlockResultReady = true
             },
             onError = { message ->
+                if (!appUnlockRequest.isCurrent(request)) return@authenticateForAppUnlock
+                appUnlockRequest.cancel()
                 unlockMessage = message
                 isUnlockPromptVisible = false
+                unlockResultReady = false
+                appUnlockSignal = null
             },
             onFailure = {
+                if (!appUnlockRequest.isCurrent(request)) return@authenticateForAppUnlock
                 unlockMessage = "未识别，请重试。"
             },
         )
     }
 
+    LaunchedEffect(isForeground, unlockResultReady) {
+        if (unlockResultReady && appUnlockRequest.consumeInForeground(isForeground)) {
+            session.unlock()
+            isUnlocked = true
+            lastInteractionAtMillis = System.currentTimeMillis()
+            isUnlockPromptVisible = false
+            unlockMessage = null
+            unlockResultReady = false
+            appUnlockSignal = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (true) {
             nowSeconds = currentEpochSeconds()
+            if (isUnlockPromptVisible && !appUnlockRequest.isPending) {
+                lockSession()
+            }
             if (isUnlocked && System.currentTimeMillis() - lastInteractionAtMillis >= 5 * 60 * 1_000L) {
-                isUnlocked = false
+                lockSession()
             }
             delay(1_000)
         }
@@ -698,6 +914,29 @@ private fun TwoFaApp() {
                 return@Surface
             }
 
+            if (showLocalReadError) {
+                AlertDialog(
+                    onDismissRequest = { showLocalReadError = false },
+                    title = { Text("读取本地数据失败") },
+                    text = { Text("原始数据已保留。请重试；仍失败时可从备份恢复。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showLocalReadError = false
+                            localReadError = false
+                            localReadRetry += 1
+                        }) { Text("重试") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            showLocalReadError = false
+                            selectedTab = HomeTab.Settings
+                            settingsPage = SettingsPage.Main
+                            importBackupLauncher.launch(arrayOf("*/*"))
+                        }) { Text("从备份恢复") }
+                    },
+                )
+            }
+
             if (showScanner) {
                 TotpQrScanScreen(
                     onOtpAuthUriScanned = { uri ->
@@ -709,11 +948,13 @@ private fun TwoFaApp() {
                                     repository.importAccounts(importedAccounts)
                                 } else {
                                     require(importedAccounts.size == 1) { "一个账号只能关联 1 个验证码，请扫描单个 otpauth:// 二维码。" }
-                                    val otpId = importOrFindOtpIds(repository, importedAccounts).first()
-                                    vaultRepository.linkOtp(
-                                        loginId = targetLoginId,
-                                        totpAccountId = otpId,
-                                    )
+                                    database.withTransaction {
+                                        val otpId = importOrFindOtpIds(repository, importedAccounts).first()
+                                        vaultRepository.linkOtp(
+                                            loginId = targetLoginId,
+                                            totpAccountId = otpId,
+                                        )
+                                    }
                                     otpScanTargetLoginId = null
                                     1
                                 }
@@ -865,7 +1106,7 @@ private fun TwoFaApp() {
                                     scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
                                 } else {
                                     isQrAuthPromptVisible = true
-                                    activity.authenticateForSensitiveAction(
+                                    authenticateForSessionAction(
                                         title = "显示二维码",
                                         subtitle = "验证身份后显示 ${account.issuer} 的二维码",
                                         description = "二维码包含账号 secret，请在可信环境中展示。",
@@ -930,7 +1171,7 @@ private fun TwoFaApp() {
                                         ) {
                                             scope.launch { snackbarHostState.showLatestSnackbar("没有可备份的数据。") }
                                         } else {
-                                            backupAction = BackupAction.Export
+                                            exportBackupLauncher.launch("twofa-backup-${LocalDate.now()}.json")
                                         }
                                     },
                                     onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "text/*", "*/*")) },
@@ -949,7 +1190,7 @@ private fun TwoFaApp() {
                                             } catch (error: IOException) {
                                                 snackbarHostState.showLatestSnackbar(error.message ?: "WebDAV 连接失败。")
                                             } finally {
-                                                isWebDavSyncRunning = false
+                                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                                             }
                                         }
                                     },
@@ -964,7 +1205,7 @@ private fun TwoFaApp() {
                                             } catch (error: IOException) {
                                                 snackbarHostState.showLatestSnackbar(error.message ?: "同步到 WebDAV 失败。")
                                             } finally {
-                                                isWebDavSyncRunning = false
+                                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                                             }
                                         }
                                     },
@@ -973,6 +1214,7 @@ private fun TwoFaApp() {
                                             isWebDavSyncRunning = true
                                             try {
                                                 val preview = webDavSyncRepository.preparePullPreview()
+                                                coroutineContext.ensureActive()
                                                 if (preview.conflicts.isEmpty()) {
                                                     val importedCount = webDavSyncRepository.applyPullPreview(
                                                         preview = preview,
@@ -988,7 +1230,7 @@ private fun TwoFaApp() {
                                             } catch (error: IOException) {
                                                 snackbarHostState.showLatestSnackbar(error.message ?: "从 WebDAV 同步失败。")
                                             } finally {
-                                                isWebDavSyncRunning = false
+                                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                                             }
                                         }
                                     },
@@ -1010,7 +1252,7 @@ private fun TwoFaApp() {
                                             } catch (error: IOException) {
                                                 snackbarHostState.showLatestSnackbar(error.message ?: "加载明文备份目录失败。")
                                             } finally {
-                                                isWebDavSyncRunning = false
+                                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                                             }
                                         }
                                     },
@@ -1294,7 +1536,7 @@ private fun TwoFaApp() {
                                 scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
                             } else {
                                 isQrAuthPromptVisible = true
-                                activity.authenticateForSensitiveAction(
+                                authenticateForSessionAction(
                                     title = "彻底删除账号分组",
                                     subtitle = "验证身份后彻底删除 ${group.name}",
                                     description = "该分组包含账号密码，彻底删除后不能恢复。",
@@ -1343,7 +1585,7 @@ private fun TwoFaApp() {
                                 scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
                             } else {
                                 isQrAuthPromptVisible = true
-                                activity.authenticateForSensitiveAction(
+                                authenticateForSessionAction(
                                     title = "删除账号分组",
                                     subtitle = "验证身份后将 ${group.name} 移入回收站",
                                     description = "该分组包含账号密码，移入回收站后会隐藏组内账号。",
@@ -1496,7 +1738,7 @@ private fun TwoFaApp() {
                             scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
                         } else {
                             isQrAuthPromptVisible = true
-                            activity.authenticateForSensitiveAction(
+                            authenticateForSessionAction(
                                 title = "查看 WebDAV 密码",
                                 subtitle = "验证身份后显示已保存的同步密码",
                                 description = "密码会显示在配置弹窗中，请确认周围环境可信。",
@@ -1561,7 +1803,7 @@ private fun TwoFaApp() {
                             } catch (error: IOException) {
                                 snackbarHostState.showLatestSnackbar(error.message ?: "同步到 WebDAV 失败。")
                             } finally {
-                                isWebDavSyncRunning = false
+                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                             }
                         }
                     },
@@ -1601,7 +1843,7 @@ private fun TwoFaApp() {
                             } catch (error: IOException) {
                                 snackbarHostState.showLatestSnackbar(error.message ?: "应用冲突选择失败。")
                             } finally {
-                                isWebDavSyncRunning = false
+                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                             }
                         }
                     },
@@ -1621,7 +1863,7 @@ private fun TwoFaApp() {
                             scope.launch { snackbarHostState.showLatestSnackbar("无法启动系统验证。") }
                         } else {
                             isQrAuthPromptVisible = true
-                            activity.authenticateForSensitiveAction(
+                            authenticateForSessionAction(
                                 title = "内网明文备份",
                                 subtitle = "验证身份后导出明文备份",
                                 description = "明文备份包含 OTP secret 和账号密码。",
@@ -1637,7 +1879,7 @@ private fun TwoFaApp() {
                                         } catch (error: IOException) {
                                             snackbarHostState.showLatestSnackbar(error.message ?: "内网明文备份失败。")
                                         } finally {
-                                            isWebDavSyncRunning = false
+                                            if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                                         }
                                     }
                                 },
@@ -1677,6 +1919,9 @@ private fun TwoFaApp() {
                             isWebDavSyncRunning = true
                             try {
                                 val result = webDavSyncRepository.restorePlaintextBackupFolder(folder)
+                                localReadError = false
+                                showLocalReadError = false
+                                localReadRetry += 1
                                 snackbarHostState.showLatestSnackbar(
                                     "已从 ${result.folderName} 覆盖恢复：${result.otpCount} 个验证码，${result.vaultLoginCount} 个账号。",
                                 )
@@ -1685,7 +1930,7 @@ private fun TwoFaApp() {
                             } catch (error: IOException) {
                                 snackbarHostState.showLatestSnackbar(error.message ?: "恢复明文备份失败。")
                             } finally {
-                                isWebDavSyncRunning = false
+                                if (scope.coroutineContext.isActive) isWebDavSyncRunning = false
                             }
                         }
                     },
@@ -1697,6 +1942,7 @@ private fun TwoFaApp() {
                     action = action,
                     onDismiss = {
                         backupAction = null
+                        if (action == BackupAction.Export) pendingExportUri = null
                         if (action == BackupAction.ImportEncrypted) {
                             pendingImportText = null
                         }
@@ -1704,9 +1950,24 @@ private fun TwoFaApp() {
                     onConfirm = { password ->
                         when (action) {
                             BackupAction.Export -> {
-                                pendingExportPassword = password
+                                val uri = pendingExportUri
+                                pendingExportUri = null
                                 backupAction = null
-                                exportBackupLauncher.launch("twofa-backup-${LocalDate.now()}.json")
+                                if (uri != null) scope.launch {
+                                    try {
+                                        val backup = if (password.isBlank()) {
+                                            webDavSyncRepository.exportLocalPlaintextBackup(appVersion)
+                                        } else {
+                                            webDavSyncRepository.exportLocalEncryptedBackup(password, appVersion)
+                                        }
+                                        coroutineContext.ensureActive()
+                                        context.writeText(uri, backup)
+                                        snackbarHostState.showLatestSnackbar("已导出 JSON 备份。")
+                                    } catch (error: Exception) {
+                                        if (error is CancellationException) throw error
+                                        snackbarHostState.showLatestSnackbar(error.message ?: "导出失败。")
+                                    }
+                                }
                             }
 
                             BackupAction.ImportEncrypted -> {
@@ -1743,19 +2004,27 @@ private fun TwoFaApp() {
                                 val count = webDavSyncRepository.importLocalDetectedBackup(
                                     text = pending.text, password = pending.password,
                                     localChoices = choices, localRevision = revision,
+                                    recoverUnreadableLocalData = localReadError,
                                 )
                                 pendingLocalBackupImport = null
                                 localImportConflict = null
-                                snackbarHostState.showLatestSnackbar("已完成合并导入，写入 $count 条数据。")
+                                localReadError = false
+                                showLocalReadError = false
+                                localReadRetry += 1
+                                snackbarHostState.showLatestSnackbar("已完成备份恢复，写入 $count 条数据。")
                             } catch (conflict: LocalBackupConflictException) {
                                 localImportConflict = conflict
                             } catch (duplicate: DuplicateOtpSecretException) {
                                 pendingLocalBackupImport = null
                                 pendingDuplicateImport = duplicate.toPendingImport()
                             } catch (error: Exception) {
-                                snackbarHostState.showLatestSnackbar("导入失败，未完成保存，请重试。")
+                                if (error is CancellationException) throw error
+                                snackbarHostState.showLatestSnackbar(
+                                    if (error is IllegalArgumentException) error.message ?: "备份不符合恢复要求。"
+                                    else "导入失败，未完成保存，请重试。",
+                                )
                             } finally {
-                                isLocalImportRunning = false
+                                if (scope.coroutineContext.isActive) isLocalImportRunning = false
                             }
                         }
                     }
@@ -1764,6 +2033,7 @@ private fun TwoFaApp() {
                 if (conflict == null) {
                     LocalBackupImportPreviewDialog(
                         preview = pending.preview,
+                        recoveringUnreadableData = localReadError,
                         onDismiss = { if (!isLocalImportRunning) pendingLocalBackupImport = null },
                         onConfirm = { performImport(emptyMap(), null) },
                     )
@@ -4228,8 +4498,8 @@ private fun WebDavConfigDialog(
     var externalUrl by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf(config?.externalUrl.orEmpty()) }
     var internalUrl by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf(config?.internalUrl.orEmpty()) }
     var username by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf(config?.username.orEmpty()) }
-    var password by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf("") }
-    var syncPassword by rememberSaveable(config?.updatedAtEpochSeconds) { mutableStateOf("") }
+    var password by remember(config?.updatedAtEpochSeconds) { mutableStateOf("") }
+    var syncPassword by remember(config?.updatedAtEpochSeconds) { mutableStateOf("") }
     var allowUntrustedHttps by rememberSaveable(config?.updatedAtEpochSeconds) {
         mutableStateOf(config?.allowUntrustedHttps ?: false)
     }
@@ -4619,7 +4889,7 @@ private fun BackupPasswordDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    var password by rememberSaveable(action.name) { mutableStateOf("") }
+    var password by remember(action.name) { mutableStateOf("") }
     var error by rememberSaveable(action.name) { mutableStateOf<String?>(null) }
     val title = when (action) {
         BackupAction.Export -> "导出备份"
@@ -4630,7 +4900,7 @@ private fun BackupPasswordDialog(
         BackupAction.ImportEncrypted -> "检测到加密备份，请输入创建备份时设置的密码。"
     }
     val confirmText = when (action) {
-        BackupAction.Export -> "选择保存位置"
+        BackupAction.Export -> "导出"
         BackupAction.ImportEncrypted -> "导入"
     }
 
@@ -4698,6 +4968,7 @@ private fun BackupPasswordDialog(
 @Composable
 private fun LocalBackupImportPreviewDialog(
     preview: LocalBackupImportPreview,
+    recoveringUnreadableData: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
@@ -4706,12 +4977,17 @@ private fun LocalBackupImportPreviewDialog(
         title = { Text(text = "确认导入备份") },
         text = {
             Text(
-                text = "将导入 ${preview.otpCount} 个验证码账号、${preview.vaultGroupCount} 个密码分组和 ${preview.vaultLoginCount} 个密码账号。重复内容会在下一步单独确认。",
+                text = "备份包含 ${preview.otpCount} 个验证码账号、${preview.vaultGroupCount} 个密码分组和 ${preview.vaultLoginCount} 个密码账号。" +
+                    if (recoveringUnreadableData) {
+                        "当前本地数据无法读取。确认后将先保留原始数据库记录，再用完整备份覆盖恢复；备份外的内容不会进入新数据。"
+                    } else {
+                        "重复内容会在下一步单独确认。"
+                    },
             )
         },
         confirmButton = {
             Button(onClick = onConfirm) {
-                Text(text = "确认导入")
+                Text(text = if (recoveringUnreadableData) "确认覆盖恢复" else "确认导入")
             }
         },
         dismissButton = {
@@ -4863,7 +5139,7 @@ private fun AddVaultLoginDialog(
 ) {
     var title by rememberSaveable(group.id) { mutableStateOf("") }
     var username by rememberSaveable(group.id) { mutableStateOf("") }
-    var password by rememberSaveable(group.id) { mutableStateOf("") }
+    var password by remember(group.id) { mutableStateOf("") }
     var notes by rememberSaveable(group.id) { mutableStateOf("") }
     var selectedOtpAccountIds by rememberSaveable(group.id) { mutableStateOf(emptyList<String>()) }
     var error by rememberSaveable(group.id) { mutableStateOf<String?>(null) }
@@ -5103,7 +5379,7 @@ private fun EditVaultLoginDialog(
 ) {
     var title by rememberSaveable(login.id) { mutableStateOf(login.title) }
     var username by rememberSaveable(login.id) { mutableStateOf(login.username) }
-    var password by rememberSaveable(login.id) { mutableStateOf(login.password) }
+    var password by remember(login.id) { mutableStateOf(login.password) }
     var showPassword by rememberSaveable(login.id) { mutableStateOf(false) }
     var notes by rememberSaveable(login.id) { mutableStateOf(login.notes) }
     var selectedOtpAccountIds by rememberSaveable(login.id) { mutableStateOf(login.linkedOtpAccountIds) }
@@ -5453,7 +5729,7 @@ private fun AddAccountDialog(
     var uri by rememberSaveable { mutableStateOf("") }
     var issuer by rememberSaveable { mutableStateOf("") }
     var accountName by rememberSaveable { mutableStateOf("") }
-    var secret by rememberSaveable { mutableStateOf("") }
+    var secret by remember { mutableStateOf("") }
     var secretVisible by rememberSaveable { mutableStateOf(false) }
     var type by remember { mutableStateOf(OtpType.TOTP) }
     var digits by rememberSaveable { mutableStateOf("6") }
@@ -5922,8 +6198,7 @@ private fun Activity.authenticateForAppUnlock(
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
     onFailure: () -> Unit,
-) {
-    authenticateForSensitiveAction(
+): CancellationSignal = authenticateForSensitiveAction(
         title = "解锁 2FA",
         subtitle = "验证身份后显示验证码",
         description = "使用指纹、人脸或设备锁屏密码。",
@@ -5931,7 +6206,6 @@ private fun Activity.authenticateForAppUnlock(
         onError = onError,
         onFailure = onFailure,
     )
-}
 
 @Suppress("DEPRECATION")
 private fun Activity.authenticateForSensitiveAction(
@@ -5941,7 +6215,8 @@ private fun Activity.authenticateForSensitiveAction(
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
     onFailure: () -> Unit,
-) {
+): CancellationSignal {
+    val signal = CancellationSignal()
     try {
         val builder = BiometricPrompt.Builder(this)
             .setTitle(title)
@@ -5959,26 +6234,27 @@ private fun Activity.authenticateForSensitiveAction(
         }
 
         builder.build().authenticate(
-            CancellationSignal(),
+            signal,
             mainExecutor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onSuccess()
+                    if (!signal.isCanceled) onSuccess()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     val message = errString.toString().ifBlank { "解锁未完成。" }
-                    onError(message)
+                    if (!signal.isCanceled) onError(message)
                 }
 
                 override fun onAuthenticationFailed() {
-                    onFailure()
+                    if (!signal.isCanceled) onFailure()
                 }
             },
         )
     } catch (error: RuntimeException) {
         onError(error.localizedMessage ?: "无法启动系统解锁。")
     }
+    return signal
 }
 
 @Suppress("DEPRECATION")
