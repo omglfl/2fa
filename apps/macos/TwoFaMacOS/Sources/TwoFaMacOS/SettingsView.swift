@@ -4,6 +4,10 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("webdav.automaticSyncEnabled") private var automaticSyncEnabled = false
+    @AppStorage("webdav.authorizationRequired") private var needsAuthorization = false
+    @AppStorage("webdav.credentialsMissing") private var credentialsMissing = false
+    @AppStorage("webdav.internalURL") private var internalURL = ""
+    @AppStorage("webdav.externalURL") private var externalURL = ""
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var showingBackup = false
     @State private var showingWebDAV = false
@@ -12,41 +16,71 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text("设置").font(.title2.weight(.semibold)); Spacer(); Button("关闭") { dismiss() } }.padding(16)
+            LibrarySheetHeader(title: "设置", symbol: "gearshape", subtitle: "启动、同步与安全") { dismiss() }
             Divider()
-            TabView {
-                Form {
-                    Toggle("登录时启动 2FA", isOn: Binding(get: { launchAtLogin }, set: updateLaunchAtLogin))
-                    Toggle("数据变化后自动同步 WebDAV", isOn: $automaticSyncEnabled)
-                    Text("自动同步会在数据变化后延迟 5 秒执行，并每 15 分钟重试待处理任务。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.formStyle(.grouped).tabItem { Label("通用", systemImage: "gear") }
-
-                Form {
-                    LabeledContent("本地数据", value: "SQLite + AES-GCM")
-                    LabeledContent("主密钥", value: "macOS Keychain")
-                    LabeledContent("敏感操作", value: "Touch ID / 系统密码")
-                    Text("OTP secret、密码库密码和同步加密密码不会以明文写入本地数据库。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.formStyle(.grouped).tabItem { Label("安全", systemImage: "lock.shield") }
-
-                VStack(spacing: 16) {
-                    Button("本地备份与恢复…") { showingBackup = true }
-                    Button("WebDAV 同步设置…") { showingWebDAV = true }
-                    Text("加密备份、明文导入导出、WebDAV 双地址和冲突合并统一从这里进入。")
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .tabItem { Label("备份与同步", systemImage: "arrow.triangle.2.circlepath") }
-
-                VStack(spacing: 8) {
-                    Image(systemName: "lock.shield.fill").font(.system(size: 36))
-                    Text("2FA for macOS").font(.headline)
-                    Text("版本 0.1.0（1）").foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .tabItem { Label("关于", systemImage: "info.circle") }
-            }.padding(12)
+            ScrollView {
+                VStack(spacing: 14) {
+                    LibraryPanel(title: "通用", symbol: "switch.2") {
+                        Toggle(isOn: Binding(get: { launchAtLogin }, set: updateLaunchAtLogin)) {
+                            HStack { Text("登录时启动 2FA"); Spacer() }
+                        }
+                        Divider()
+                        Toggle(isOn: Binding(get: { automaticSyncEnabled }, set: { enabled in
+                            if enabled && (credentialsMissing || needsAuthorization || (internalURL.isEmpty && externalURL.isEmpty)) {
+                                showingWebDAV = true
+                            } else {
+                                automaticSyncEnabled = enabled
+                            }
+                        })) {
+                            HStack { Text("自动同步到 WebDAV"); Spacer() }
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    LibraryPanel(title: "数据管理", symbol: "externaldrive") {
+                        Button { showingBackup = true } label: {
+                            HStack {
+                                Text("备份与恢复")
+                                Spacer()
+                                Text("本地文件").foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                            }.contentShape(Rectangle())
+                        }
+                        Divider()
+                        Button { showingWebDAV = true } label: {
+                            HStack {
+                                Text("WebDAV 同步")
+                                Spacer()
+                                if needsAuthorization {
+                                    Label("等待授权", systemImage: "key").foregroundStyle(.orange)
+                                } else {
+                                    Text(credentialsMissing || (internalURL.isEmpty && externalURL.isEmpty) ? "未配置" : "连接设置")
+                                        .foregroundStyle(.secondary)
+                                }
+                                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                            }.contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    LibraryPanel(title: "安全", symbol: "lock.shield") {
+                        HStack { Text("本地数据加密"); Spacer(); Text("AES-GCM · macOS 钥匙串").foregroundStyle(.secondary) }
+                        HStack { Text("敏感操作验证"); Spacer(); Text("触控 ID 或系统密码").foregroundStyle(.secondary) }
+                        Divider()
+                        HStack { Text("闲置自动锁定"); Spacer(); Text("5 分钟").foregroundStyle(.secondary) }
+                        HStack { Text("剪贴板自动清理"); Spacer(); Text("30 秒").foregroundStyle(.secondary) }
+                    }
+                }
+                .padding(20)
+            }
+            LibraryFooter {
+                LibraryMark(size: 24)
+                Text("2FA for macOS").fontWeight(.medium)
+                Spacer()
+                Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0")")
+                    .foregroundStyle(.secondary)
+            }
         }
-        .frame(width: 650, height: 470)
+        .frame(width: 540, height: 624)
+        .background(LibraryStyle.sheetBackground)
         .sheet(isPresented: $showingBackup) { BackupView(authenticate: authenticate) }
         .sheet(isPresented: $showingWebDAV) { WebDAVView(authenticate: authenticate) }
         .alert("设置失败", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {

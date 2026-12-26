@@ -1,3 +1,4 @@
+import { buffer } from '@kit.ArkTS';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -289,6 +290,9 @@ struct Index {
   @State private groupNameInput: string = '';
   @State private groupUrlInput: string = '';
   @State private showUrlForm: boolean = false;
+  private editingUrl: VaultGroupUrl | undefined = undefined;
+  @State private savingUrl: boolean = false;
+  @State private pendingDeleteUrlId: string = '';
   @State private urlLabelInput: string = '';
   @State private urlValueInput: string = '';
   @State private pendingDeleteGroupId: string = '';
@@ -309,6 +313,10 @@ struct Index {
   @State private backupText: string = '';
   @State private backupPassword: string = '';
   @State private backupMode: string = 'export';
+  @State private backupFileUri: string = '';
+  @State private backupRequiresPassword: boolean = false;
+  @State private isBackupBusy: boolean = false;
+  private backupRequest: number = 0;
   @State private isLocalImportConflict: boolean = false;
   @State private isLocalImportRunning: boolean = false;
   private localImportRevision: string = '';
@@ -325,6 +333,7 @@ struct Index {
   @State private webDavPassword: string = '';
   @State private webDavSyncPassword: string = '';
   @State private webDavSecretsVisible: boolean = false;
+  @State private isSavingWebDavConfig: boolean = false;
   @State private webDavEnabled: boolean = false;
   @State private webDavAllowUntrustedHttps: boolean = false;
   @State private isWebDavSyncing: boolean = false;
@@ -359,6 +368,8 @@ struct Index {
   private appDataLoading: boolean = false;
   @StorageLink('twofaForeground') @Watch('onForegroundChanged') private isForeground: boolean = true;
   private unlockPromptTimerId: number = -1;
+  private autoUnlockAttempted: boolean = false;
+  private activeAuth: userAuth.UserAuthInstance | undefined = undefined;
   private lastInteractionEpochSeconds: number = Math.floor(Date.now() / 1000);
 
   aboutToAppear(): void {
@@ -424,6 +435,8 @@ struct Index {
         this.scheduleAppUnlock();
       } else {
         this.lastInteractionEpochSeconds = this.now();
+        // 文件选择器触发退后台时，只恢复选择结果，须再次确认才能读写。
+        if (this.backupFileUri.length > 0) this.showBackupDialog = true;
       }
       this.selectedVaultGroupId = '';
       if (OtpStore.keyProtectionWarning.length > 0) {
@@ -499,9 +512,16 @@ struct Index {
     this.deletedVaultTombstones = this.currentVaultTombstones().filter((tombstone: DeletedVaultTombstonePayload): boolean => {
       return tombstone.deletedAtEpochSeconds >= cutoffs.tombstoneCutoffEpochSeconds;
     });
+    const expiredIds = new Set<string>();
     this.accounts = this.sortAccounts(this.accounts.filter((account: OtpDisplayAccount): boolean => {
-      return account.deletedAtEpochSeconds === 0 || account.deletedAtEpochSeconds >= cutoffs.trashCutoffEpochSeconds;
+      const keep = account.deletedAtEpochSeconds === 0 || account.deletedAtEpochSeconds >= cutoffs.trashCutoffEpochSeconds;
+      if (!keep) expiredIds.add(account.id);
+      return keep;
     }));
+    if (expiredIds.size > 0) {
+      this.vaultLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin =>
+        expiredIds.has(login.linkedOtpAccountId) ? this.copyLogin(login, { linkedOtpAccountId: '', updatedAtEpochSeconds: this.now() }) : login);
+    }
     this.vaultGroups = this.sortGroups(this.vaultGroups.filter((group: VaultGroup): boolean => {
       return group.deletedAtEpochSeconds === 0 || group.deletedAtEpochSeconds >= cutoffs.trashCutoffEpochSeconds;
     }));
@@ -601,7 +621,13 @@ struct Index {
       this.enqueueSync('VAULT_GROUP_UPSERT', '密码分组已变更', 'VAULT_GROUP', id);
     });
     changedUrlIds.forEach((id: string) => {
-      this.enqueueSync('VAULT_URL_UPSERT', '分组网站已变更', 'VAULT_URL', id);
+      // 单独删除网站时，地址、墓碑和待同步记录必须在同一次保存中落盘。
+      if (resolvedNextUrls.some((url: VaultGroupUrl): boolean => url.id === id)) {
+        this.enqueueSync('VAULT_URL_UPSERT', '分组网站已变更', 'VAULT_URL', id);
+      } else {
+        this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'URL', id, this.now());
+        this.enqueueSync('VAULT_URL_DELETE', '删除网站地址', 'VAULT_URL', id);
+      }
     });
     changedLoginIds.forEach((id: string) => {
       this.enqueueSync('VAULT_LOGIN_UPSERT', '密码账号已变更', 'VAULT_LOGIN', id);
@@ -652,15 +678,21 @@ struct Index {
     return this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds > 0);
   }
 
+  // 分组软删除时保留子账号和关联，普通搜索、详情及关联入口只显示活动分组中的账号。
+  private isActiveLogin(login: VaultLogin): boolean {
+    return login.deletedAtEpochSeconds === 0 && this.vaultGroups.some((group: VaultGroup): boolean =>
+      group.id === login.groupId && group.deletedAtEpochSeconds === 0);
+  }
+
   private linkedLoginsForAccount(accountId: string): VaultLogin[] {
     return this.vaultLogins.filter((login: VaultLogin): boolean => {
-      return login.deletedAtEpochSeconds === 0 && login.linkedOtpAccountId === accountId;
+      return this.isActiveLogin(login) && login.linkedOtpAccountId === accountId;
     });
   }
 
   private linkableLoginsForAccount(accountId: string): VaultLogin[] {
     return this.vaultLogins.filter((login: VaultLogin): boolean => {
-      return login.deletedAtEpochSeconds === 0 && (login.linkedOtpAccountId.length === 0 || login.linkedOtpAccountId === accountId);
+      return this.isActiveLogin(login) && (login.linkedOtpAccountId.length === 0 || login.linkedOtpAccountId === accountId);
     });
   }
 
@@ -670,7 +702,7 @@ struct Index {
         return false;
       }
       const linkedLogin = this.vaultLogins.find((login: VaultLogin): boolean => {
-        return login.deletedAtEpochSeconds === 0 && login.linkedOtpAccountId === account.id;
+        return login.linkedOtpAccountId === account.id;
       });
       return linkedLogin === undefined || linkedLogin.id === loginId;
     });
@@ -708,6 +740,11 @@ struct Index {
     return this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.groupId === groupId);
   }
 
+  // 删除需验证组内的全部密码，包括单独进入回收站及被搜索条件过滤掉的账号。
+  private totalLoginCount(groupId: string): number {
+    return this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === groupId).length;
+  }
+
   private activeLogins(groupId: string): VaultLogin[] {
     return this.vaultLogins.filter((login: VaultLogin): boolean => {
       return login.deletedAtEpochSeconds === 0 && login.groupId === groupId;
@@ -721,7 +758,8 @@ struct Index {
   }
 
   private linkedOtpAccount(login: VaultLogin): OtpDisplayAccount | undefined {
-    return this.accounts.find((item: OtpDisplayAccount): boolean => item.id === login.linkedOtpAccountId);
+    return this.accounts.find((item: OtpDisplayAccount): boolean =>
+      item.id === login.linkedOtpAccountId && item.deletedAtEpochSeconds === 0);
   }
 
   private groupForLogin(login: VaultLogin): VaultGroup | undefined {
@@ -812,6 +850,11 @@ struct Index {
 
   private async submitForm(overwriteDuplicate: boolean = false): Promise<void> {
     try {
+      if (this.editingAccountId.length > 0 && !this.accounts.some((item: OtpDisplayAccount): boolean =>
+        item.id === this.editingAccountId && item.deletedAtEpochSeconds === 0)) {
+        this.toast('验证码已删除，请重新选择。');
+        return;
+      }
       const builtAccount = this.buildFormAccount();
       const now = this.now();
       const duplicate = this.accounts.find((account: OtpDisplayAccount): boolean => {
@@ -819,6 +862,16 @@ struct Index {
           account.id !== this.editingAccountId &&
           account.deletedAtEpochSeconds === 0;
       });
+      // 编辑不能把两个账号改成相同密钥。新增时的覆盖确认只适用于弹窗中原来的目标。
+      if (duplicate !== undefined && this.editingAccountId.length > 0) {
+        this.toast('其他账号已使用此密钥，请检查后重试。');
+        return;
+      }
+      if (overwriteDuplicate && (duplicate === undefined || duplicate.id !== this.pendingDuplicateId)) {
+        this.pendingDuplicateId = '';
+        this.toast('重复账号已变化，请重新确认。');
+        return;
+      }
       if (duplicate !== undefined && !overwriteDuplicate) {
         this.pendingDuplicateId = duplicate.id;
         return;
@@ -974,12 +1027,16 @@ struct Index {
         throw new Error('一个账号只能关联 1 个验证码，请扫描单个 otpauth:// 二维码。');
       }
       const parsed = imported[0];
-      if (!this.vaultLogins.some((login: VaultLogin): boolean => login.id === targetLogin.id && login.deletedAtEpochSeconds === 0)) {
+      if (!this.vaultLogins.some((login: VaultLogin): boolean => login.id === targetLogin.id && this.isActiveLogin(login))) {
         throw new Error('目标账号不存在，请重新选择账号。');
       }
       const existing = this.accounts.find((account: OtpDisplayAccount): boolean =>
         account.deletedAtEpochSeconds === 0 && account.secretBase32 === parsed.secretBase32);
       const account = existing === undefined ? parsed : existing;
+      if (this.vaultLogins.some((login: VaultLogin): boolean =>
+        login.id !== targetLogin.id && login.linkedOtpAccountId === account.id)) {
+        throw new Error('此验证码已关联其他账号，请先解除原关联或检查回收站。');
+      }
       if (existing === undefined) {
         // 创建 OTP 与调整关联作为同一个完整快照保存，不能分两次写入。
         this.accounts = this.accounts.concat([account]);
@@ -989,9 +1046,6 @@ struct Index {
       await this.saveVault(this.vaultGroups, this.vaultLogins.map((login: VaultLogin): VaultLogin => {
         if (login.id === targetLogin.id) {
           return this.copyLogin(login, { linkedOtpAccountId: account.id, updatedAtEpochSeconds: now });
-        }
-        if (login.linkedOtpAccountId === account.id) {
-          return this.copyLogin(login, { linkedOtpAccountId: '', updatedAtEpochSeconds: now });
         }
         return login;
       }), undefined, '已扫码创建并关联 2FA。');
@@ -1055,6 +1109,11 @@ struct Index {
   }
 
   private async permanentlyDelete(account: OtpDisplayAccount): Promise<void> {
+    if (!this.accounts.some((item: OtpDisplayAccount): boolean => item.id === account.id &&
+      item.deletedAtEpochSeconds > 0 && item.deletedAtEpochSeconds === account.deletedAtEpochSeconds)) {
+      this.toast('回收站内容已变化，请重新选择。');
+      return;
+    }
     const session = this.unlockedDataGeneration;
     const deletedAt = this.now();
     this.deletedOtpTombstones = this.upsertOtpTombstone(this.deletedOtpTombstones, account, deletedAt);
@@ -1081,6 +1140,8 @@ struct Index {
     if (!this.isForeground || this.isUnlocked || this.isAuthPromptVisible || this.appDataLoading) {
       return;
     }
+    // 用户取消后停留在锁屏页，直到手动重试或重新进入前台。
+    this.autoUnlockAttempted = true;
     this.requestSystemAuth('解锁 2FA', '需要完成系统身份验证后才能使用。', () => {
       this.authMessage = '';
       if (this.appDataLoaded) {
@@ -1095,6 +1156,19 @@ struct Index {
   private clearUnlockedData(): void {
     // 使锁定前的异步请求失效，重新解锁也不能接收旧会话的恢复结果。
     this.unlockedDataGeneration += 1;
+    this.autoUnlockAttempted = false;
+    if (this.unlockPromptTimerId >= 0) {
+      clearTimeout(this.unlockPromptTimerId);
+      this.unlockPromptTimerId = -1;
+    }
+    // 认证服务可能不回调，先释放页面的等待状态。过期结果也不能关闭下一次认证。
+    const auth = this.activeAuth;
+    this.activeAuth = undefined;
+    this.isAuthPromptVisible = false;
+    if (auth !== undefined) {
+      try { auth.cancel(); } catch (_) {}
+    }
+    if (!this.localReadError) this.authMessage = '';
     this.lastSavedAppData = undefined;
     this.showLocalRecoveryDialog = false;
     this.localRecoveryPreview = '';
@@ -1121,8 +1195,13 @@ struct Index {
     this.showAddMenu = false;
     this.showSyncDetails = false;
     this.showBackupDialog = false;
+    this.backupFileUri = '';
+    this.backupRequiresPassword = false;
+    this.isBackupBusy = false;
     this.showTrashDialog = false;
+    this.showTrashPage = false;
     this.showWebDavDialog = false;
+    this.isSavingWebDavConfig = false;
     this.showWebDavRestoreDialog = false;
     this.showPlaintextWebDavBackupConfirm = false;
     this.showConflictDialog = false;
@@ -1139,6 +1218,9 @@ struct Index {
     this.editingGroupId = '';
     this.groupNameInput = '';
     this.groupUrlInput = '';
+    this.editingUrl = undefined;
+    this.savingUrl = false;
+    this.pendingDeleteUrlId = '';
     this.urlLabelInput = '';
     this.urlValueInput = '';
     this.editingLoginId = '';
@@ -1187,16 +1269,18 @@ struct Index {
   }
 
   private scheduleAppUnlock(): void {
-    if (this.isUnlocked || this.isAuthPromptVisible || this.showLocalRecoveryDialog || this.isLocalRecoveryRunning || this.unlockPromptTimerId >= 0) {
+    if (!this.isForeground || this.autoUnlockAttempted || this.isUnlocked || this.isAuthPromptVisible ||
+      this.showLocalRecoveryDialog || this.isLocalRecoveryRunning || this.unlockPromptTimerId >= 0) {
       return;
     }
     this.unlockPromptTimerId = setTimeout(() => {
       this.unlockPromptTimerId = -1;
-      this.requestAppUnlock();
+      if (!this.autoUnlockAttempted && !this.localReadError) this.requestAppUnlock();
     }, 500);
   }
 
   private requestSystemAuth(title: string, failedMessage: string, onSuccess: () => void): void {
+    if (this.isAuthPromptVisible || !this.isForeground) return;
     const plans = this.systemAuthPlans();
     this.startSystemAuthPlan(title, failedMessage, onSuccess, plans, 0, '');
   }
@@ -1244,12 +1328,13 @@ struct Index {
     const authInstance = userAuth.getUserAuthInstance(authParam, widgetParam);
     const callback: userAuth.IAuthCallback = {
       onResult: (result: userAuth.UserAuthResult): void => {
-        this.isAuthPromptVisible = false;
         try {
           authInstance.off('result', callback);
         } catch (_) {
         }
-        if (generation !== this.unlockedDataGeneration || !this.isForeground) return;
+        if (generation !== this.unlockedDataGeneration || !this.isForeground || this.activeAuth !== authInstance) return;
+        this.activeAuth = undefined;
+        this.isAuthPromptVisible = false;
         if (result.result === userAuth.UserAuthResultCode.SUCCESS) {
           onSuccess();
           return;
@@ -1263,11 +1348,13 @@ struct Index {
       },
     };
     authInstance.on('result', callback);
+    this.activeAuth = authInstance;
     this.isAuthPromptVisible = true;
     this.authMessage = '请完成系统身份验证。';
     try {
       authInstance.start();
     } catch (error) {
+      this.activeAuth = undefined;
       this.isAuthPromptVisible = false;
       try {
         authInstance.off('result', callback);
@@ -1416,14 +1503,16 @@ struct Index {
     this.groupUrlInput = '';
   }
 
-  private openUrlForm(group: VaultGroup): void {
+  private openUrlForm(group: VaultGroup, original?: VaultGroupUrl): void {
     this.selectedVaultGroupId = group.id;
-    this.urlLabelInput = group.name;
-    this.urlValueInput = '';
+    this.editingUrl = original;
+    this.urlLabelInput = original === undefined ? group.name : original.label;
+    this.urlValueInput = original === undefined ? '' : original.url;
     this.showUrlForm = true;
   }
 
   private async submitGroupUrl(): Promise<void> {
+    if (this.savingUrl || !this.showUrlForm) return;
     const group = this.vaultGroups.find((item: VaultGroup): boolean => item.id === this.selectedVaultGroupId);
     const urlValue = this.urlValueInput.trim();
     if (group === undefined || group.deletedAtEpochSeconds > 0) {
@@ -1434,21 +1523,54 @@ struct Index {
       this.toast('网站地址不能为空。');
       return;
     }
-    const now = this.now();
+    const original = this.editingUrl;
     const label = this.urlLabelInput.trim().length === 0 ? group.name : this.urlLabelInput.trim();
-    const saved = await this.saveVault(this.vaultGroups, this.vaultLogins, this.vaultUrls.concat([{
-      id: this.newId('url'),
-      groupId: group.id,
-      label,
-      url: urlValue,
-      sortIndex: now,
-    }]));
-    if (!saved) {
-      return;
+    let nextUrls: VaultGroupUrl[];
+    if (original !== undefined) {
+      const current = this.vaultUrls.find((item: VaultGroupUrl): boolean => item.id === original.id);
+      if (current === undefined || current.groupId !== group.id || !this.groupUrlContentEquals(current, original)) {
+        this.toast('网站已变更或删除，请重新打开。');
+        return;
+      }
+      nextUrls = this.vaultUrls.map((item: VaultGroupUrl): VaultGroupUrl => {
+        return item.id === original.id ? this.copyGroupUrl(item, { label, url: urlValue }) : item;
+      });
+    } else {
+      const urls = this.visibleUrls(group.id);
+      nextUrls = this.vaultUrls.concat([{
+        id: this.newId('url'),
+        groupId: group.id,
+        label,
+        url: urlValue,
+        sortIndex: urls.length === 0 ? 0 : urls[urls.length - 1].sortIndex + 1,
+      }]);
     }
+    const session = this.unlockedDataGeneration;
+    this.savingUrl = true;
+    const saved = await this.saveVault(this.vaultGroups, this.vaultLogins, nextUrls,
+      original === undefined ? '已添加网站地址。' : '已更新网站地址。');
+    if (session !== this.unlockedDataGeneration) return;
+    this.savingUrl = false;
+    if (!saved || !this.showUrlForm || this.editingUrl !== original) return;
     this.showUrlForm = false;
+    this.editingUrl = undefined;
     this.urlLabelInput = '';
     this.urlValueInput = '';
+  }
+
+  private async confirmDeleteUrl(original: VaultGroupUrl): Promise<void> {
+    if (this.pendingDeleteUrlId !== original.id) return;
+    this.pendingDeleteUrlId = '';
+    const current = this.vaultUrls.find((item: VaultGroupUrl): boolean => item.id === original.id);
+    const active = this.vaultGroups.some((group: VaultGroup): boolean => {
+      return group.id === original.groupId && group.deletedAtEpochSeconds === 0;
+    });
+    if (!active || current === undefined || !this.groupUrlContentEquals(current, original)) {
+      this.toast('网站已变更或删除，请重新打开。');
+      return;
+    }
+    await this.saveVault(this.vaultGroups, this.vaultLogins,
+      this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.id !== original.id), '已删除网站地址。');
   }
 
   private requestDeleteGroup(group: VaultGroup): void {
@@ -1479,22 +1601,21 @@ struct Index {
   private restoreGroup(group: VaultGroup): void {
     const now = this.now();
     this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'GROUP', group.id);
-    const nextLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
-      if (login.groupId !== group.id || login.deletedAtEpochSeconds !== group.deletedAtEpochSeconds) {
-        return login;
-      }
-      this.deletedVaultTombstones = this.removeVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id);
-      return this.copyLogin(login, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
-    });
+    // 分组只控制子项可见性，不能用同一秒的删除时间推断登录项也要恢复。
     this.saveVault(this.vaultGroups.map((item: VaultGroup): VaultGroup => {
       if (item.id !== group.id) {
         return item;
       }
       return this.copyGroup(item, { deletedAtEpochSeconds: 0, updatedAtEpochSeconds: now });
-    }), nextLogins);
+    }), this.vaultLogins);
   }
 
   private async permanentlyDeleteGroup(group: VaultGroup): Promise<void> {
+    if (!this.vaultGroups.some((item: VaultGroup): boolean => item.id === group.id &&
+      item.deletedAtEpochSeconds > 0 && item.deletedAtEpochSeconds === group.deletedAtEpochSeconds)) {
+      this.toast('回收站内容已变化，请重新选择。');
+      return;
+    }
     const session = this.unlockedDataGeneration;
     const deletedAt = this.now();
     this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'GROUP', group.id, deletedAt);
@@ -1560,6 +1681,11 @@ struct Index {
       this.toast('密码不能为空。');
       return;
     }
+    if (!this.vaultGroups.some((group: VaultGroup): boolean =>
+      group.id === this.selectedVaultGroupId && group.deletedAtEpochSeconds === 0)) {
+      this.toast('分组已删除，请重新选择。');
+      return;
+    }
     const duplicate = this.vaultLogins.find((login: VaultLogin): boolean =>
       login.groupId === this.selectedVaultGroupId && login.deletedAtEpochSeconds === 0 &&
       login.title.trim().toLowerCase() === title.toLowerCase() &&
@@ -1571,6 +1697,23 @@ struct Index {
       }
       // 覆盖保留原 id 和创建时间，OTP 关联与当前表单一起更新。
       this.editingLoginId = duplicate.id;
+    }
+    const current = this.vaultLogins.find((item: VaultLogin): boolean => item.id === this.editingLoginId);
+    if (this.editingLoginId.length > 0 && (current === undefined || current.groupId !== this.selectedVaultGroupId ||
+      current.deletedAtEpochSeconds !== 0)) {
+      this.toast('账号已变更或删除，请重新选择。');
+      return;
+    }
+    // 仅保留当前账号已有的软删除关联，过期表单不能重新建立已失效的关联。
+    if (this.loginOtpId.length > 0 && (current === undefined || current.linkedOtpAccountId !== this.loginOtpId) &&
+      !this.accounts.some((item: OtpDisplayAccount): boolean => item.id === this.loginOtpId && item.deletedAtEpochSeconds === 0)) {
+      this.toast('验证码已删除，请重新选择。');
+      return;
+    }
+    if (this.loginOtpId.length > 0 && this.vaultLogins.some((item: VaultLogin): boolean =>
+      item.id !== this.editingLoginId && item.linkedOtpAccountId === this.loginOtpId)) {
+      this.toast('此验证码已关联其他账号，请先解除原关联或检查回收站。');
+      return;
     }
     this.pendingDuplicateLoginId = '';
     const now = this.now();
@@ -1632,6 +1775,11 @@ struct Index {
   }
 
   private async linkOtpToLogin(account: OtpDisplayAccount, login: VaultLogin): Promise<void> {
+    if (!this.vaultLogins.some((item: VaultLogin): boolean => item.id === login.id && this.isActiveLogin(item)) ||
+      !this.availableOtpAccountsForLogin(login.id).some((item: OtpDisplayAccount): boolean => item.id === account.id)) {
+      this.toast('账号或验证码已变化，请检查原关联和回收站。');
+      return;
+    }
     const now = this.now();
     const saved = await this.saveVault(this.vaultGroups, this.vaultLogins.map((item: VaultLogin): VaultLogin => {
       if (item.id !== login.id) {
@@ -1688,6 +1836,11 @@ struct Index {
   }
 
   private async permanentlyDeleteLogin(login: VaultLogin): Promise<void> {
+    if (!this.vaultLogins.some((item: VaultLogin): boolean => item.id === login.id &&
+      item.deletedAtEpochSeconds > 0 && item.deletedAtEpochSeconds === login.deletedAtEpochSeconds)) {
+      this.toast('回收站内容已变化，请重新选择。');
+      return;
+    }
     const session = this.unlockedDataGeneration;
     const deletedAt = this.now();
     this.deletedVaultTombstones = this.upsertVaultTombstone(this.deletedVaultTombstones, 'LOGIN', login.id, deletedAt);
@@ -1699,28 +1852,30 @@ struct Index {
   }
 
   private copySensitiveText(text: string, label: string): void {
-    const systemPasteboard = pasteboard.getSystemPasteboard();
-    const data = pasteboard.createPlainTextData(text);
-    systemPasteboard.setData(data).then(() => {
+    if (!this.isUnlocked || !this.isForeground) return;
+    try {
+      const board = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      const property = data.getProperty();
+      property.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+      data.setProperty(property);
+      // 用系统变更次数判断归属，不保留密码，也不因其他应用复制相同文本而清空剪贴板。
+      const before = board.getChangeCount();
+      board.setDataSync(data);
       const generation = ++this.clipboardWriteGeneration;
-      this.toast(`已复制${label}`);
+      this.toast('已复制' + label);
+      const version = board.getChangeCount();
+      if (version !== before + 1) return;
       setTimeout(() => {
-        if (this.clipboardWriteGeneration === generation) {
-          // 其他应用可能已替换剪贴板；仅清理仍属于本次复制的单条纯文本。
-          systemPasteboard.getData().then((current: pasteboard.PasteData) => {
-            if (this.clipboardWriteGeneration === generation && current.getRecordCount() === 1 &&
-              current.getPrimaryMimeType() === pasteboard.MIMETYPE_TEXT_PLAIN && current.getPrimaryText() === text) {
-              return systemPasteboard.clearData();
-            }
-            return Promise.resolve();
-          }).catch(() => {
-            // 无读取权限或读取失败时不清理，避免误删未知内容。
-          });
-        }
+        try {
+          if (this.clipboardWriteGeneration === generation && board.getChangeCount() === version) {
+            board.clearDataSync();
+          }
+        } catch (_) {}
       }, 30 * 1000);
-    }).catch(() => {
+    } catch (_) {
       this.toast('复制失败。');
-    });
+    }
   }
 
   private copyCode(account: OtpDisplayAccount): void {
@@ -1772,53 +1927,99 @@ struct Index {
   }
 
   private openBackupDialog(mode: string): void {
+    this.dismissBackupDialog();
     this.backupMode = mode;
-    this.backupPassword = '';
-    this.backupText = mode === 'export' ? this.createExportJson() : '';
     this.showBackupDialog = true;
+    if (mode === 'import') this.processBackupFile();
   }
 
-  private exportBackupToFile(): void {
-    const generation = this.unlockedDataGeneration;
-    if (!this.hasActiveBackupData()) {
+  private dismissBackupDialog(): void {
+    this.backupRequest++;
+    this.showBackupDialog = false;
+    this.backupFileUri = '';
+    this.backupRequiresPassword = false;
+    this.isBackupBusy = false;
+    this.backupPassword = '';
+    this.backupText = '';
+  }
+
+  private async processBackupFile(): Promise<void> {
+    if (!this.showBackupDialog || this.isBackupBusy || !this.isUnlocked || !this.isForeground) return;
+    const exporting = this.backupMode === 'export';
+    const encrypted = this.backupPassword.length > 0 || this.backupRequiresPassword;
+    if (exporting && !this.hasActiveBackupData()) {
       this.toast('没有可备份的数据。');
       return;
     }
-    const plainText = this.backupText.trim().length > 0 ? this.backupText : this.createExportJson();
-    if (this.backupPassword.trim().length === 0) {
-      this.backupText = plainText;
-      this.toast('将进行明文导出。');
-      this.saveBackupTextToFile(this.backupText);
+    if (exporting && encrypted && this.backupPassword.trim().length === 0) {
+      this.toast('请填写有效的备份密码，不能只输入空格。');
       return;
     }
-    WebDavSyncCrypto.encrypt(plainText, this.backupPassword).then((encryptedText: string) => {
-      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
-      this.backupText = encryptedText;
-      this.saveBackupTextToFile(encryptedText);
-    }).catch((error: Error) => {
-      this.toast(error.message);
-    });
-  }
-
-  private saveBackupTextToFile(text: string): void {
-    const saveOptions = new picker.DocumentSaveOptions();
-    saveOptions.newFileNames = [this.createBackupFileName()];
-    const documentPicker = new picker.DocumentViewPicker(getContext(this));
-    documentPicker.save(saveOptions).then((uris: string[]) => {
-      if (uris.length === 0) {
+    if (exporting && encrypted && buffer.byteLength(this.backupPassword) < 8) {
+      this.toast('备份密码至少需要 8 个 UTF-8 字节。');
+      return;
+    }
+    const generation = this.unlockedDataGeneration;
+    const request = ++this.backupRequest;
+    this.isBackupBusy = true;
+    try {
+      if (this.backupFileUri.length === 0) {
+        const documentPicker = new picker.DocumentViewPicker(getContext(this));
+        let uris: string[];
+        if (exporting) {
+          const options = new picker.DocumentSaveOptions();
+          options.newFileNames = [this.createBackupFileName()];
+          uris = await documentPicker.save(options);
+        } else {
+          const options = new picker.DocumentSelectOptions();
+          options.maxSelectNumber = 1;
+          options.fileSuffixFilters = ['备份文件|.json,.txt'];
+          uris = await documentPicker.select(options);
+        }
+        if (request !== this.backupRequest || uris.length === 0) return;
+        if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) {
+          // 只接受本次选择器切入后台时返回的 URI。原先选择加密的导出不可降级为明文。
+          if (generation + 1 === this.unlockedDataGeneration && !this.isUnlocked) {
+            this.backupFileUri = uris[0];
+            this.backupRequiresPassword = exporting && encrypted;
+          }
+          return;
+        }
+        this.backupFileUri = uris[0];
+      }
+      if (!exporting) {
+        const text = await fileIo.readText(this.backupFileUri);
+        if (request !== this.backupRequest || generation !== this.unlockedDataGeneration ||
+          !this.isUnlocked || !this.isForeground || !this.showBackupDialog) return;
+        if (this.isEncryptedWebDavBackup(text.trim())) {
+          this.backupText = text;
+        } else {
+          this.prepareLocalImportPreview(text);
+        }
         return;
       }
-      const file = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      // 用户选定文件后再生成当前快照。取消选择或重试时不缓存明文，也不对上次的密文再次加密。
+      let text = this.createExportJson();
+      if (encrypted) text = await WebDavSyncCrypto.encrypt(text, this.backupPassword);
+      if (request !== this.backupRequest || generation !== this.unlockedDataGeneration ||
+        !this.isUnlocked || !this.isForeground || !this.showBackupDialog) return;
+      const file = fileIo.openSync(this.backupFileUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
       try {
-        fileIo.writeSync(file.fd, text);
+        if (fileIo.writeSync(file.fd, text) !== buffer.byteLength(text)) throw new Error('文件未完整写入。');
+        fileIo.fsyncSync(file.fd);
       } finally {
         fileIo.closeSync(file);
       }
-      this.showBackupDialog = false;
-      this.toast(this.backupPassword.trim().length === 0 ? '备份文件已保存。' : '加密备份文件已保存。');
-    }).catch((error: Error) => {
-      this.toast(`保存备份失败：${error.message}`);
-    });
+      this.dismissBackupDialog();
+      this.toast(encrypted ? '加密备份文件已保存。' : '明文备份文件已保存。');
+    } catch (error) {
+      if (request !== this.backupRequest || generation !== this.unlockedDataGeneration ||
+        !this.isUnlocked || !this.isForeground) return;
+      this.backupFileUri = '';
+      this.toast((exporting ? '保存备份失败：' : '读取备份失败：') + (error as Error).message);
+    } finally {
+      if (request === this.backupRequest) this.isBackupBusy = false;
+    }
   }
 
   private beginLocalRecovery(): void {
@@ -1869,7 +2070,8 @@ struct Index {
       if (generation !== this.unlockedDataGeneration || !this.isForeground || !this.showLocalRecoveryDialog) return;
       const root = JSON.parse(plain) as Record<string, Object>;
       const format = `${root['format'] ?? ''}`;
-      const rawPayload = format === 'com.liaofl.2fa.harmony.plaintext' || format === 'com.liaofl.2fa.webdav-sync.plaintext' ?
+      const rawPayload = format === 'com.liaofl.2fa.harmony.plaintext' || format === 'com.liaofl.2fa.webdav-sync.plaintext' ||
+        format === 'com.liaofl.2fa.backup.plaintext' ?
         root['payload'] as Record<string, Object> : root;
       // OTP-only 文本/JSON 不能用于覆盖密码库；必须有完整密码库结构。
       if (rawPayload === undefined || (rawPayload['vault'] === undefined &&
@@ -1918,29 +2120,6 @@ struct Index {
     }
   }
 
-  private importBackupFromFile(): void {
-    const generation = this.unlockedDataGeneration;
-    const selectOptions = new picker.DocumentSelectOptions();
-    selectOptions.maxSelectNumber = 1;
-    selectOptions.fileSuffixFilters = ['备份文件|.json,.txt'];
-    const documentPicker = new picker.DocumentViewPicker(getContext(this));
-    documentPicker.select(selectOptions).then((uris: string[]) => {
-      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
-      if (uris.length === 0) {
-        return;
-      }
-      fileIo.readText(uris[0]).then((text: string) => {
-        if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
-        this.backupText = text;
-        this.importBackupText();
-      }).catch((error: Error) => {
-        this.toast(`读取备份失败：${error.message}`);
-      });
-    }).catch((error: Error) => {
-      this.toast(`选择备份失败：${error.message}`);
-    });
-  }
-
   private createBackupFileName(): string {
     const date = new Date();
     const year = date.getFullYear();
@@ -1952,33 +2131,37 @@ struct Index {
     return `2fa-backup-${year}${month}${day}-${hour}${minute}${second}.json`;
   }
 
-  private importBackupText(): void {
+  private async importBackupText(): Promise<void> {
+    if (!this.showBackupDialog || this.isBackupBusy || !this.isUnlocked || !this.isForeground) return;
     const generation = this.unlockedDataGeneration;
+    const request = ++this.backupRequest;
+    this.isBackupBusy = true;
     try {
-      const trimmed = this.backupText.trim();
-      if (this.isEncryptedWebDavBackup(trimmed)) {
-        if (this.backupPassword.trim().length < 8) {
-          this.toast('加密备份需要输入至少 8 位备份密码。');
-          return;
-        }
-        WebDavSyncCrypto.decrypt(trimmed, this.backupPassword).then((plainText: string) => {
-          if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
-          this.prepareLocalImportPreview(plainText);
-        }).catch((error: Error) => {
-          this.toast(error.message);
-        });
-        return;
-      }
-      this.prepareLocalImportPreview(this.backupText);
+      const plainText = await WebDavSyncCrypto.decrypt(this.backupText.trim(), this.backupPassword);
+      if (request !== this.backupRequest || generation !== this.unlockedDataGeneration ||
+        !this.isUnlocked || !this.isForeground || !this.showBackupDialog) return;
+      this.prepareLocalImportPreview(plainText);
     } catch (error) {
-      this.toast((error as Error).message);
+      if (request === this.backupRequest && generation === this.unlockedDataGeneration &&
+        this.isUnlocked && this.isForeground && this.showBackupDialog) this.toast((error as Error).message);
+    } finally {
+      if (request === this.backupRequest) this.isBackupBusy = false;
     }
   }
 
   private prepareLocalImportPreview(text: string): void {
-    const trimmed = text.trim();
+    let trimmed = text.trim();
     const root = trimmed.startsWith('{') ? JSON.parse(trimmed) as Record<string, Object> : undefined;
-    const format = root === undefined ? '' : `${root['format'] ?? ''}`;
+    let format = root === undefined ? '' : `${root['format'] ?? ''}`;
+    // 旧版 macOS 把 vault 放在普通明文容器里。预览与确认复用同一份完整快照。
+    if (root !== undefined && format === 'com.liaofl.2fa.backup.plaintext') {
+      const payload = root['payload'] as Record<string, Object>;
+      if (payload !== undefined && payload['vault'] !== undefined) {
+        format = 'com.liaofl.2fa.webdav-sync.plaintext';
+        root['format'] = format;
+        trimmed = JSON.stringify(root);
+      }
+    }
     if (format === 'com.liaofl.2fa.harmony.plaintext' || format === 'com.liaofl.2fa.webdav-sync.plaintext' ||
       (root !== undefined && root['vault'] !== undefined)) {
       const payload = this.parseHarmonyBackupPayload(trimmed);
@@ -1993,7 +2176,7 @@ struct Index {
     this.isLocalImportConflict = false;
     this.localImportRevision = '';
     this.pendingLocalImportText = trimmed;
-    this.showBackupDialog = false;
+    this.dismissBackupDialog();
   }
 
   private async confirmLocalImport(): Promise<void> {
@@ -2044,15 +2227,27 @@ struct Index {
       const delta = this.parseWebDavPayload(result['snapshot'] as Record<string, Object>);
       const count = delta.accounts.length + delta.vaultGroups.length + delta.vaultUrls.length + delta.vaultLogins.length;
       if (count > 0) {
+        // 即使规划器遗漏回收站中的原账号，落盘前也必须检查是否明确确认了转移。
+        const incomingLinks = new Map<string, string>();
+        for (const login of delta.vaultLogins) {
+          if (login.linkedOtpAccountId.length > 0) incomingLinks.set(login.linkedOtpAccountId, login.id);
+        }
+        const remainingLogins = this.vaultLogins.filter((login: VaultLogin): boolean =>
+          !delta.vaultLogins.some((incoming: VaultLogin): boolean => incoming.id === login.id));
+        const retainedLogins = remainingLogins.map((login: VaultLogin): VaultLogin => {
+          const target = incomingLinks.get(login.linkedOtpAccountId);
+          if (target === undefined) return login;
+          if (!choices.some((item: SyncConflictItem): boolean => item.key === 'LINK:' + target && item.choice === 'REMOTE')) {
+            throw new Error('验证码已关联其他账号，请检查原关联和回收站。');
+          }
+          return this.copyLogin(login, { linkedOtpAccountId: '', updatedAtEpochSeconds: this.now() });
+        });
         // 构造独立候选快照，保存成功前不修改页面数据；一次写入包含账号、关联和同步队列。
         const data: HarmonyAppData = {
           otpAccounts: this.accounts.filter((a: OtpDisplayAccount): boolean => !delta.accounts.some((v: OtpDisplayAccount): boolean => v.id === a.id)).concat(delta.accounts),
           vaultGroups: this.vaultGroups.filter((g: VaultGroup): boolean => !delta.vaultGroups.some((v: VaultGroup): boolean => v.id === g.id)).concat(delta.vaultGroups),
           vaultUrls: this.vaultUrls.filter((u: VaultGroupUrl): boolean => !delta.vaultUrls.some((v: VaultGroupUrl): boolean => v.id === u.id)).concat(delta.vaultUrls),
-          vaultLogins: this.vaultLogins.filter((l: VaultLogin): boolean => !delta.vaultLogins.some((v: VaultLogin): boolean => v.id === l.id))
-            .map((l: VaultLogin): VaultLogin => delta.vaultLogins.some((v: VaultLogin): boolean =>
-              v.linkedOtpAccountId.length > 0 && v.linkedOtpAccountId === l.linkedOtpAccountId) ?
-              this.copyLogin(l, { linkedOtpAccountId: '', updatedAtEpochSeconds: this.now() }) : l).concat(delta.vaultLogins),
+          vaultLogins: retainedLogins.concat(delta.vaultLogins),
           deletedOtpTombstones: this.deletedOtpTombstones.filter((t: DeletedOtpTombstonePayload): boolean =>
             !delta.accounts.some((v: OtpDisplayAccount): boolean => v.id === t.accountId || this.accountSecretHash(v) === t.secretHash)),
           deletedVaultTombstones: this.deletedVaultTombstones.filter((t: DeletedVaultTombstonePayload): boolean =>
@@ -2087,7 +2282,7 @@ struct Index {
         this.toast(`已完成合并导入，写入 ${count} 条数据。`);
       }
     } catch (error) {
-      if (this.isUnlocked) {
+      if (generation === this.unlockedDataGeneration && this.isUnlocked) {
         this.toast(`导入失败，未完成保存，请重试：${(error as Error).message}`);
       }
     } finally {
@@ -2147,7 +2342,7 @@ struct Index {
         deviceId: `${payload['deviceId'] ?? ''}`,
       };
     }
-    if (`${root['format'] ?? ''}` === 'com.liaofl.2fa.webdav-sync.plaintext') {
+    if (root['format'] === 'com.liaofl.2fa.webdav-sync.plaintext' || root['format'] === 'com.liaofl.2fa.backup.plaintext') {
       if (root['version'] !== 1) {
         throw new Error('WebDAV 明文备份版本不受支持。');
       }
@@ -2171,11 +2366,22 @@ struct Index {
     }
     const accountObjects = (root['accounts'] ?? []) as Object[];
     const tombstoneObjects = (root['deleted_otp_tombstones'] ?? []) as Object[];
+    // 旧文件兼容路径也必须拒绝损坏的密码库，不能降级成只导入 OTP。
+    if (root['vault'] !== undefined &&
+      (root['vault'] === null || typeof root['vault'] !== 'object' || Array.isArray(root['vault']))) {
+      throw new Error('密码库备份数据损坏。');
+    }
     const vault = (root['vault'] ?? {}) as Record<string, Object>;
+    for (const key of ['groups', 'urls', 'logins', 'deleted_vault_tombstones']) {
+      if (vault[key] !== undefined && !Array.isArray(vault[key])) {
+        throw new Error('密码库备份数据损坏。');
+      }
+    }
     const groupObjects = (vault['groups'] ?? []) as Object[];
     const urlObjects = (vault['urls'] ?? []) as Object[];
     const loginObjects = (vault['logins'] ?? []) as Object[];
     const vaultTombstoneObjects = (vault['deleted_vault_tombstones'] ?? []) as Object[];
+    const linkedIds = new Set<string>();
     return {
       accounts: accountObjects.map((item: Object): OtpDisplayAccount => {
         return this.accountFromJson(item as Record<string, Object>);
@@ -2187,7 +2393,12 @@ struct Index {
         return this.groupUrlFromWebDavJson(item as Record<string, Object>);
       }),
       vaultLogins: loginObjects.map((item: Object): VaultLogin => {
-        return this.loginFromWebDavJson(item as Record<string, Object>);
+        const login = this.loginFromWebDavJson(item as Record<string, Object>);
+        if (login.linkedOtpAccountId.length > 0) {
+          if (linkedIds.has(login.linkedOtpAccountId)) throw new Error('备份中多个账号关联了同一个验证码，已停止恢复。');
+          linkedIds.add(login.linkedOtpAccountId);
+        }
+        return login;
       }),
       deletedOtpTombstones: tombstoneObjects.map((item: Object): DeletedOtpTombstonePayload => {
         return this.otpTombstoneFromWebDavJson(item as Record<string, Object>);
@@ -2211,7 +2422,19 @@ struct Index {
     this.showWebDavDialog = true;
   }
 
-  private submitWebDavConfig(): void {
+  private dismissWebDavDialog(): void {
+    this.showWebDavDialog = false;
+    this.webDavPassword = '';
+    this.webDavSyncPassword = '';
+    this.webDavSecretsVisible = false;
+  }
+
+  private async submitWebDavConfig(): Promise<void> {
+    if (this.isSavingWebDavConfig || !this.showWebDavDialog || !this.isUnlocked || !this.isForeground || !this.appDataLoaded) return;
+    if (this.isWebDavSyncing || this.showConflictDialog) {
+      this.toast('请先完成当前同步或冲突处理。');
+      return;
+    }
     if (this.webDavEnabled && this.webDavExternalUrl.trim().length === 0 && this.webDavInternalUrl.trim().length === 0) {
       this.toast('WebDAV 外网地址和内网地址至少填写一个。');
       return;
@@ -2226,8 +2449,8 @@ struct Index {
       this.toast('WebDAV 密码不能为空。');
       return;
     }
-    if (this.webDavEnabled && syncPassword.length < 8) {
-      this.toast('同步加密密码至少需要 8 个字符。');
+    if (this.webDavEnabled && buffer.byteLength(syncPassword) < 8) {
+      this.toast('同步加密密码至少需要 8 个 UTF-8 字节。');
       return;
     }
     const now = this.now();
@@ -2240,6 +2463,8 @@ struct Index {
       this.toast((error as Error).message);
       return;
     }
+    const sameTarget = this.webDavConfig.externalUrl === externalUrl && this.webDavConfig.internalUrl === internalUrl &&
+      this.webDavConfig.username === this.webDavUsername.trim();
     this.webDavConfig = {
       externalUrl,
       internalUrl,
@@ -2249,26 +2474,37 @@ struct Index {
       enabled: this.webDavEnabled,
       allowUntrustedHttps: this.webDavAllowUntrustedHttps,
       updatedAtEpochSeconds: now,
-      lastSuccessAtEpochSeconds: this.webDavConfig.lastSuccessAtEpochSeconds,
-      lastError: this.webDavConfig.lastError,
-      lastEndpointUrl: this.webDavConfig.lastEndpointUrl,
-      lastRemoteEtag: this.webDavConfig.lastRemoteEtag,
+      lastSuccessAtEpochSeconds: sameTarget ? this.webDavConfig.lastSuccessAtEpochSeconds : 0,
+      lastError: sameTarget ? this.webDavConfig.lastError : '',
+      lastEndpointUrl: sameTarget ? this.webDavConfig.lastEndpointUrl : '',
+      lastRemoteEtag: sameTarget ? this.webDavConfig.lastRemoteEtag : '',
       deviceId: this.webDavConfig.deviceId,
     };
-    // 配置变更不是数据变更；新设备应先恢复，不能自动上传空快照覆盖远端。
-    this.showWebDavDialog = false;
-    this.saveAll();
+    // 保存失败由 saveAll 回滚配置，保留输入供重试。旧会话的写入不能关闭新弹窗。
+    const generation = this.unlockedDataGeneration;
+    this.isSavingWebDavConfig = true;
+    try {
+      const saved = await this.saveAll();
+      if (!saved || generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
+      this.dismissWebDavDialog();
+      this.toast('WebDAV 配置已保存。');
+    } finally {
+      if (generation === this.unlockedDataGeneration) this.isSavingWebDavConfig = false;
+    }
   }
 
   private testWebDavConnection(): void {
-    if (this.isWebDavSyncing || !this.webDavConfig.enabled) {
+    if (this.isWebDavSyncing || !this.isUnlocked || !this.isForeground || !this.webDavConfig.enabled) {
       return;
     }
+    const generation = this.unlockedDataGeneration;
     this.isWebDavSyncing = true;
     WebDavSyncService.testConnection(this.webDavConfig).then((endpoint: string) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.reportWebDavStep(`连接成功：${endpoint}`);
       this.toast('WebDAV 连接成功。');
     }).catch((error: Error) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.reportWebDavStep(error.message);
       this.toast(error.message);
     }).finally(() => {
@@ -2292,8 +2528,8 @@ struct Index {
       if (!automatic) this.toast('请先启用 WebDAV 同步。');
       return;
     }
-    if (this.webDavConfig.syncPassword.length < 8) {
-      if (!automatic) this.toast('请先配置至少 8 位 WebDAV 同步加密密码。');
+    if (buffer.byteLength(this.webDavConfig.syncPassword) < 8) {
+      if (!automatic) this.toast('WebDAV 同步加密密码至少需要 8 个 UTF-8 字节。');
       return;
     }
     if (!this.hasActiveBackupData() && this.currentOtpTombstones().length === 0 &&
@@ -2317,7 +2553,7 @@ struct Index {
       const deviceId = this.ensureWebDavDeviceId();
       const config = this.webDavConfig;
       const activeAccountCount = this.accounts.filter((account: OtpDisplayAccount): boolean => account.deletedAtEpochSeconds === 0).length;
-      const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => login.deletedAtEpochSeconds === 0).length;
+      const activeLoginCount = this.vaultLogins.filter((login: VaultLogin): boolean => this.isActiveLogin(login)).length;
       const result = await WebDavSyncService.push(
         config,
         this.createWebDavSyncPayload(true, deviceId),
@@ -2365,8 +2601,8 @@ struct Index {
       this.toast('请先启用 WebDAV 同步。');
       return;
     }
-    if (this.webDavConfig.syncPassword.length < 8) {
-      this.toast('请先配置至少 8 位 WebDAV 同步加密密码。');
+    if (buffer.byteLength(this.webDavConfig.syncPassword) < 8) {
+      this.toast('WebDAV 同步加密密码至少需要 8 个 UTF-8 字节。');
       return;
     }
     this.isWebDavSyncing = true;
@@ -2436,6 +2672,7 @@ struct Index {
       this.toast('没有可备份的数据。');
       return;
     }
+    const generation = this.unlockedDataGeneration;
     this.isWebDavSyncing = true;
     const folderName = this.createInternalPlaintextBackupFolderName();
     WebDavSyncService.pushInternalPlaintextBackup(
@@ -2445,8 +2682,10 @@ struct Index {
       this.createWebDavPlaintextBackupText(),
       folderName,
     ).then((result: WebDavSyncResult) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.toast(`${result.message} ${result.endpointUrl}`);
     }).catch((error: Error) => {
+      if (generation !== this.unlockedDataGeneration || !this.isUnlocked || !this.isForeground) return;
       this.toast(error.message);
     }).finally(() => {
       this.isWebDavSyncing = false;
@@ -2870,13 +3109,20 @@ struct Index {
   private loginFromWebDavJson(item: Record<string, Object>): VaultLogin {
     const now = this.now();
     const linked = (item['linked_otp_account_ids'] ?? []) as Object[];
+    // 本地只支持一个关联，解密后和恢复预览都不能截断额外的验证码。
+    if (!Array.isArray(linked) || (linked.length === 1 && (typeof linked[0] !== 'string' || String(linked[0]).trim().length === 0))) {
+      throw new Error('密码库备份中的验证码关联无效。');
+    }
+    if (linked.length > 1) {
+      throw new Error('备份中的账号关联了多个验证码，当前版本无法完整恢复。');
+    }
     return {
       id: `${item['id'] ?? this.newId('login')}`,
       groupId: `${item['group_id'] ?? ''}`,
       title: `${item['title'] ?? '未命名账号'}`,
       username: `${item['username'] ?? ''}`,
       password: `${item['password'] ?? ''}`,
-      notes: `${item['notes'] ?? ''}`,
+      notes: `${item['notes'] ?? item['note'] ?? ''}`,
       linkedOtpAccountId: linked.length > 0 ? `${linked[0]}` : '',
       sortIndex: Number.parseInt(`${item['sort_index'] ?? 0}`, 10),
       createdAtEpochSeconds: this.parseEpochSeconds(item['created_at'], now),
@@ -3151,7 +3397,8 @@ struct Index {
       const duplicate = next.find((item: VaultGroupUrl): boolean => item.id === url.id);
       if (duplicate === undefined) {
         next = next.concat([url]);
-      } else {
+      } else if (!this.hasPendingLocalChange('VAULT_URL', url.id)) {
+        // 地址没有独立更新时间，保留尚未上传的本地编辑。
         next = next.map((item: VaultGroupUrl): VaultGroupUrl => item.id === url.id ? url : item);
       }
     });
@@ -3322,6 +3569,12 @@ struct Index {
     this.applyVaultTombstones(payload.deletedVaultTombstones, conflicts);
     this.deletedOtpTombstones = this.mergeOtpTombstones(this.deletedOtpTombstones, payload.deletedOtpTombstones);
     this.deletedVaultTombstones = this.mergeVaultTombstones(this.deletedVaultTombstones, payload.deletedVaultTombstones);
+    // Rust 合并结果不含已删除地址，但本地增量合并还保留旧行；回退路径也需同时应用两侧墓碑。
+    const deletedUrlIds = new Set<string>();
+    this.deletedVaultTombstones.forEach((item: DeletedVaultTombstonePayload) => {
+      if (item.entityType === 'URL') deletedUrlIds.add(item.entityId);
+    });
+    this.vaultUrls = this.vaultUrls.filter((url: VaultGroupUrl): boolean => !deletedUrlIds.has(url.id));
     this.vaultLogins = this.sanitizeLoginOtpLinks(this.vaultLogins, remoteAccounts, this.accounts);
   }
 
@@ -3371,7 +3624,15 @@ struct Index {
         this.applyRemotePayload(payload, conflicts);
         if (conflicts.length > 0) this.clearRemoteAcceptedPendingItems(conflicts);
       }
-      this.updateWebDavSuccess(endpointUrl, etag);
+      // 本地回收站的账号不在活动快照中，合并后还要检查是否重复占用了其关联。
+      const linkedIds = new Set<string>();
+      for (const login of this.vaultLogins) {
+        if (login.linkedOtpAccountId.length === 0) continue;
+        if (linkedIds.has(login.linkedOtpAccountId)) throw new Error('验证码关联冲突，请检查原账号和回收站。');
+        linkedIds.add(login.linkedOtpAccountId);
+      }
+      // 明文目录恢复不能授权覆盖加密快照。
+      this.updateWebDavSuccess(endpointUrl, replace ? '' : etag);
       this.applyRetentionPolicy();
       candidate = {
         otpAccounts: this.accounts, vaultGroups: this.vaultGroups, vaultUrls: this.vaultUrls, vaultLogins: this.vaultLogins,
@@ -3457,7 +3718,8 @@ struct Index {
       }
       const resolvedId = this.resolveLinkedOtpAccountId(login.linkedOtpAccountId, remoteAccounts, targetAccounts);
       const exists = targetAccounts.some((account: OtpDisplayAccount): boolean => {
-        return account.deletedAtEpochSeconds === 0 && account.id === resolvedId;
+        // 软删除的验证码保留关联，前台只允许复制活动验证码。
+        return account.id === resolvedId;
       });
       const nextId = exists ? resolvedId : '';
       if (nextId === login.linkedOtpAccountId) {
@@ -3598,15 +3860,6 @@ struct Index {
             return group;
           }
           return this.copyGroup(group, {
-            deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
-            updatedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
-          });
-        });
-        this.vaultLogins = this.vaultLogins.map((login: VaultLogin): VaultLogin => {
-          if (login.groupId !== tombstone.entityId || login.updatedAtEpochSeconds > tombstone.deletedAtEpochSeconds) {
-            return login;
-          }
-          return this.copyLogin(login, {
             deletedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
             updatedAtEpochSeconds: tombstone.deletedAtEpochSeconds,
           });
@@ -3834,11 +4087,11 @@ struct Index {
     }]);
   }
 
-  private markSyncFailure(message: string, attemptedIds: string[] = []): void {
+  private markSyncFailure(message: string, attemptedIds: string[]): void {
     const now = this.now();
     const retrySeconds = this.webDavOutboxRetrySeconds();
     this.syncOutbox = this.syncOutbox.map((item: SyncOutboxItem): SyncOutboxItem => {
-      if (item.status !== 'PENDING' || (attemptedIds.length > 0 && attemptedIds.indexOf(item.id) < 0)) {
+      if (item.status !== 'PENDING' || attemptedIds.indexOf(item.id) < 0) {
         return item;
       }
       return {
@@ -4506,10 +4759,21 @@ struct Index {
               .fontColor(APP_BLUE)
               .borderRadius(15)
               .onClick(() => this.copySensitiveText(url.url, '网址'))
+            Button('⋮')
+              .width(42)
+              .height(34)
+              .fontSize(22)
+              .backgroundColor(Color.Transparent)
+              .fontColor(APP_MUTED)
+              .accessibilityText('网站操作')
+              .bindMenu([
+                { value: '编辑网站', action: () => this.openUrlForm(group, url) },
+                { value: '删除网站', action: () => { this.pendingDeleteUrlId = url.id; } },
+              ])
           }
           .margin({ top: 10 })
           .width('100%')
-        }, (url: VaultGroupUrl) => url.id)
+        }, (url: VaultGroupUrl) => JSON.stringify([url.id, url.label, url.url]))
       }
     }
     .alignItems(HorizontalAlign.Start)
@@ -4583,7 +4847,7 @@ struct Index {
           .fontColor(APP_BLUE)
           .borderRadius(15)
           .onClick(() => this.copySensitiveText(login.password, '密码'))
-        if (login.linkedOtpAccountId.length > 0) {
+        if (this.linkedOtpAccount(login) !== undefined) {
           Button('复制验证码')
             .height(30)
             .backgroundColor(Color.Transparent)
@@ -4998,7 +5262,7 @@ struct Index {
         Text(`密码库分组：${group.name}`)
           .fontSize(14)
           .fontColor(APP_TEXT)
-        Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === group.id).length} 个账号`)
+        Text(`${this.visibleUrls(group.id).length} 个网站 · ${this.totalLoginCount(group.id)} 个账号`)
           .fontSize(12)
           .fontColor(APP_MUTED)
           .margin({ top: 3 })
@@ -5081,6 +5345,7 @@ struct Index {
           .fontColor(APP_TEXT)
           .width('100%')
         TextInput({ text: this.formUri, placeholder: '可直接粘贴 otpauth:// 链接' })
+          .type(InputType.Password)
           .height(44)
           .margin({ top: 14 })
           .onChange((value: string) => this.formUri = value)
@@ -5257,7 +5522,7 @@ struct Index {
     Stack() {
       this.ModalScrim()
       Column() {
-        Text('添加网站')
+        Text(this.editingUrl === undefined ? '添加网站' : '编辑网站')
           .fontSize(22)
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
@@ -5276,8 +5541,13 @@ struct Index {
             .layoutWeight(1)
             .backgroundColor('#F3F4F6')
             .fontColor(APP_TEXT)
-            .onClick(() => this.showUrlForm = false)
-          Button('添加')
+            .enabled(!this.savingUrl)
+            .onClick(() => {
+              this.showUrlForm = false;
+              this.editingUrl = undefined;
+            })
+          Button(this.editingUrl === undefined ? '添加' : '保存')
+            .enabled(!this.savingUrl)
             .height(42)
             .layoutWeight(1)
             .margin({ left: 12 })
@@ -5317,6 +5587,7 @@ struct Index {
           .margin({ top: 10 })
           .onChange((value: string) => this.loginUsername = value)
         TextInput({ text: this.loginPassword, placeholder: '密码' })
+          .type(InputType.Password)
           .height(44)
           .margin({ top: 10 })
           .onChange((value: string) => this.loginPassword = value)
@@ -5476,12 +5747,12 @@ struct Index {
     ForEach(this.vaultGroups.filter((group: VaultGroup): boolean => group.id === this.pendingDeleteGroupId), (group: VaultGroup) => {
       this.ConfirmOverlay(
         '删除分组',
-        this.visibleLogins(group.id).length > 0 ?
-          `“${group.name}”包含 ${this.visibleLogins(group.id).length} 个账号密码。继续后会将该分组和组内账号移入回收站，并同步到 WebDAV。30 天内可以恢复。` :
-          `确认将空分组“${group.name}”移入回收站？将同步到 WebDAV。`,
+        this.totalLoginCount(group.id) > 0 ?
+          `“${group.name}”包含 ${this.totalLoginCount(group.id)} 个账号密码（含回收站）。继续后会将该分组和组内账号移入回收站，并同步到 WebDAV。30 天内可以恢复。` :
+          `确认将分组“${group.name}”移入回收站？将同步到 WebDAV。`,
         '删除',
         () => {
-          if (this.activeLogins(group.id).length === 0) {
+          if (this.totalLoginCount(group.id) === 0) {
             this.confirmDeleteGroup();
             return;
           }
@@ -5513,14 +5784,14 @@ struct Index {
     ForEach(this.vaultGroups.filter((group: VaultGroup): boolean => group.id === this.pendingPermanentDeleteGroupId), (group: VaultGroup) => {
       this.ConfirmOverlay(
         '彻底删除密码分组',
-        `确认彻底删除“${group.name}”？将同时删除 ${this.visibleUrls(group.id).length} 个网站地址和 ${this.vaultLogins.filter((login: VaultLogin): boolean => login.groupId === group.id).length} 个账号密码，此操作不能撤销。`,
+        `确认彻底删除“${group.name}”？将同时删除 ${this.visibleUrls(group.id).length} 个网站地址和 ${this.totalLoginCount(group.id)} 个账号密码，此操作不能撤销。`,
         '彻底删除',
         () => {
           const deleteGroup = (): void => {
             this.pendingPermanentDeleteGroupId = '';
             this.permanentlyDeleteGroup(group);
           };
-          if (this.vaultLogins.some((login: VaultLogin): boolean => login.groupId === group.id)) {
+          if (this.totalLoginCount(group.id) > 0) {
             this.requestSystemAuth('彻底删除账号分组', '彻底删除分组身份验证失败。', deleteGroup);
           } else {
             deleteGroup();
@@ -5670,7 +5941,7 @@ struct Index {
 
   @Builder
   private ViewLoginOverlay() {
-    ForEach(this.vaultLogins.filter((login: VaultLogin): boolean => login.id === this.viewingLoginId), (login: VaultLogin) => {
+    ForEach(this.vaultLogins.filter((login: VaultLogin): boolean => login.id === this.viewingLoginId && this.isActiveLogin(login)), (login: VaultLogin) => {
       Stack() {
         this.ModalScrim()
         Column() {
@@ -5976,33 +6247,55 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor(APP_TEXT)
           .width('100%')
-        TextInput({ text: this.backupPassword, placeholder: '备份密码；留空将进行明文导出' })
-          .height(44)
-          .margin({ top: 14 })
-          .onChange((value: string) => this.backupPassword = value)
+        if (this.backupMode === 'export' || this.backupText.length > 0) {
+          TextInput({ text: this.backupPassword, placeholder: this.backupMode === 'import' ?
+            '输入备份密码' : (this.backupRequiresPassword ? '请重新输入备份密码' : '备份密码，留空将导出明文') })
+            .type(InputType.Password)
+            .enabled(!this.isBackupBusy)
+            .height(44)
+            .margin({ top: 14 })
+            .onChange((value: string) => this.backupPassword = value)
+        }
+        if (this.backupMode === 'export' && this.backupPassword.length === 0 && !this.backupRequiresPassword) {
+          Text('明文文件包含验证码密钥和登录密码，任何人拿到文件都能查看。')
+            .fontColor(APP_RED).fontSize(14).width('100%').margin({ top: 10 })
+        } else if (this.backupMode === 'import' && this.backupText.length > 0) {
+          Text('已选择加密备份。输入密码后可预览内容。')
+            .fontColor(APP_MUTED).fontSize(14).width('100%').margin({ top: 10 })
+          Button('重选文件').backgroundColor(Color.Transparent).fontColor(APP_BLUE)
+            .enabled(!this.isBackupBusy).onClick(() => this.openBackupDialog('import'))
+        } else if (this.backupFileUri.length > 0) {
+          Text('文件已选好，请再次确认。')
+            .fontColor(APP_MUTED).fontSize(14).width('100%').margin({ top: 10 })
+        }
         Row() {
           Button('取消')
             .height(42)
             .layoutWeight(1)
             .backgroundColor('#F3F4F6')
             .fontColor(APP_TEXT)
-            .onClick(() => this.showBackupDialog = false)
+            .onClick(() => this.dismissBackupDialog())
           if (this.backupMode === 'export') {
-            Button('保存文件')
+            Button(this.backupPassword.length === 0 && !this.backupRequiresPassword ? '确认明文导出' : '加密导出')
               .height(42)
               .layoutWeight(1)
               .margin({ left: 12 })
               .backgroundColor(APP_BLUE)
               .fontColor(Color.White)
-              .onClick(() => this.exportBackupToFile())
+              .enabled(!this.isBackupBusy)
+              .onClick(() => this.processBackupFile())
           } else {
-            Button('选择文件')
+            Button(this.backupText.length > 0 ? '解密并预览' : (this.backupFileUri.length > 0 ? '读取文件' : '选择文件'))
               .height(42)
               .layoutWeight(1)
               .margin({ left: 12 })
               .backgroundColor('#EFF6FF')
               .fontColor(APP_BLUE)
-              .onClick(() => this.importBackupFromFile())
+              .enabled(!this.isBackupBusy)
+              .onClick(() => {
+                if (this.backupText.length > 0) this.importBackupText();
+                else this.processBackupFile();
+              })
           }
         }
         .margin({ top: 18 })
@@ -6020,95 +6313,101 @@ struct Index {
   private WebDavDialog() {
     Stack() {
       this.ModalScrim()
-      Column() {
-        Text('WebDAV 同步')
-          .fontSize(22)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(APP_TEXT)
-          .width('100%')
-        Text('外网和内网地址至少填写一个；地址末尾不是 2fa 时会自动使用 2fa/ 目录。')
-          .fontSize(12)
-          .fontColor(APP_MUTED)
-          .margin({ top: 8 })
-          .width('100%')
-        TextInput({ text: this.webDavExternalUrl, placeholder: 'WebDAV 外网地址' })
-          .height(44)
-          .margin({ top: 14 })
-          .onChange((value: string) => this.webDavExternalUrl = value)
-        TextInput({ text: this.webDavInternalUrl, placeholder: 'WebDAV 内网地址' })
-          .height(44)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.webDavInternalUrl = value)
-        TextInput({ text: this.webDavUsername, placeholder: '用户名' })
-          .height(44)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.webDavUsername = value)
-        TextInput({ text: this.webDavPassword, placeholder: 'WebDAV 密码（留空保持不变）' })
-          .type(this.webDavSecretsVisible ? InputType.Normal : InputType.Password)
-          .height(44)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.webDavPassword = value)
-        TextInput({ text: this.webDavSyncPassword, placeholder: '同步加密密码（留空保持不变）' })
-          .type(this.webDavSecretsVisible ? InputType.Normal : InputType.Password)
-          .height(44)
-          .margin({ top: 10 })
-          .onChange((value: string) => this.webDavSyncPassword = value)
-        if (this.webDavConfig.password.length > 0 && this.webDavConfig.syncPassword.length > 0) {
-          Button(this.webDavSecretsVisible ? '已显示已保存密码' : '验证后查看已保存密码')
-            .height(38)
-            .margin({ top: 10 })
-            .backgroundColor('#EFF6FF')
-            .fontColor(APP_BLUE)
-            .borderRadius(19)
-            .onClick(() => {
-              if (this.webDavSecretsVisible) return;
-              this.requestSystemAuth('查看 WebDAV 密码', '查看密码身份验证失败。', () => {
-                this.webDavPassword = this.webDavConfig.password;
-                this.webDavSyncPassword = this.webDavConfig.syncPassword;
-                this.webDavSecretsVisible = true;
-              });
-            })
-        }
-        Button(this.webDavAllowUntrustedHttps ? '允许不受信任 HTTPS 证书' : '不允许不受信任 HTTPS 证书')
-          .height(38)
-          .margin({ top: 12 })
-          .backgroundColor(this.webDavAllowUntrustedHttps ? '#FEF3C7' : '#F3F4F6')
-          .fontColor(this.webDavAllowUntrustedHttps ? APP_AMBER : APP_TEXT)
-          .borderRadius(19)
-          .onClick(() => this.webDavAllowUntrustedHttps = !this.webDavAllowUntrustedHttps)
-        Text('对内网和外网 WebDAV 地址都生效；开启后会跳过证书链和主机名校验。')
-          .fontSize(12)
-          .fontColor(this.webDavAllowUntrustedHttps ? APP_RED : APP_MUTED)
-          .margin({ top: 6 })
-        Text('自动同步只上传加密快照；内网明文备份需手动确认。')
-          .fontSize(12)
-          .fontColor(APP_MUTED)
-          .margin({ top: 8 })
-        Button(this.webDavEnabled ? '同步已启用' : '同步未启用')
-          .height(38)
-          .margin({ top: 12 })
-          .backgroundColor(this.webDavEnabled ? '#ECFDF5' : '#F3F4F6')
-          .fontColor(this.webDavEnabled ? APP_GREEN : APP_TEXT)
-          .borderRadius(19)
-          .onClick(() => this.webDavEnabled = !this.webDavEnabled)
-        Row() {
-          Button('取消')
-            .height(42)
-            .layoutWeight(1)
-            .backgroundColor('#F3F4F6')
+      Scroll() {
+        Column() {
+          Text('WebDAV 同步')
+            .fontSize(22)
+            .fontWeight(FontWeight.Bold)
             .fontColor(APP_TEXT)
-            .onClick(() => this.showWebDavDialog = false)
-          Button('保存')
-            .height(42)
-            .layoutWeight(1)
-            .margin({ left: 12 })
-            .backgroundColor(APP_BLUE)
-            .fontColor(Color.White)
-            .onClick(() => this.submitWebDavConfig())
+            .width('100%')
+          Text('外网和内网地址至少填写一个；地址末尾不是 2fa 时会自动使用 2fa/ 目录。')
+            .fontSize(12)
+            .fontColor(APP_MUTED)
+            .margin({ top: 8 })
+            .width('100%')
+          TextInput({ text: this.webDavExternalUrl, placeholder: 'WebDAV 外网地址' })
+            .height(44)
+            .margin({ top: 14 })
+            .onChange((value: string) => this.webDavExternalUrl = value)
+          TextInput({ text: this.webDavInternalUrl, placeholder: 'WebDAV 内网地址' })
+            .height(44)
+            .margin({ top: 10 })
+            .onChange((value: string) => this.webDavInternalUrl = value)
+          TextInput({ text: this.webDavUsername, placeholder: '用户名' })
+            .height(44)
+            .margin({ top: 10 })
+            .onChange((value: string) => this.webDavUsername = value)
+          TextInput({ text: this.webDavPassword, placeholder: 'WebDAV 密码（留空保持不变）' })
+            .type(this.webDavSecretsVisible ? InputType.Normal : InputType.Password)
+            .height(44)
+            .margin({ top: 10 })
+            .onChange((value: string) => this.webDavPassword = value)
+          TextInput({ text: this.webDavSyncPassword, placeholder: '同步加密密码（留空保持不变）' })
+            .type(this.webDavSecretsVisible ? InputType.Normal : InputType.Password)
+            .height(44)
+            .margin({ top: 10 })
+            .onChange((value: string) => this.webDavSyncPassword = value)
+          if (this.webDavConfig.password.length > 0 && this.webDavConfig.syncPassword.length > 0) {
+            Button(this.webDavSecretsVisible ? '已显示已保存密码' : '验证后查看已保存密码')
+              .height(38)
+              .margin({ top: 10 })
+              .backgroundColor('#EFF6FF')
+              .fontColor(APP_BLUE)
+              .borderRadius(19)
+              .onClick(() => {
+                if (this.webDavSecretsVisible) return;
+                this.requestSystemAuth('查看 WebDAV 密码', '查看密码身份验证失败。', () => {
+                  if (!this.showWebDavDialog || this.isSavingWebDavConfig) return;
+                  this.webDavPassword = this.webDavConfig.password;
+                  this.webDavSyncPassword = this.webDavConfig.syncPassword;
+                  this.webDavSecretsVisible = true;
+                });
+              })
+          }
+          Button(this.webDavAllowUntrustedHttps ? '允许不受信任 HTTPS 证书' : '不允许不受信任 HTTPS 证书')
+            .height(38)
+            .margin({ top: 12 })
+            .backgroundColor(this.webDavAllowUntrustedHttps ? '#FEF3C7' : '#F3F4F6')
+            .fontColor(this.webDavAllowUntrustedHttps ? APP_AMBER : APP_TEXT)
+            .borderRadius(19)
+            .onClick(() => this.webDavAllowUntrustedHttps = !this.webDavAllowUntrustedHttps)
+          Text('对内网和外网 WebDAV 地址都生效；开启后会跳过证书链和主机名校验。')
+            .fontSize(12)
+            .fontColor(this.webDavAllowUntrustedHttps ? APP_RED : APP_MUTED)
+            .margin({ top: 6 })
+          Text('自动同步只上传加密快照；内网明文备份需手动确认。')
+            .fontSize(12)
+            .fontColor(APP_MUTED)
+            .margin({ top: 8 })
+          Button(this.webDavEnabled ? '同步已启用' : '同步未启用')
+            .height(38)
+            .margin({ top: 12 })
+            .backgroundColor(this.webDavEnabled ? '#ECFDF5' : '#F3F4F6')
+            .fontColor(this.webDavEnabled ? APP_GREEN : APP_TEXT)
+            .borderRadius(19)
+            .onClick(() => this.webDavEnabled = !this.webDavEnabled)
+          Row() {
+            Button('取消')
+              .height(42)
+              .layoutWeight(1)
+              .backgroundColor('#F3F4F6')
+              .fontColor(APP_TEXT)
+              .onClick(() => this.dismissWebDavDialog())
+            Button(this.isSavingWebDavConfig ? '保存中…' : '保存')
+              .height(42)
+              .layoutWeight(1)
+              .margin({ left: 12 })
+              .backgroundColor(APP_BLUE)
+              .fontColor(Color.White)
+              .onClick(() => this.submitWebDavConfig())
+          }
+          .margin({ top: 18 })
         }
-        .margin({ top: 18 })
+        .width('100%')
+        .padding(20)
+        .enabled(!this.isSavingWebDavConfig)
       }
-      .padding(20)
+      .constraintSize({ maxHeight: '90%' })
       .backgroundColor(CARD_BACKGROUND)
       .borderRadius(12)
       .width('90%')
@@ -6494,16 +6793,19 @@ struct Index {
       .height('100%')
       .backgroundColor('#66000000')
       .onClick(() => {
+        if (this.isSavingWebDavConfig) return;
         this.showSyncDetails = false;
         this.pendingDuplicateLoginId = '';
         this.showAddMenu = false;
         this.showAccountForm = false;
         this.showGroupForm = false;
         this.showUrlForm = false;
+        this.editingUrl = undefined;
+        this.pendingDeleteUrlId = '';
         this.showLoginForm = false;
-        this.showBackupDialog = false;
+        if (this.showBackupDialog) this.dismissBackupDialog();
         this.showTrashDialog = false;
-        this.showWebDavDialog = false;
+        if (this.showWebDavDialog) this.dismissWebDavDialog();
         this.showWebDavRestoreDialog = false;
         this.showPlaintextWebDavBackupConfirm = false;
         this.pendingWebDavRestoreFolderName = '';
@@ -6604,7 +6906,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.isLocalImportRunning || this.isLocalRecoveryRunning) return true;
+    if (this.isLocalImportRunning || this.isLocalRecoveryRunning || this.isSavingWebDavConfig) return true;
     if (this.showLocalRecoveryDialog) {
       this.showLocalRecoveryDialog = false;
       this.localRecoveryPreview = '';
@@ -6630,7 +6932,7 @@ struct Index {
       this.showBackupDialog || this.showTrashDialog || this.showWebDavDialog || this.showWebDavRestoreDialog ||
       this.showPlaintextWebDavBackupConfirm || this.showConflictDialog ||
       this.showQrAccountId.length > 0 || this.pendingDuplicateId.length > 0 || this.pendingDuplicateImportAccounts.length > 0 ||
-      this.pendingDeleteAccountId.length > 0 || this.pendingDeleteGroupId.length > 0 ||
+      this.pendingDeleteAccountId.length > 0 || this.pendingDeleteGroupId.length > 0 || this.pendingDeleteUrlId.length > 0 ||
       this.pendingDeleteLoginId.length > 0 || this.pendingRestoreLoginId.length > 0 ||
       this.pendingPermanentDeleteAccountId.length > 0 || this.pendingPermanentDeleteGroupId.length > 0 ||
       this.pendingPermanentDeleteLoginId.length > 0 ||
@@ -6639,10 +6941,12 @@ struct Index {
       this.showAccountForm = false;
       this.showGroupForm = false;
       this.showUrlForm = false;
+      this.editingUrl = undefined;
+      this.pendingDeleteUrlId = '';
       this.showLoginForm = false;
-      this.showBackupDialog = false;
+      if (this.showBackupDialog) this.dismissBackupDialog();
       this.showTrashDialog = false;
-      this.showWebDavDialog = false;
+      if (this.showWebDavDialog) this.dismissWebDavDialog();
       this.showWebDavRestoreDialog = false;
       this.showPlaintextWebDavBackupConfirm = false;
       this.showConflictDialog = false;
@@ -6738,6 +7042,17 @@ struct Index {
       if (this.isUnlocked && this.pendingDeleteGroupId.length > 0) {
         this.DeleteGroupOverlay()
       }
+      if (this.isUnlocked && this.pendingDeleteUrlId.length > 0) {
+        ForEach(this.vaultUrls.filter((url: VaultGroupUrl): boolean => url.id === this.pendingDeleteUrlId), (url: VaultGroupUrl) => {
+          this.ConfirmOverlay(
+            '删除网站',
+            `确认删除网站地址“${url.url}”？不会删除分组或账号，此操作不能撤销。`,
+            '删除',
+            () => { this.confirmDeleteUrl(url); },
+            () => { this.pendingDeleteUrlId = ''; },
+          )
+        }, (url: VaultGroupUrl) => url.id)
+      }
       if (this.isUnlocked && this.pendingDeleteLoginId.length > 0) {
         this.DeleteLoginOverlay()
       }
@@ -6811,7 +7126,13 @@ struct Index {
       }
     }
     .onTouch(() => {
-      this.lastInteractionEpochSeconds = this.now();
+      const now = this.now();
+      // 定时器延迟时，第一次触摸也不能为已超时的会话续期。
+      if ((this.isUnlocked || this.showLocalRecoveryDialog) && now - this.lastInteractionEpochSeconds >= 5 * 60) {
+        this.clearUnlockedData();
+        return;
+      }
+      this.lastInteractionEpochSeconds = now;
     })
   }
 }

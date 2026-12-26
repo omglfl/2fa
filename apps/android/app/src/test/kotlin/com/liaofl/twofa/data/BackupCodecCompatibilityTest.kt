@@ -118,6 +118,23 @@ class BackupCodecCompatibilityTest {
     }
 
     @Test
+    fun passwordLengthUsesUtf8BytesWithoutTrimming() {
+        val cases = readVector("backup-format-cases.json").getJSONArray("password_length_cases")
+        for (index in 0 until cases.length()) {
+            val case = cases.getJSONObject(index)
+            val password = case.getString("password")
+            val message = assertThrows(IllegalArgumentException::class.java) {
+                EncryptedBackupCodec.decrypt("{}", password)
+            }.message.orEmpty()
+            val syncMessage = assertThrows(IllegalArgumentException::class.java) {
+                WebDavSyncBackupCodec.decrypt("{}", password)
+            }.message.orEmpty()
+            assertEquals(case.getBoolean("valid"), !message.contains("8 个 UTF-8 字节"))
+            assertEquals(case.getBoolean("valid"), !syncMessage.contains("8 个 UTF-8 字节"))
+        }
+    }
+
+    @Test
     fun webdavPlaintextBackupKeepsLegacyUrlAndNoteCompatibility() {
         val case = readVector("backup-format-cases.json")
             .getJSONArray("full_sync_plaintext_cases")

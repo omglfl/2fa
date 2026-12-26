@@ -47,6 +47,8 @@ class TotpAccountRepository(
     }
 
     suspend fun update(account: TotpAccount) = writeTransaction {
+        // 普通编辑不能通过 upsert 复活已被同步删除的验证码。
+        require(dao.isActive(account.id)) { "验证码已删除，请重新选择。" }
         updateInternal(account)
         enqueueSyncChange("OTP_UPSERT")
     }
@@ -88,15 +90,17 @@ class TotpAccountRepository(
     }
 
     suspend fun permanentlyDelete(account: TotpAccount) = writeTransaction {
-        dao.deleteById(account.id)
+        require(dao.deleteById(account.id) == 1) { "验证码已恢复或不存在，请刷新回收站。" }
+        database.vaultDao().clearLoginLinksForOtp(account.id)
         enqueueSyncChange("OTP_PERMANENT_DELETE")
     }
 
     suspend fun purgeExpiredDeletedAccounts() = writeTransaction {
         val now = currentEpochSeconds()
-        dao.deleteDeletedBefore(
-            RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS),
-        )
+        // 关联表没有外键级联，过期清理也要同步移除失效关联。
+        val cutoff = RustOtpCore.trashCutoffEpochSecondsOrNull(now) ?: (now - TRASH_RETENTION_SECONDS)
+        dao.deleteExpiredOtpLinks(cutoff)
+        dao.deleteDeletedBefore(cutoff)
         syncDao?.deleteTombstonesBefore(
             RustOtpCore.tombstoneCutoffEpochSecondsOrNull(now) ?: (now - TOMBSTONE_RETENTION_SECONDS),
         )

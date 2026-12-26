@@ -2,7 +2,14 @@
 
 ## 范围
 
-两端从本地文件导入完整明文或加密备份时，采用合并导入。本规则不改变 WebDAV 同步或内网明文备份的显式覆盖恢复，也不改变仅含 OTP 的外部迁移格式。
+各客户端从本地文件导入完整明文或加密备份时，采用合并导入。本规则不改变 WebDAV 同步或内网明文备份的显式覆盖恢复，也不改变仅含 OTP 的外部迁移格式。
+
+## 文件识别与兼容
+
+- 完整备份的 payload 包含 `schema_version: 1`、`accounts`、`vault`。明文使用 `com.liaofl.2fa.webdav-sync.plaintext`，加密使用 `com.liaofl.2fa.webdav-sync`。
+- 本地文件选择器识别 `com.liaofl.2fa.backup` 和 `com.liaofl.2fa.webdav-sync` 后进入密码输入流程，验证并解密后再解析内容。
+- 旧版 macOS 使用 `com.liaofl.2fa.backup.plaintext` 或 `com.liaofl.2fa.backup` 封装完整数据。若明文或解密后的 payload 含 `vault`，即使缺少 `schema_version`，也要按完整备份预览和导入。仅含 OTP 的旧文件保持原导入流程。
+- `vault` 必须是对象。`groups`、`urls`、`logins`、`deleted_vault_tombstones` 存在时必须为数组。结构损坏时拒绝导入，不得丢弃密码库后仅写入 OTP。登录项备注导出使用 `notes`，导入兼容旧字段 `note`。兼容用例见 `test-vectors/backup-format-cases.json`。
 
 ## 合并规则
 

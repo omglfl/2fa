@@ -113,7 +113,18 @@ data class VaultSyncSnapshot(
     val urls: List<VaultGroupUrl>,
     val logins: List<VaultLogin>,
     val deletedTombstones: List<DeletedVaultTombstone>,
-)
+) {
+    init {
+        // 预览、解密和写入共用此边界，不能把关联列表悄悄截断为第一项。
+        val linkedIds = mutableSetOf<String>()
+        logins.forEach { login ->
+            require(login.linkedOtpAccountIds.size <= 1) { "备份中的账号关联了多个验证码，当前版本无法完整恢复。" }
+            login.linkedOtpAccountIds.singleOrNull()?.let { id ->
+                require(id.isNotBlank() && linkedIds.add(id)) { "备份中的验证码关联为空或重复，已停止恢复。" }
+            }
+        }
+    }
+}
 
 data class WebDavSyncSnapshot(
     val accounts: List<com.liaofl.twofa.core.totp.TotpAccount>,
@@ -155,6 +166,7 @@ data class WebDavPullPreview(
     val remoteEtag: String?,
     val snapshot: WebDavSyncSnapshot,
     val conflicts: List<WebDavConflictItem>,
+    internal val configIdentity: String? = null,
 )
 
 data class WebDavConflictItem(

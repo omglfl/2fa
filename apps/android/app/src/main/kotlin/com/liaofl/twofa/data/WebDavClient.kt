@@ -19,6 +19,12 @@ import javax.net.ssl.X509TrustManager
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
 
+private val STRONG_ETAG = Regex("\"[!#-~]*\"")
+
+internal class WebDavVersionException(
+    message: String = "远端快照已变化，请先从 WebDAV 恢复并合并，再上传。本地待同步数据已保留。",
+) : IOException(message)
+
 class WebDavClient(
     private val username: String,
     private val password: String,
@@ -76,6 +82,32 @@ class WebDavClient(
             contentType = contentType,
             acceptedCodes = setOf(200, 201, 204),
         )
+
+    // 预检防止覆盖未合并的快照，条件 PUT 防止预检和写入之间的并发修改。
+    fun putSnapshot(url: String, text: String, expectedEtag: String?): String {
+        val current = request(url, "GET", acceptedCodes = setOf(200, 404), extraHeaders = mapOf("Cache-Control" to "no-cache"))
+        val condition = if (current.code == 404) {
+            mapOf("If-None-Match" to "*")
+        } else {
+            val etag = current.etag
+            if (etag == null || !STRONG_ETAG.matches(etag)) {
+                throw WebDavVersionException("远端快照缺少强 ETag，已停止覆盖。请检查 WebDAV 服务的版本支持。")
+            }
+            if (etag != expectedEtag) throw WebDavVersionException()
+            mapOf("If-Match" to etag)
+        }
+        val written = request(
+            url, "PUT", text, "application/json; charset=utf-8",
+            acceptedCodes = setOf(200, 201, 204, 409, 412), extraHeaders = condition,
+        )
+        if (written.code == 409 || written.code == 412) throw WebDavVersionException()
+        written.etag?.takeIf(STRONG_ETAG::matches)?.let { return it }
+        // 部分服务器只在 GET 中返回 ETag。仅当回读的密文完全相同时才记录版本。
+        val verified = getText(url)
+        if (verified.text != text) throw WebDavVersionException()
+        return verified.etag?.takeIf(STRONG_ETAG::matches)
+            ?: throw WebDavVersionException("无法确认上传后的强 ETag，请检查 WebDAV 服务的版本支持。")
+    }
 
     fun getText(url: String): WebDavTextResponse {
         val response = request(

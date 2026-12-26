@@ -10,6 +10,7 @@ char *twofa_parse_google_migration_c(const char *uri);
 char *twofa_decode_plaintext_import_c(const char *text);
 char *twofa_decode_encrypted_backup_c(const char *document_json, const char *password);
 char *twofa_encode_encrypted_backup_c(const char *payload_json, const char *password);
+char *twofa_sync_operation_label_c(const char *operation);
 char *twofa_normalize_webdav_root_url_c(const char *raw_url);
 char *twofa_append_webdav_path_c(const char *root_url, const char *child);
 char *twofa_create_webdav_manifest_c(const char *device_id, const char *app_version,

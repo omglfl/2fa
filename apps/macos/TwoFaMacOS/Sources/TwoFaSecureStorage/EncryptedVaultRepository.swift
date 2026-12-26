@@ -8,8 +8,9 @@ public actor EncryptedVaultRepository {
         let url = databaseURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("2FA", isDirectory: true)
             .appendingPathComponent("accounts.sqlite3")
-        let key = try masterKeyData ?? KeychainMasterKeyStore().loadOrCreateKeyData()
-        database = try OtpDatabase(url: url)
+        let database = try OtpDatabase(url: url)
+        let key = try masterKeyData ?? KeychainMasterKeyStore().loadKey(for: database)
+        self.database = database
         cipher = try AccountSecretCipher(keyData: key)
     }
 
@@ -23,11 +24,22 @@ public actor EncryptedVaultRepository {
         try database.listDeletedVaultLoginMetadata(groupID: groupID)
     }
 
-    public func saveGroup(id: String = UUID().uuidString, name: String, sortIndex: Int, createdAt: String? = nil) throws -> String {
+    public func saveGroup(
+        id: String = UUID().uuidString, name: String, sortIndex: Int,
+        createdAt: String? = nil, firstURL: String? = nil
+    ) throws -> String {
         let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { throw SecureStorageError.invalidStoredAccount }
         let now = timestamp()
-        try database.upsertVaultGroup(id: id, name: normalized, sortIndex: sortIndex, createdAt: createdAt ?? now, updatedAt: now)
+        if let site = firstURL?.trimmingCharacters(in: .whitespacesAndNewlines), !site.isEmpty {
+            // 新建分组与首个网址必须一起提交，避免保存失败后出现空分组。
+            let group = VaultBackupGroup(id: id, name: normalized, sortIndex: sortIndex,
+                                         createdAt: createdAt ?? now, updatedAt: now)
+            let url = VaultBackupURL(id: UUID().uuidString, groupID: id, label: normalized, url: site, sortIndex: 0)
+            try database.importAtomically(accounts: [], groups: [group], urls: [url], logins: [])
+        } else {
+            try database.upsertVaultGroup(id: id, name: normalized, sortIndex: sortIndex, createdAt: createdAt ?? now, updatedAt: now)
+        }
         notifyDataChanged()
         return id
     }
@@ -84,6 +96,7 @@ public actor EncryptedVaultRepository {
     }
 
     public func importSnapshot(_ snapshot: VaultBackupSnapshot) throws {
+        try VaultBackupLogin.validateLinksForRestore(snapshot.logins)
         // 父级分组必须先写入，之后才能恢复 URL、登录项和 OTP 外键关联。
         for group in snapshot.groups {
             _ = try saveGroup(id: group.id, name: group.name, sortIndex: group.sortIndex, createdAt: group.createdAt)

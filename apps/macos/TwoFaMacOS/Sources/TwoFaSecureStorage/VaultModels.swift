@@ -138,6 +138,13 @@ public struct VaultBackupLogin: Codable, Equatable, Sendable {
     public let createdAt: String
     public let updatedAt: String
 
+    // 备份格式允许关联列表，当前本地表只能保存一个。预览和写入前均检查，防止只保留首项。
+    public static func validateLinksForRestore(_ logins: [VaultBackupLogin]) throws {
+        if logins.contains(where: { $0.linkedOtpAccountIDs.count > 1 }) {
+            throw SecureStorageError.multipleOtpLinks
+        }
+    }
+
     public init(id: String, groupID: String, title: String, username: String, password: String,
                 note: String, linkedOtpAccountIDs: [String], sortIndex: Int,
                 createdAt: String, updatedAt: String) {
@@ -162,8 +169,8 @@ public struct VaultBackupLogin: Codable, Equatable, Sendable {
         title = try values.decode(String.self, forKey: .title)
         username = try values.decode(String.self, forKey: .username)
         password = try values.decode(String.self, forKey: .password)
-        note = try values.decodeIfPresent(String.self, forKey: .note)
-            ?? values.decodeIfPresent(String.self, forKey: .notes)
+        note = try values.decodeIfPresent(String.self, forKey: .notes)
+            ?? values.decodeIfPresent(String.self, forKey: .note)
             ?? ""
         linkedOtpAccountIDs = try values.decodeIfPresent(
             [String].self, forKey: .linkedOtpAccountIDs
@@ -181,7 +188,7 @@ public struct VaultBackupLogin: Codable, Equatable, Sendable {
         try values.encode(title, forKey: .title)
         try values.encode(username, forKey: .username)
         try values.encode(password, forKey: .password)
-        try values.encode(note, forKey: .note)
+        try values.encode(note, forKey: .notes)
         try values.encode(linkedOtpAccountIDs, forKey: .linkedOtpAccountIDs)
         try values.encode(sortIndex, forKey: .sortIndex)
         try values.encode(createdAt, forKey: .createdAt)

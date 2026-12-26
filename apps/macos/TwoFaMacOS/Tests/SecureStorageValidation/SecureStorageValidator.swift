@@ -1,4 +1,6 @@
 import Foundation
+import LocalAuthentication
+import Security
 import TwoFaCoreBridge
 import TwoFaSecureStorage
 
@@ -31,6 +33,143 @@ public enum SecureStorageValidator {
             updatedAt: "2026-08-14T00:00:00Z"
         )
         var assertionCount = 0
+
+        // 用内存凭据模拟未授权、手动重试和写入失败，不访问开发机钥匙串。
+        let probe = LAContext()
+        probe.interactionNotAllowed = true
+        do {
+            let query = try KeychainAccess.automatic.readQuery(service: "test", account: "test")
+            let context = query[kSecUseAuthenticationContext as String] as? LAContext
+            try expect(context?.interactionNotAllowed == true, "automatic keychain read must be silent")
+        } catch SecureStorageError.keychain(errSecInteractionNotAllowed) {
+            // 在无法初始化系统认证服务的沙箱里，查询必须在调用钥匙串之前失败。
+            try expect(!probe.interactionNotAllowed, "silent keychain access unexpectedly disabled")
+        }
+        let manualQuery = try KeychainAccess.userInitiated.readQuery(service: "test", account: "test")
+        try expect(manualQuery[kSecUseAuthenticationContext as String] == nil, "explicit authorization remains available")
+        assertionCount += 1
+        let saved = WebDAVSecrets(username: "fixture", loginPassword: "test", encryptionPassword: "other")
+        var reads: [KeychainAccess] = []
+        var writes = 0
+        var cancelAuthorization = true
+        let credentials = WebDAVCredentialStore(read: { access in
+            reads.append(access)
+            if access == .automatic { throw SecureStorageError.keychain(errSecInteractionNotAllowed) }
+            if cancelAuthorization { throw SecureStorageError.keychain(errSecUserCanceled) }
+            return try JSONEncoder().encode(saved)
+        }, write: { _ in
+            writes += 1
+            throw SecureStorageError.keychain(errSecUserCanceled)
+        })
+        // 连点下载、定时重试和取消授权都不能造成新一轮钥匙串弹窗。
+        for _ in 0..<3 {
+            do {
+                _ = try credentials.load()
+                throw SecureStorageValidationError("silent access unexpectedly succeeded")
+            } catch SecureStorageError.keychain(errSecInteractionNotAllowed) {}
+        }
+        try expect(reads == [.automatic], "repeated downloads must not request access")
+        do {
+            _ = try credentials.load(allowInteraction: true)
+            throw SecureStorageValidationError("denied authorization unexpectedly succeeded")
+        } catch SecureStorageError.keychain(errSecUserCanceled) {}
+        do {
+            _ = try credentials.load()
+            throw SecureStorageValidationError("sync retried after cancellation")
+        } catch SecureStorageError.keychain(errSecInteractionNotAllowed) {}
+        try expect(reads == [.automatic, .userInitiated], "cancellation must suppress further queries")
+        cancelAuthorization = false
+        try expect(try credentials.load(allowInteraction: true) == saved, "manual authorization after cancellation")
+        try expect(try credentials.load() == saved, "authorized automatic reuse")
+        try expect(reads == [.automatic, .userInitiated, .userInitiated], "only explicit authorization may prompt")
+        assertionCount += 6
+        try credentials.save(saved)
+        try expect(writes == 0, "unchanged settings must not update keychain")
+        let updated = WebDAVSecrets(username: "fixture", loginPassword: "new", encryptionPassword: "other")
+        do {
+            try credentials.save(updated)
+            throw SecureStorageValidationError("cancelled credential write unexpectedly succeeded")
+        } catch SecureStorageError.keychain(errSecUserCanceled) {}
+        try expect(try credentials.load() == saved, "failed write must keep authorized credentials")
+        var silentReads = 0
+        let unlocked = WebDAVCredentialStore(read: { access in
+            guard access == .automatic else { throw SecureStorageValidationError("download may not prompt") }
+            silentReads += 1
+            return try JSONEncoder().encode(saved)
+        }, write: { _ in throw SecureStorageValidationError("download may not write") })
+        for _ in 0..<5 { try expect(try unlocked.load() == saved, "cached manual download") }
+        try expect(silentReads == 1, "manual downloads share one silent read")
+        assertionCount += 6
+        var written: Data?
+        var verificationReads = 0
+        let fresh = WebDAVCredentialStore(read: { access in
+            guard written != nil, access == .automatic else {
+                throw SecureStorageValidationError("save must only read back the new item silently")
+            }
+            verificationReads += 1
+            return written
+        }, write: { written = $0 })
+        try fresh.save(updated)
+        try expect(try fresh.load() == updated, "new credentials cached after successful write")
+        try expect(verificationReads == 1, "save must verify the persisted item before caching it")
+        let reopened = WebDAVCredentialStore(read: { _ in written }, write: { _ in
+            throw SecureStorageValidationError("reopening credentials must not write")
+        })
+        try expect(try reopened.load() == updated, "new store must read both passwords without re-entry")
+        assertionCount += 11
+
+        // 用新的存储实例模拟进程退出，确保内存缓存不会掩盖写入失败或旧 ACL 限制。
+        let suite = "twofa-storage-check.\(UUID().uuidString)"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        preferences.set(true, forKey: "webdav.credentialsSaved")
+        var migrated: Data?
+        var legacyReads: [KeychainAccess] = []
+        let upgrade = WebDAVCredentialStore(read: { _ in migrated }, write: { migrated = $0 }, readLegacy: { access in
+            legacyReads.append(access)
+            if access == .automatic { throw SecureStorageError.keychain(errSecInteractionNotAllowed) }
+            return try JSONEncoder().encode(saved)
+        }, defaults: preferences)
+        do {
+            _ = try upgrade.load()
+            throw SecureStorageValidationError("legacy credentials require authorization")
+        } catch SecureStorageError.keychain(errSecInteractionNotAllowed) {}
+        try expect(try upgrade.load(allowInteraction: true) == saved, "authorize legacy entry without retyping")
+        try expect(legacyReads == [.automatic, .userInitiated], "only one interactive legacy read")
+        try expect(migrated != nil, "legacy credentials copied after authorization")
+        let afterUpgrade = WebDAVCredentialStore(read: { _ in migrated }, write: { migrated = $0 },
+            readLegacy: { _ in throw SecureStorageValidationError("old entry queried after upgrade") },
+            defaults: preferences)
+        try expect(try afterUpgrade.load() == saved, "first restart after legacy migration")
+        try afterUpgrade.save(updated)
+        let afterEdit = WebDAVCredentialStore(read: { _ in migrated }, write: { _ in },
+            readLegacy: { _ in throw SecureStorageValidationError("old password reused after change") },
+            defaults: preferences)
+        try expect(try afterEdit.load() == updated, "restart after changing passwords")
+        migrated = nil
+        let temporarilyMissing = WebDAVCredentialStore(read: { _ in migrated }, write: { _ in },
+            readLegacy: { _ in throw SecureStorageValidationError("stale password resurrected after deletion") },
+            defaults: preferences)
+        do {
+            _ = try temporarilyMissing.load()
+            throw SecureStorageValidationError("silent miss after a successful save must not erase credentials")
+        } catch SecureStorageError.keychain(errSecInteractionNotAllowed) {}
+        migrated = try JSONEncoder().encode(updated)
+        try expect(try temporarilyMissing.load(retryAfterUnlock: true) == updated, "silent retry after unlock")
+        assertionCount += 8
+
+        for damaged in [nil, Data("invalid".utf8), try JSONEncoder().encode(saved)] as [Data?] {
+            let badWrite = WebDAVCredentialStore(read: { _ in damaged }, write: { _ in })
+            do {
+                try badWrite.save(updated)
+                throw SecureStorageValidationError("save reported success without matching persisted data")
+            } catch SecureStorageError.credentialVerificationFailed {}
+            do {
+                _ = try badWrite.load()
+                throw SecureStorageValidationError("unverified data should not populate memory cache")
+            } catch SecureStorageError.keychain(errSecInteractionNotAllowed) {}
+            assertionCount += 2
+        }
 
         var repository: EncryptedOtpAccountRepository? = try EncryptedOtpAccountRepository(
             databaseURL: databaseURL,
@@ -108,24 +247,34 @@ public enum SecureStorageValidator {
         try expect(updatedHOTP?.counter == 6, "HOTP counter update")
         try expect(reordered.last?.favorite == false, "favorite update")
         assertionCount += 3
-        try await repository?.permanentlyDelete(id: hotpAccount.id)
-
+        // 过期选择同时含有活动账号时，不得删掉活动账号或只处理其中一部分。
         try await repository?.moveToTrash(id: account.id, at: Date(timeIntervalSince1970: 1_700_000_000))
+        let selection: Set<String> = [account.id, hotpAccount.id]
+        do {
+            try await repository?.permanentlyDelete(ids: selection)
+            throw SecureStorageValidationError("purge accepted an active account")
+        } catch SecureStorageError.staleTrash {}
+        do {
+            try await repository?.restore(ids: selection)
+            throw SecureStorageValidationError("restore accepted an active account")
+        } catch SecureStorageError.staleTrash {}
+        assertionCount += 2
         let activeAfterTrash = try await repository?.listMetadata() ?? []
         let deletedAfterTrash = try await repository?.listDeletedMetadata() ?? []
-        try expect(activeAfterTrash.isEmpty, "trash hides active account")
+        try expect(activeAfterTrash.map(\.id) == [hotpAccount.id], "stale purge leaves active account intact")
         try expect(deletedAfterTrash.count == 1, "trash contains account")
         let otpTombstones = try await repository?.listDeletedOtpTombstones() ?? []
         let otpOutboxAfterDelete = try await repository?.listSyncOutbox() ?? []
         try expect(otpTombstones.first?.accountID == account.id, "OTP deletion tombstone")
         try expect(otpTombstones.first?.secretHash.count == 64, "OTP tombstone secret hash")
-        try expect(otpOutboxAfterDelete.first?.operation == "OTP_DELETE", "OTP delete outbox")
+        try expect(otpOutboxAfterDelete.map(\.operation) == ["OTP_DELETE"], "stale restore leaves delete outbox intact")
         assertionCount += 5
 
-        try await repository?.restore(id: account.id, at: Date(timeIntervalSince1970: 1_700_000_100))
+        try await repository?.moveToTrash(id: hotpAccount.id, at: Date(timeIntervalSince1970: 1_700_000_050))
+        try await repository?.restore(ids: selection, at: Date(timeIntervalSince1970: 1_700_000_100))
         let activeAfterRestore = try await repository?.listMetadata() ?? []
         let otpTombstonesAfterRestore = try await repository?.listDeletedOtpTombstones() ?? []
-        try expect(activeAfterRestore.count == 1, "restore returns active account")
+        try expect(activeAfterRestore.count == 2, "batch restore returns all active accounts")
         try expect(otpTombstonesAfterRestore.isEmpty, "restore removes OTP tombstone")
         assertionCount += 2
 
@@ -135,9 +284,12 @@ public enum SecureStorageValidator {
         try expect(reopenedAccount?.secretBase32 == secretMarker, "database reopen")
         assertionCount += 1
 
-        try await repository?.permanentlyDelete(id: account.id)
+        try await repository?.moveToTrash(id: account.id)
+        try await repository?.moveToTrash(id: hotpAccount.id)
+        try await repository?.permanentlyDelete(ids: selection)
         let activeAfterPermanentDelete = try await repository?.listMetadata() ?? []
-        try expect(activeAfterPermanentDelete.isEmpty, "permanent delete")
+        let trashAfterPurge = try await repository?.listDeletedMetadata() ?? []
+        try expect(activeAfterPermanentDelete.isEmpty && trashAfterPurge.isEmpty, "batch permanent delete")
         assertionCount += 1
         repository = nil
 
@@ -174,6 +326,9 @@ public enum SecureStorageValidator {
         let deletedLogins = try await vaultRepository.listDeletedLoginMetadata(groupID: groupID)
         try expect(activeLoginsAfterTrash.isEmpty, "vault login moved to trash")
         try expect(deletedLogins.count == 1, "deleted vault login listed")
+        let groupsWithDeletedLogins = try await vaultRepository.listGroups()
+        try expect(groupsWithDeletedLogins.first?.loginCount == 1, "trashed passwords still require group authentication")
+        assertionCount += 1
         try await vaultRepository.restoreLogin(id: login.id)
         let activeLoginsAfterRestore = try await vaultRepository.listLoginMetadata(groupID: groupID)
         try expect(activeLoginsAfterRestore.count == 1, "vault login restored")
@@ -205,6 +360,64 @@ public enum SecureStorageValidator {
         try expect(importedLoginsAfterDelete.isEmpty, "vault login permanently deleted")
         assertionCount += 8
 
+        // 同名换密钥仍应允许导入，大小写、空白和批内重复不能造成重复写入。
+        let importURL = directory.appendingPathComponent("otp-import.sqlite3")
+        let imports = try EncryptedOtpAccountRepository(databaseURL: importURL, masterKeyData: masterKey)
+        try await imports.save(account)
+        let sameAccount = CoreOtpAccount(
+            issuer: " example ", accountName: "ALICE@example.com", secretBase32: secretMarker.lowercased()
+        )
+        let rotated = CoreOtpAccount(
+            issuer: account.issuer, accountName: account.accountName, secretBase32: "GEZDGNBVGY3TQOJQ"
+        )
+        let other = CoreOtpAccount(issuer: "Other", accountName: account.accountName, secretBase32: secretMarker)
+        let duplicates = try await imports.duplicateImportIndices(in: [sameAccount, rotated, rotated, other])
+        try expect(duplicates == [0, 2], "OTP preview matches names and decoded secret, including batch duplicates")
+        let overflowing = CoreOtpAccount(
+            issuer: "HOTP", accountName: "overflow", secretBase32: secretMarker, tokenType: .hotp, counter: .max
+        )
+        var batchFailed = false
+        do {
+            try await imports.importAccounts([rotated, overflowing])
+        } catch {
+            batchFailed = true
+        }
+        let afterFailure = try await imports.listMetadata()
+        try expect(batchFailed && afterFailure.map(\.id) == [account.id], "OTP import rolls back the entire batch")
+        try await imports.importAccounts([rotated, other])
+        let reopenedImports = try EncryptedOtpAccountRepository(databaseURL: importURL, masterKeyData: masterKey)
+        let afterRetry = try await reopenedImports.duplicateImportIndices(in: [account, rotated, other])
+        try expect(afterRetry == [0, 1, 2], "OTP import retries and survives reopening")
+        assertionCount += 3
+
+        // 第二个登录项不能借用唯一约束覆盖第一个关联，即使原分组在回收站里。
+        let linkedVault = try EncryptedVaultRepository(databaseURL: importURL, masterKeyData: masterKey)
+        let ownerGroup = try await linkedVault.saveGroup(name: "Original", sortIndex: 0)
+        let newGroup = try await linkedVault.saveGroup(name: "New", sortIndex: 1, firstURL: " https://example.com/start ")
+        let firstSite = try await linkedVault.listURLs(groupID: newGroup)
+        try expect(firstSite.count == 1 && firstSite.first?.label == "New" && firstSite.first?.url == "https://example.com/start",
+                   "group and normalized initial site saved together")
+        assertionCount += 1
+        let owner = StoredVaultLogin(
+            id: "owner", groupID: ownerGroup, title: "First", username: "first", password: passwordMarker,
+            notes: "", sortIndex: 0, linkedOtpAccountID: account.id, createdAt: now, updatedAt: now
+        )
+        try await linkedVault.saveLogin(owner)
+        try await linkedVault.moveGroupToTrash(id: ownerGroup)
+        do {
+            try await linkedVault.saveLogin(StoredVaultLogin(
+                id: "other", groupID: newGroup, title: "Second", username: "second", password: passwordMarker,
+                notes: "", sortIndex: 0, linkedOtpAccountID: account.id, createdAt: now, updatedAt: now
+            ))
+            throw SecureStorageValidationError("OTP link displaced")
+        } catch SecureStorageError.otpAlreadyLinked {}
+        let rejectedLogin = try await linkedVault.loadLogin(id: "other")
+        try expect(rejectedLogin == nil, "login rolled back on OTP link conflict")
+        try await linkedVault.restoreGroup(id: ownerGroup)
+        let restoredOwner = try await linkedVault.loadLogin(id: owner.id)
+        try expect(restoredOwner == owner, "original OTP owner remains after restore")
+        assertionCount += 3
+
         let atomicDatabaseURL = directory.appendingPathComponent("atomic.sqlite3")
         let atomicRepository = try AtomicRestoreRepository(
             databaseURL: atomicDatabaseURL, masterKeyData: masterKey
@@ -233,12 +446,53 @@ public enum SecureStorageValidator {
         try await atomicRepository.importAtomically(accounts: [account], vault: vaultSnapshot)
         let committedAccounts = try await atomicOtpRepository.listMetadata()
         try expect(committedAccounts.count == 1, "atomic import commits OTP")
+        try await atomicRepository.importAtomically(accounts: [], vault: VaultBackupSnapshot(groups: [], urls: [], logins: []))
+        let importQueue = try await atomicOtpRepository.listSyncOutbox()
+        try expect(importQueue.map(\.operation) == ["BACKUP_IMPORT"], "only committed nonempty backup queues a change")
+        assertionCount += 1
         let atomicVaultRepository = try EncryptedVaultRepository(
             databaseURL: atomicDatabaseURL, masterKeyData: masterKey
         )
         let committedVault = try await atomicVaultRepository.exportSnapshot()
         try expect(committedVault.logins.count == 1, "atomic import commits vault")
         assertionCount += 4
+
+        // 本地已有回收站数据时，合并另一个设备的新增账号不得物理删除任何旧记录。
+        try await atomicOtpRepository.moveToTrash(id: account.id)
+        try await atomicVaultRepository.moveGroupToTrash(id: groupID)
+        let merged = SyncSnapshot(
+            deviceID: "other", accounts: [hotpAccount],
+            deletedOtpTombstones: try await atomicOtpRepository.listDeletedOtpTombstones(),
+            vault: SyncVaultSnapshot(groups: [], urls: [], logins: [],
+                deletedVaultTombstones: try await atomicOtpRepository.listDeletedVaultTombstones())
+        )
+        try await atomicRepository.replaceAtomically(with: merged)
+        let trashOTP = try await atomicOtpRepository.listDeletedMetadata()
+        let trashGroups = try await atomicVaultRepository.listDeletedGroups()
+        try expect(trashOTP.map(\.id) == [account.id], "merge preserves OTP trash")
+        try expect(trashGroups.map(\.id) == [groupID], "merge preserves group trash")
+        try await atomicVaultRepository.restoreGroup(id: groupID)
+        try await atomicOtpRepository.restore(id: account.id)
+        let restoredVault = try await atomicVaultRepository.exportSnapshot()
+        let restoredOTP = try await atomicOtpRepository.loadAccount(id: account.id)
+        let activeOTP = try await atomicOtpRepository.listMetadata()
+        try expect(restoredVault.logins == committedVault.logins && restoredVault.urls == committedVault.urls,
+                   "merge preserves recoverable login and URL")
+        try expect(restoredOTP?.secretBase32 == account.secretBase32 && activeOTP.count == 2,
+                   "merge preserves recoverable secret and remote addition")
+        let later = "2099-01-01T00:00:00Z"
+        let remoteDelete = SyncSnapshot(
+            deviceID: "other", accounts: [hotpAccount],
+            deletedOtpTombstones: [DeletedOtpTombstone(accountID: account.id, secretHash: "test", deletedAt: later)],
+            vault: SyncVaultSnapshot(groups: [], urls: [], logins: [], deletedVaultTombstones: [
+                DeletedVaultTombstone(entityType: "GROUP", entityID: groupID, deletedAt: later)
+            ])
+        )
+        try await atomicRepository.replaceAtomically(with: remoteDelete)
+        let hiddenGroups = try await atomicVaultRepository.listDeletedGroups()
+        let hiddenOTP = try await atomicOtpRepository.listDeletedMetadata()
+        try expect(hiddenGroups.count == 1 && hiddenOTP.count == 1, "remote deletions remain recoverable")
+        assertionCount += 5
 
         for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             let contents = try Data(contentsOf: file)
@@ -253,6 +507,10 @@ public enum SecureStorageValidator {
         try expect(activeVaultGroupsAfterTrash.isEmpty, "deleted vault group hidden")
         try expect(deletedVaultGroups.count == 1, "deleted vault group listed")
         try expect(hiddenVaultLogins.isEmpty, "deleted group logins hidden")
+        let hiddenByID = try await vaultRepository.loadLogin(id: login.id)
+        let hiddenURLs = try await vaultRepository.listURLs(groupID: groupID)
+        try expect(hiddenByID == nil && hiddenURLs.isEmpty, "deleted group hides passwords and URLs by ID")
+        assertionCount += 1
         let vaultTombstonesAfterTrash = try await repositoryForSync(
             databaseURL: databaseURL, masterKey: masterKey
         ).listDeletedVaultTombstones()
@@ -277,7 +535,22 @@ public enum SecureStorageValidator {
         try expect(Set(finalVaultTombstones.map(\.entityType)) == Set(["GROUP", "URL", "LOGIN"]), "vault cascade tombstones")
         let pendingOutbox = try await syncRepository.listSyncOutbox()
         try expect(pendingOutbox.count >= 6, "sync outbox records delete and restore operations")
-        try await syncRepository.markSyncFailed("offline", at: Date(timeIntervalSince1970: 2_000_000_000))
+        let acknowledged = pendingOutbox.prefix(2).map(\.id)
+        try await syncRepository.markSyncSucceeded(uploadedIDs: acknowledged)
+        let unacknowledged = try await syncRepository.listSyncOutbox()
+        try expect(Set(unacknowledged.map(\.id)) == Set(pendingOutbox.dropFirst(2).map(\.id)), "preserve changes queued during upload")
+        assertionCount += 1
+        // 第一次上传只包含较早的任务。新增任务不能显示来自上一次请求的失败原因。
+        let attempted = Set(unacknowledged.prefix(1).map(\.id))
+        let future = Date(timeIntervalSince1970: 2_000_000_000)
+        try await syncRepository.markSyncFailed("offline", attemptedIDs: Array(attempted), at: future)
+        let afterFailureQueue = try await syncRepository.listSyncOutbox()
+        let untouched = afterFailureQueue.filter { !attempted.contains($0.id) }
+        try expect(!untouched.isEmpty && untouched.allSatisfy {
+            $0.attemptCount == 0 && $0.lastError == nil && $0.status == "PENDING"
+        }, "failed upload leaves later queue entries untouched")
+        assertionCount += 1
+        try await syncRepository.markSyncFailed("offline", attemptedIDs: untouched.map(\.id), at: future)
         let expiredOutbox = try await syncRepository.listSyncOutbox()
         try expect(expiredOutbox.allSatisfy { $0.status == "EXPIRED" && $0.attemptCount == 1 }, "outbox seven day expiry")
         try await syncRepository.clearExpiredSyncOutbox()
@@ -288,7 +561,68 @@ public enum SecureStorageValidator {
         try expect(prunedTombstones.isEmpty, "90-day tombstones pruned")
         assertionCount += 7
 
+        assertionCount += try await validateRestoreLinks(directory: directory, masterKey: masterKey)
         return SecureStorageValidationSummary(assertionCount: assertionCount)
+    }
+
+    // 同一组关联同时覆盖本地导入、远端恢复和密码库导入，检查拒绝时没有半份数据和同步任务。
+    private static func validateRestoreLinks(directory: URL, masterKey: Data) async throws -> Int {
+        struct LinkCase: Decodable {
+            let linkedOtpAccountIds: [String]
+            let fitsSingleLinkStore: Bool
+        }
+        struct Vectors: Decodable { let vaultLinkRestoreCases: [LinkCase] }
+        let vectorsURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../../test-vectors/backup-format-cases.json").standardizedFileURL
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let cases = try decoder.decode(Vectors.self, from: Data(contentsOf: vectorsURL)).vaultLinkRestoreCases
+        let date = "2026-08-17T00:00:00Z"
+        var checks = 0
+        for (index, item) in cases.enumerated() {
+            let url = directory.appendingPathComponent("restore-links-\(index).sqlite3")
+            let restore = try AtomicRestoreRepository(databaseURL: url, masterKeyData: masterKey)
+            let vault = try EncryptedVaultRepository(databaseURL: url, masterKeyData: masterKey)
+            let otp = try EncryptedOtpAccountRepository(databaseURL: url, masterKeyData: masterKey)
+            let accounts = item.linkedOtpAccountIds.map {
+                CoreOtpAccount(id: $0, issuer: "Example", accountName: $0, secretBase32: "JBSWY3DPEHPK3PXP")
+            }
+            let snapshot = VaultBackupSnapshot(
+                groups: [VaultBackupGroup(id: "group", name: "Example", sortIndex: 0, createdAt: date, updatedAt: date)],
+                urls: [], logins: [VaultBackupLogin(
+                    id: "login", groupID: "group", title: "Example", username: "user", password: "fixture",
+                    note: "", linkedOtpAccountIDs: item.linkedOtpAccountIds, sortIndex: 0, createdAt: date, updatedAt: date
+                )]
+            )
+            if item.fitsSingleLinkStore {
+                try await restore.importAtomically(accounts: accounts, vault: snapshot)
+                let retained = try await vault.exportSnapshot()
+                try expect(retained == snapshot, "restore retains all supported OTP links")
+                checks += 1
+                continue
+            }
+            do {
+                try await restore.importAtomically(accounts: accounts, vault: snapshot)
+                throw SecureStorageValidationError("backup truncated OTP links")
+            } catch SecureStorageError.multipleOtpLinks {}
+            do {
+                try await restore.replaceAtomically(with: SyncSnapshot(
+                    deviceID: "remote", accounts: accounts, deletedOtpTombstones: [],
+                    vault: SyncVaultSnapshot(groups: snapshot.groups, urls: [], logins: snapshot.logins, deletedVaultTombstones: [])
+                ))
+                throw SecureStorageValidationError("remote restore truncated OTP links")
+            } catch SecureStorageError.multipleOtpLinks {}
+            do {
+                try await vault.importSnapshot(snapshot)
+                throw SecureStorageValidationError("vault import truncated OTP links")
+            } catch SecureStorageError.multipleOtpLinks {}
+            let groups = try await vault.listGroups()
+            let codes = try await otp.listMetadata()
+            let queue = try await otp.listSyncOutbox()
+            try expect(groups.isEmpty && codes.isEmpty && queue.isEmpty, "incompatible links leave storage untouched")
+            checks += 4
+        }
+        return checks
     }
 
     private static func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {

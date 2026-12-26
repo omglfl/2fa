@@ -83,6 +83,7 @@ function fixture(extraStubs = {}) {
   };
   const cache = new Map();
   const stubs = {
+    '@kit.ArkTS': { buffer: Buffer },
     '@kit.CoreFileKit': { fileIo: { OpenMode: { CREATE: 1, WRITE_ONLY: 2 },
       accessSync: path => archives.has(path), openSync: path => { archivePath = path; return { fd: 1 }; }, closeSync() {},
       writeSync: (_fd, text) => { archives.set(archivePath, text); return text.length; },
@@ -116,13 +117,16 @@ test('新存储只持久化 HUKS 包裹密钥和密文，重开能读取 OTP 与
   const f = fixture();
   const { OtpStore, defaultAppData } = f.load('data/OtpStore.ets');
   const data = defaultAppData();
+  Object.assign(data.webDavConfig, { username: 'user', password: 'dav-test-password', syncPassword: '密码  ', enabled: true });
   data.vaultGroups = [{ id: 'group', name: '示例', sortIndex: 0, createdAtEpochSeconds: 1, updatedAtEpochSeconds: 1, deletedAtEpochSeconds: 0 }];
   data.vaultLogins = [{ id: 'login', groupId: 'group', title: '登录', username: 'alice', password: 'secret-password', notes: '', linkedOtpAccountId: '', sortIndex: 0, createdAtEpochSeconds: 1, updatedAtEpochSeconds: 1, deletedAtEpochSeconds: 0 }];
   data.otpAccounts = [{ id: 'otp', issuer: 'Example', accountName: 'alice', secretBase32: 'JBSWY3DPEHPK3PXP', algorithm: 'SHA1', digits: 6, counter: 0, periodSeconds: 30, type: 'TOTP', favorite: false, sortIndex: 0, createdAtEpochSeconds: 1, updatedAtEpochSeconds: 1, deletedAtEpochSeconds: 0 }];
   await OtpStore.saveAppData({}, data);
   assert.ok(f.values.has(wrappedKey));
   assert.equal(f.values.has(legacyKey), false);
-  assert.equal(JSON.stringify([...f.values]).includes('secret-password'), false);
+  for (const value of ['secret-password', 'dav-test-password', '密码  ']) {
+    assert.equal(JSON.stringify([...f.values]).includes(value), false);
+  }
   assert.equal(JSON.stringify([...f.values]).includes('JBSWY3DPEHPK3PXP'), false);
   assert.deepEqual(await OtpStore.loadAppData({}), data);
 });
@@ -301,9 +305,10 @@ function pageHarness() {
   const f = fixture();
   const policy = f.load('data/SyncOutboxPolicy.ets');
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
-  const methods = ['submitLogin', 'triggerWebDavPush', 'triggerWebDavPull', 'persistWebDavRestore',
+  const methods = ['submitLogin', 'isActiveLogin', 'triggerWebDavPush', 'triggerWebDavPull', 'persistWebDavRestore',
     'confirmWebDavPlaintextRestore', 'confirmConflictChoices', 'enqueueSync', 'markSyncFailure',
-    'clearUnlockedData', 'triggerWebDavPlaintextRestorePicker'];
+    'clearUnlockedData', 'triggerWebDavPlaintextRestorePicker', 'testWebDavConnection', 'triggerWebDavInternalPlaintextBackup',
+    'openWebDavDialog', 'dismissWebDavDialog', 'submitWebDavConfig'];
   const snippets = methods.map(name => {
     const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
     assert.ok(start >= 0);
@@ -316,9 +321,9 @@ function pageHarness() {
     async pull() { return { endpointUrl: 'https://example/2fa/', backupText: '{}', etag: 'tag' }; },
     async pullInternalPlaintextBackup() { return { endpointUrl: 'https://example/2fa/', backupText: '{}', etag: 'tag' }; } };
   let saveRestore = async () => {};
-  const Page = new Function('completeSyncItems', 'expireSyncItems', 'WebDavSyncService', 'syncOperationLabel',
+  const Page = new Function('buffer', 'completeSyncItems', 'expireSyncItems', 'WebDavSyncService', 'syncOperationLabel',
     'OtpStore', 'getContext', 'defaultAppData', `${js}; return Page;`)(
-    policy.completeSyncItems, policy.expireSyncItems, service, x => x,
+    Buffer, policy.completeSyncItems, policy.expireSyncItems, service, x => x,
     { saveAppData: (...args) => saveRestore(...args) }, () => ({}), () => ({ security: {} }));
   const page = new Page();
   let id = 0;
@@ -379,6 +384,47 @@ test('本地恢复识别 Android 通用加密备份与 WebDAV 加密备份', () 
   assert.equal(page.isEncryptedWebDavBackup('{"format":"com.liaofl.2fa.backup"}'), true);
   assert.equal(page.isEncryptedWebDavBackup('{"format":"com.liaofl.2fa.webdav-sync"}'), true);
   assert.equal(page.isEncryptedWebDavBackup('{"format":"com.liaofl.2fa.backup.plaintext"}'), false);
+});
+
+test('旧 macOS 明文备份预览与确认都走完整快照路径，保留备注和关联', () => {
+  const vectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../test-vectors/backup-format-cases.json'), 'utf8'));
+  const { input } = vectors.full_sync_plaintext_cases.find(v => v.input.format === 'com.liaofl.2fa.backup.plaintext');
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  const snippets = ['dismissBackupDialog', 'prepareLocalImportPreview', 'parseHarmonyBackupPayload', 'parseWebDavPayload',
+    'loginFromWebDavJson', 'groupFromWebDavJson', 'groupUrlFromWebDavJson', 'parseEpochSeconds'].map(name => {
+    const start = source.indexOf('  private ' + name + '(');
+    assert.ok(start >= 0);
+    return source.slice(start, source.indexOf('\n  private ', start + 1));
+  });
+  const js = ts.transpileModule('class Page {' + snippets.join('\n') + '}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const Page = new Function('decodePlaintextImport', js + '; return Page;')(text => ({ snapshot: JSON.parse(text).payload }));
+  const page = Object.assign(new Page(), { now: () => 100, accountFromJson: item => item });
+  page.prepareLocalImportPreview(JSON.stringify(input));
+  assert.equal(page.pendingLocalImportOtpCount, 1);
+  assert.equal(page.pendingLocalImportGroupCount, 1);
+  assert.equal(page.pendingLocalImportLoginCount, 1);
+  assert.equal(JSON.parse(page.pendingLocalImportText).format, 'com.liaofl.2fa.webdav-sync.plaintext');
+  const data = page.parseHarmonyBackupPayload(page.pendingLocalImportText);
+  assert.equal(data.vaultLogins[0].notes, 'macOS note');
+  assert.equal(data.vaultLogins[0].linkedOtpAccountId, data.accounts[0].id);
+  assert.equal(data.vaultUrls[0].url, 'https://example.com');
+  for (const vector of vectors.vault_link_restore_cases) {
+    const snapshot = structuredClone(input);
+    snapshot.payload.vault.logins[0].linked_otp_account_ids = vector.linked_otp_account_ids;
+    if (vector.fits_single_link_store) {
+      assert.equal(page.parseHarmonyBackupPayload(JSON.stringify(snapshot)).vaultLogins[0].linkedOtpAccountId,
+        vector.linked_otp_account_ids[0] ?? '');
+    } else {
+      assert.throws(() => page.prepareLocalImportPreview(JSON.stringify(snapshot)), /多个验证码/);
+      assert.throws(() => page.parseWebDavPayload(snapshot.payload), /多个验证码/);
+    }
+  }
+  for (const vault of [null, [], { logins: null }, { groups: 'bad' }]) {
+    const broken = { ...input, payload: { ...input.payload, vault } };
+    assert.throws(() => page.prepareLocalImportPreview(JSON.stringify(broken)), /密码库备份数据损坏/);
+  }
 });
 
 function localImportHarness(result, save) {
@@ -724,7 +770,8 @@ test('OTP 去重保留本地 id 时，安卓关联映射到最终本地 OTP', ()
 test('同组重复账号需确认覆盖，保留 id；不同组同名不拦截', () => {
   const { page } = pageHarness();
   const existing = { id: 'existing', groupId: 'g', title: 'Alice', username: 'USER', deletedAtEpochSeconds: 0, createdAtEpochSeconds: 100, password: 'old' };
-  Object.assign(page, { vaultLogins: [existing], selectedVaultGroupId: 'g', loginTitle: ' alice ', loginUsername: 'user', loginPassword: 'new', loginNotes: 'note', loginOtpId: '', editingLoginId: '', pendingDuplicateLoginId: '', showLoginForm: true,
+  Object.assign(page, { vaultGroups: ['g', 'other'].map(id => ({ id, deletedAtEpochSeconds: 0 })),
+    vaultLogins: [existing], selectedVaultGroupId: 'g', loginTitle: ' alice ', loginUsername: 'user', loginPassword: 'new', loginNotes: 'note', loginOtpId: '', editingLoginId: '', pendingDuplicateLoginId: '', showLoginForm: true,
     saveVault(groups, logins) { this.vaultLogins = logins; }, copyLogin: (login, patch) => ({ ...login, ...patch }) });
   page.submitLogin();
   assert.equal(page.pendingDuplicateLoginId, 'existing');
@@ -738,6 +785,95 @@ test('同组重复账号需确认覆盖，保留 id；不同组同名不拦截',
   assert.equal(page.vaultLogins.length, 2);
 });
 
+
+test('过期编辑表单不能修改回收站、重新关联已删除验证码或重复其他账号的密钥', async () => {
+  const { page, messages, writes } = mutationPageHarness({ otpAccounts: [
+    { id: 'deleted', secretBase32: 'OLD', deletedAtEpochSeconds: 1 },
+    { id: 'current', secretBase32: 'CURRENT', deletedAtEpochSeconds: 0 },
+    { id: 'other', secretBase32: 'OTHER', deletedAtEpochSeconds: 0 },
+  ] });
+  page.buildFormAccount = () => ({ secretBase32: 'OTHER' });
+  page.editingAccountId = 'deleted';
+  await page.submitForm();
+  assert.match(messages.at(-1), /已删除/);
+  page.editingAccountId = 'current';
+  await page.submitForm();
+  assert.match(messages.at(-1), /已使用/);
+  assert.deepEqual(writes, []);
+
+  const form = pageHarness().page;
+  let saves = 0;
+  Object.assign(form, { accounts: page.accounts, vaultGroups: [{ id: 'g', deletedAtEpochSeconds: 0 }],
+    selectedVaultGroupId: 'g', loginTitle: 'title', loginUsername: 'user', loginPassword: 'password',
+    loginNotes: '', loginOtpId: 'deleted', editingLoginId: 'owner',
+    vaultLogins: [{ id: 'owner', groupId: 'g', deletedAtEpochSeconds: 0, linkedOtpAccountId: '', title: 't', username: 'u' }],
+    saveVault: async () => { saves++; return true; }, copyLogin: (item, patch) => ({ ...item, ...patch }) });
+  await form.submitLogin();
+  form.vaultLogins[0].deletedAtEpochSeconds = 1;
+  form.loginOtpId = '';
+  await form.submitLogin();
+  assert.equal(saves, 0);
+  form.vaultLogins[0].deletedAtEpochSeconds = 0;
+  form.vaultLogins[0].linkedOtpAccountId = form.loginOtpId = 'deleted';
+  await form.submitLogin();
+  assert.equal(saves, 1);
+});
+
+test('本地导入未确认转移时保留回收站关联，明确选择备份后允许转移', async () => {
+  const snapshot = { ...localImportDelta, vaultLogins: [{ id: 'target', linkedOtpAccountId: 'otp' }] };
+  let saved;
+  const { page, messages } = localImportHarness({ snapshot, conflicts: [] }, async (_, data) => { saved = data; });
+  page.vaultLogins = [{ id: 'hidden', linkedOtpAccountId: 'otp', deletedAtEpochSeconds: 1 }];
+  page.copyLogin = (item, patch) => ({ ...item, ...patch });
+  await page.confirmLocalImport();
+  assert.equal(saved, undefined);
+  assert.equal(page.vaultLogins[0].linkedOtpAccountId, 'otp');
+  assert.match(messages.at(-1), /回收站/);
+  page.isLocalImportConflict = true;
+  page.localImportRevision = JSON.stringify({ accounts: page.accounts, vaultGroups: page.vaultGroups,
+    vaultUrls: page.vaultUrls, vaultLogins: page.vaultLogins, deletedOtpTombstones: [], deletedVaultTombstones: [], deviceId: '' });
+  page.conflictItems = [{ key: 'LINK:target', choice: 'REMOTE' }];
+  await page.confirmLocalImport();
+  assert.deepEqual(saved.vaultLogins.map(l => l.linkedOtpAccountId), ['', 'otp']);
+});
+
+test('快照只允许条件创建或覆盖已合并版本，冲突时不写 manifest 且不切换外网', async () => {
+  const { cases } = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../test-vectors/webdav-write-cases.json'), 'utf8'));
+  for (const item of cases) {
+    const calls = [];
+    const f = fixture({
+      '@kit.NetworkKit': { http: {
+        HttpDataType: { STRING: 0 }, RequestMethod: { PUT: 'PUT', GET: 'GET' },
+        createHttp: () => ({
+          async request(url, options) {
+            calls.push({ url, ...options });
+            if (options.customMethod === 'PROPFIND') return { responseCode: 207 };
+            if (url.endsWith('manifest.json')) return { responseCode: 204 };
+            if (options.method === 'PUT') return { responseCode: item.put, header: { ETag: item.put_etag } };
+            if (calls.length === 2) return { responseCode: item.get, header: { etag: item.etag } };
+            return { responseCode: 200, result: item.readback, header: { Etag: item.readback_etag } };
+          }, destroy() {},
+        }),
+      } },
+      '../core/RustSyncCore': { normalizeWebDavRootUrl: value => value, appendWebDavPath: (root, file) => root + file },
+      './WebDavSyncCrypto': { WebDavSyncCrypto: { encrypt: async () => 'encrypted' } },
+    });
+    const { WebDavSyncService } = f.load('data/WebDavSyncService.ets');
+    const config = { internalUrl: 'https://internal/2fa/', externalUrl: 'https://external/2fa/', username: 'user',
+      lastEndpointUrl: 'https://internal/2fa/', lastRemoteEtag: item.confirmed };
+    const push = () => WebDavSyncService.push(config, '{}', '{}');
+    if (item.accepted) assert.equal((await push()).etag, item.accepted, item.name);
+    else await assert.rejects(push(), /远端快照已变化|强 ETag/, item.name);
+    const writes = calls.filter(call => call.method === 'PUT' && call.url.endsWith('backup.enc.json'));
+    assert.equal(writes.length, item.condition ? 1 : 0, item.name);
+    if (item.condition) {
+      assert.equal(writes[0].header['If-None-Match'], item.get === 404 ? '*' : undefined, item.name);
+      assert.equal(writes[0].header['If-Match'], item.get === 200 ? item.condition : undefined, item.name);
+    }
+    assert.equal(calls.filter(call => call.url.endsWith('manifest.json')).length, item.accepted ? 1 : 0, item.name);
+    assert.ok(calls.every(call => call.url.startsWith(config.internalUrl)), item.name);
+  }
+});
 
 test('连接测试内网优先、外网兜底；缺目录时创建但不上传备份', async () => {
   const calls = [];
@@ -966,16 +1102,222 @@ test('恢复保存拒绝使用锁定后的空页面；已开始的保存不能�
   assert.deepEqual(page.accounts.map(account => account.id), ['new-session']);
 });
 
+test('备份加解密和 WebDAV 同步按共享向量校验 UTF-8 字节，保留首尾空格', async () => {
+  const { password_length_cases } = JSON.parse(fs.readFileSync(path.resolve(__dirname,
+    '../../../test-vectors/backup-format-cases.json'), 'utf8'));
+  const native = {
+    encodeEncryptedBackup: (_, password) => ({ document: { password } }),
+    decodeEncryptedBackup: (_, password) => ({ payload: { password } }),
+  };
+  const { WebDavSyncCrypto } = fixture({
+    '../core/OtpCore': { rustOkValue: value => value }, '../core/TwoFaRustNative': { default: native },
+  }).load('data/WebDavSyncCrypto.ets');
+  const { page, service } = pageHarness();
+  let pushes = 0;
+  service.push = async () => { pushes++; return {}; };
+  for (const { password, valid } of password_length_cases) {
+    for (const op of ['encrypt', 'decrypt']) {
+      if (valid) assert.equal(JSON.parse(await WebDavSyncCrypto[op]('{}', password)).password, password);
+      else await assert.rejects(WebDavSyncCrypto[op]('{}', password), /8 个 UTF-8 字节/);
+    }
+    const before = pushes;
+    page.syncOutbox = [item('edit')];
+    page.webDavConfig.syncPassword = password;
+    await page.triggerWebDavPush(true);
+    assert.equal(pushes - before, valid ? 1 : 0);
+  }
+});
+
+test('WebDAV 配置保存失败保留输入，重试成功后关闭并擦除密码框，留空沿用已存密码', async () => {
+  const { page } = pageHarness();
+  const messages = [];
+  Object.assign(page.webDavConfig, { internalUrl: 'https://example.test/2fa/', externalUrl: '', username: 'user',
+    password: 'before', syncPassword: 'previous' });
+  page.normalizeWebDavUrl = value => value;
+  page.toast = message => messages.push(message);
+  page.openWebDavDialog();
+  page.webDavPassword = 'new-password';
+  page.webDavSyncPassword = '密码  ';
+  let calls = 0, finish;
+  page.saveAll = () => new Promise(resolve => { calls++; finish = resolve; });
+  const saving = page.submitWebDavConfig();
+  await page.submitWebDavConfig();
+  assert.equal(calls, 1);
+  assert.equal(page.showWebDavDialog, true);
+  finish(false);
+  await saving;
+  assert.equal(page.showWebDavDialog, true);
+  assert.equal(page.webDavPassword, 'new-password');
+  assert.deepEqual(messages, []);
+  page.saveAll = async () => true;
+  await page.submitWebDavConfig();
+  assert.equal(page.showWebDavDialog, false);
+  assert.equal(page.webDavPassword, '');
+  assert.equal(page.webDavSyncPassword, '');
+  page.openWebDavDialog();
+  await page.submitWebDavConfig();
+  assert.equal(page.webDavConfig.password, 'new-password');
+  assert.equal(page.webDavConfig.syncPassword, '密码  ');
+});
+
+test('连接测试与内网导出完成时已切换解锁会话，旧地址和错误均不再显示', async () => {
+  for (const name of ['testConnection', 'pushInternalPlaintextBackup']) {
+    for (const fail of [true, false]) {
+      const { page, service } = pageHarness();
+      const messages = [];
+      Object.assign(page, { reportWebDavStep: m => messages.push(m), toast: m => messages.push(m),
+        createInternalPlaintextBackupFolderName: () => 'folder', createOtpAuthBackupText: () => '',
+        createOtpAccountsBackupJson: () => '', createWebDavPlaintextBackupText: () => '' });
+      page.webDavConfig.internalUrl = 'https://example.test/';
+      service[name] = async () => { if (fail) throw new Error('old'); return 'old'; };
+      if (name === 'testConnection') page.testWebDavConnection();
+      else page.triggerWebDavInternalPlaintextBackup();
+      assert.equal(page.isWebDavSyncing, true);
+      page.clearUnlockedData();
+      page.isUnlocked = true;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(page.isWebDavSyncing, false);
+      assert.deepEqual(messages, []);
+    }
+  }
+});
+
+test('未尝试上传的新增记录不计入上次空队列的失败次数', () => {
+  const { page } = pageHarness();
+  const original = structuredClone(page.syncOutbox);
+  page.markSyncFailure('连接失败', []);
+  assert.deepEqual(page.syncOutbox, original);
+});
+
+function backupFileHarness() {
+  const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
+  const methods = ['openBackupDialog', 'dismissBackupDialog', 'processBackupFile', 'importBackupText',
+    'prepareLocalImportPreview', 'isEncryptedWebDavBackup', 'clearUnlockedData'];
+  const snippets = methods.map(name => {
+    const start = source.search(new RegExp('  private (?:async )?' + name + '\\('));
+    assert.ok(start >= 0, name);
+    return source.slice(start, source.indexOf('\n  private ', start + 1));
+  });
+  const js = ts.transpileModule('class Page {' + snippets.join('\n') + '}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const writes = [], messages = [], encryptedInputs = [];
+  let reads = 0;
+  const file = { OpenMode: {}, openSync: () => ({ fd: 1 }), closeSync() {}, fsyncSync() {},
+    writeSync(_fd, text) { writes.push(text); return Buffer.byteLength(text); },
+    async readText() { reads++; return '{"format":"com.liaofl.2fa.backup"}'; } };
+  const picker = { DocumentViewPicker: class {
+    select() { return Promise.resolve(['source']); }
+    save() { return Promise.resolve(['dest']); }
+  }, DocumentSaveOptions: class {}, DocumentSelectOptions: class {} };
+  const crypto = {
+    async encrypt(text) { encryptedInputs.push(text); return '加密-' + text; },
+    async decrypt(_text, password) { if (password !== 'password') throw new Error('密码错误'); return 'otp-text'; },
+  };
+  const Page = new Function('WebDavSyncCrypto', 'fileIo', 'buffer', 'picker', 'getContext', 'defaultAppData',
+    js + '; return Page;')(crypto, file, Buffer, picker, () => ({}), () => ({ webDavConfig: {} }));
+  const page = Object.assign(new Page(), { isUnlocked: true, isForeground: true, unlockedDataGeneration: 0,
+    backupRequest: 0, hasActiveBackupData: () => true, createBackupFileName: () => 'backup.json',
+    createExportJson: () => '当前快照', toast: message => messages.push(message), parseImportText: () => [{}] });
+  page.openBackupDialog('export');
+  return { page, picker, file, crypto, messages, writes, encryptedInputs, reads: () => reads };
+}
+
+test('取消保存后重试只加密一次，纯空格不能触发明文导出，成功后清空草稿', async () => {
+  const { page, picker, encryptedInputs, writes } = backupFileHarness();
+  page.backupPassword = '        ';
+  await page.processBackupFile();
+  assert.deepEqual(writes, []);
+  const save = picker.DocumentViewPicker.prototype.save;
+  picker.DocumentViewPicker.prototype.save = async () => [];
+  page.backupPassword = '密码ab';
+  await page.processBackupFile();
+  assert.deepEqual(writes, []);
+  assert.equal(page.backupText, '');
+  picker.DocumentViewPicker.prototype.save = save;
+  await page.processBackupFile();
+  assert.deepEqual(encryptedInputs, ['当前快照']);
+  assert.deepEqual(writes, ['加密-当前快照']);
+  assert.equal(page.showBackupDialog, false);
+  assert.equal(page.backupPassword, '');
+});
+
+test('文件选择期间锁定后不自动写入，重新确认加密导出不能退回明文', async () => {
+  const { page, writes } = backupFileHarness();
+  page.backupPassword = 'password';
+  const pending = page.processBackupFile();
+  page.clearUnlockedData();
+  await pending;
+  assert.equal(page.backupPassword, '');
+  assert.equal(page.backupFileUri, 'dest');
+  assert.equal(page.backupRequiresPassword, true);
+  assert.deepEqual(writes, []);
+  page.isUnlocked = true;
+  page.showBackupDialog = true;
+  await page.processBackupFile();
+  assert.deepEqual(writes, []);
+  page.backupPassword = 'password';
+  await page.processBackupFile();
+  assert.deepEqual(writes, ['加密-当前快照']);
+});
+
+test('加密期间锁定或关闭弹窗，迟到的加密结果不能写文件', async () => {
+  for (const cancel of ['clearUnlockedData', 'dismissBackupDialog']) {
+    const { page, crypto, writes } = backupFileHarness();
+    let complete;
+    crypto.encrypt = () => new Promise(resolve => complete = resolve);
+    page.backupPassword = 'password';
+    const pending = page.processBackupFile();
+    await new Promise(resolve => setImmediate(resolve));
+    page[cancel]();
+    page.isUnlocked = true;
+    page.openBackupDialog('export');
+    complete('old');
+    await pending;
+    assert.deepEqual(writes, []);
+    assert.equal(page.showBackupDialog, true);
+  }
+});
+
+test('加密备份密码错误可在原文件上重试，成功后只保留待确认预览', async () => {
+  const { page, reads, messages } = backupFileHarness();
+  page.openBackupDialog('import');
+  await new Promise(resolve => setImmediate(resolve));
+  page.backupPassword = 'incorrect';
+  await page.importBackupText();
+  assert.match(messages.at(-1), /密码错误/);
+  assert.equal(page.showBackupDialog, true);
+  page.backupPassword = 'password';
+  await page.importBackupText();
+  assert.equal(reads(), 1);
+  assert.equal(page.pendingLocalImportText, 'otp-text');
+  assert.equal(page.showBackupDialog, false);
+  assert.equal(page.backupPassword, '');
+  assert.equal(page.backupText, '');
+});
+
+test('文件未写完整或刷新失败不能提示成功，用户可保留当前输入重试', async () => {
+  for (const failure of ['writeSync', 'fsyncSync']) {
+    const { page, file, messages } = backupFileHarness();
+    file[failure] = () => { if (failure === 'writeSync') return 1; throw new Error('disk full'); };
+    page.backupPassword = 'password';
+    await page.processBackupFile();
+    assert.match(messages.at(-1), /保存备份失败/);
+    assert.equal(page.showBackupDialog, true);
+    assert.equal(page.backupPassword, 'password');
+  }
+});
+
 test('本地备份解密期间锁定并重新解锁，旧明文不进入导入预览', async () => {
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
-  const start = source.indexOf('  private importBackupText(');
+  const start = source.indexOf('  private async importBackupText(');
   const snippet = source.slice(start, source.indexOf('\n  private ', start + 1));
   const js = ts.transpileModule(`class Page {${snippet}}`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
   let complete;
   const Page = new Function('WebDavSyncCrypto', `${js}; return Page;`)({ decrypt: () => new Promise(resolve => complete = resolve) });
   const page = new Page();
   let previews = 0;
-  Object.assign(page, { backupText: '{}', backupPassword: 'password', isUnlocked: true, isForeground: true,
+  Object.assign(page, { backupText: '{}', backupPassword: 'password', showBackupDialog: true, backupRequest: 0, isUnlocked: true, isForeground: true,
     unlockedDataGeneration: 0, isEncryptedWebDavBackup: () => true, toast() {}, prepareLocalImportPreview() { previews++; } });
   page.importBackupText();
   page.unlockedDataGeneration++;
@@ -1005,9 +1347,13 @@ function mutationPageHarness(initial = {}) {
   const { defaultAppData } = f.load('data/OtpStore.ets');
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
   const names = ['saveAll', 'currentAppData', 'applyAppData', 'saveAccounts', 'saveVault', 'submitForm',
+    'openUrlForm', 'submitGroupUrl', 'confirmDeleteUrl', 'visibleUrls', 'changedUrlIds', 'addChangedId',
+    'copyGroupUrl', 'groupUrlContentEquals', 'mergeUrls', 'hasPendingLocalChange', 'applyRemotePayload',
+    'mergeVaultTombstones', 'applyVaultTombstones', 'conflictChoice',
     'applyOtpImportPlan', 'importAndLinkOtpText', 'moveToTrash', 'restoreAccount', 'permanentlyDelete',
     'confirmDeleteGroup', 'restoreGroup', 'permanentlyDeleteGroup', 'moveLoginToTrash', 'confirmDeleteLogin',
-    'linkOtpToLogin', 'unlinkOtpFromLogin', 'restoreLogin', 'permanentlyDeleteLogin', 'clearUnlockedData', 'importOtpText'];
+    'linkOtpToLogin', 'unlinkOtpFromLogin', 'isActiveLogin', 'availableOtpAccountsForLogin',
+    'totalLoginCount', 'linkedLoginsForAccount', 'linkableLoginsForAccount', 'linkedOtpAccount', 'visibleAccounts', 'restoreLogin', 'permanentlyDeleteLogin', 'clearUnlockedData', 'importOtpText'];
   const snippets = names.map(name => {
     const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
     assert.ok(start >= 0, name);
@@ -1027,9 +1373,9 @@ function mutationPageHarness(initial = {}) {
     unlockedDataGeneration: 0, lastSavedAppData: structuredClone(data), now: () => 100,
     applyRetentionPolicy() {}, sortAccounts: items => items, sortGroups: items => items,
     sortLogins: items => items, sortUrls: items => items, changedAccountIds: () => ['otp'],
-    changedGroupIds: () => [], changedLoginIds: () => ['login'], changedUrlIds: () => [],
+    changedGroupIds: () => [], changedLoginIds: () => ['login'],
     enqueueSync(operation, _label, entityType, entityId) {
-      this.syncOutbox = this.syncOutbox.concat([{ id: `${this.syncOutbox.length}`, operation, entityType, entityId }]);
+      this.syncOutbox = this.syncOutbox.concat([{ id: `${this.syncOutbox.length}`, operation, entityType, entityId, status: 'PENDING' }]);
     },
     copyAccount: (item, patch) => ({ ...item, ...patch }), copyLogin: (item, patch) => ({ ...item, ...patch }),
     copyGroup: (item, patch) => ({ ...item, ...patch }), accountFromJson: item => item,
@@ -1042,6 +1388,64 @@ function mutationPageHarness(initial = {}) {
   page.applyAppData(data);
   return { page, messages, writes, setSave: fn => save = fn };
 }
+
+test('编辑网站保持顺序，删除只影响目标地址，旧快照不能覆盖待上传编辑或复活已删地址', async () => {
+  const group = { id: 'g', name: 'group', deletedAtEpochSeconds: 0 };
+  const first = { id: 'first', groupId: 'g', label: 'a', url: 'a.test', sortIndex: 0 };
+  const second = { ...first, id: 'second', url: 'b.test', sortIndex: 2 };
+  const login = { id: 'login', groupId: 'g' };
+  const { page, writes } = mutationPageHarness({ vaultGroups: [group], vaultUrls: [first, second], vaultLogins: [login] });
+  Object.assign(page, {
+    changedLoginIds: () => [], newId: () => 'last',
+    filterAccountsByLocalTombstones: a => a, filterGroupsByLocalTombstones: g => g,
+    filterLoginsByLocalTombstones: l => l, mergeAccountsWithChoices: a => a,
+    mergeGroupsWithChoices: g => g, mergeLoginsWithChoices: l => l, applyOtpTombstones: a => a,
+    mergeOtpTombstones: t => t, sanitizeLoginOtpLinks: l => l,
+  });
+  const remote = { accounts: [], vaultGroups: [group], vaultUrls: [first, second], vaultLogins: [login],
+    deletedVaultTombstones: [], deletedOtpTombstones: [] };
+  page.openUrlForm(group, second);
+  page.urlLabelInput = ' edited ';
+  page.urlValueInput = ' ';
+  await page.submitGroupUrl();
+  assert.equal(writes.length, 0);
+  page.urlValueInput = ' new.test ';
+  await page.submitGroupUrl();
+  page.applyRemotePayload(remote, []);
+  assert.deepEqual(page.vaultUrls, [first, { ...second, label: 'edited', url: 'new.test' }]);
+  page.pendingDeleteUrlId = first.id;
+  await page.confirmDeleteUrl(first);
+  assert.equal(writes.at(-1).syncOutbox.at(-1).operation, 'VAULT_URL_DELETE');
+  assert.deepEqual(writes.at(-1).deletedVaultTombstones, [{ entityType: 'URL', entityId: first.id, deletedAtEpochSeconds: 100 }]);
+  page.applyRemotePayload(remote, []);
+  assert.deepEqual(page.vaultUrls.map(item => item.id), ['second']);
+  page.openUrlForm(group);
+  page.urlValueInput = 'last.test';
+  await page.submitGroupUrl();
+  assert.equal(page.vaultUrls.at(-1).sortIndex, 3);
+  page.applyRemotePayload({ ...remote, deletedVaultTombstones: [
+    { entityType: 'URL', entityId: second.id, deletedAtEpochSeconds: 101 },
+  ] }, []);
+  assert.deepEqual(page.vaultUrls.map(item => item.id), ['last']);
+  assert.deepEqual(page.vaultLogins, [login]);
+});
+
+test('网站删除落盘失败回滚地址、墓碑及待同步队列，旧表单不能重建已删地址', async () => {
+  const group = { id: 'g', deletedAtEpochSeconds: 0 };
+  const url = { id: 'u', groupId: 'g', label: 'example', url: 'example.test', sortIndex: 0 };
+  const { page, setSave, writes } = mutationPageHarness({ vaultGroups: [group], vaultUrls: [url] });
+  setSave(async () => { throw new Error('disk full'); });
+  page.pendingDeleteUrlId = url.id;
+  await page.confirmDeleteUrl(url);
+  assert.deepEqual(page.vaultUrls, [url]);
+  assert.deepEqual(page.deletedVaultTombstones, []);
+  assert.deepEqual(page.syncOutbox, []);
+  page.openUrlForm(group, url);
+  page.vaultUrls = [];
+  await page.submitGroupUrl();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(page.vaultUrls, []);
+});
 
 test('连续保存按最后成功快照回滚，全部失败不能保留未落盘编辑', async () => {
   for (const [firstSaved, secondSaved] of [[false, false], [true, false], [false, true], [true, true]]) {
@@ -1092,9 +1496,9 @@ test('OTP 导入保存结束前不提示成功，失败整体回滚，成功才�
 
 test('扫码创建与关联只有一次写入，失败不留孤立 OTP 或半完成的关联', async () => {
   for (const saved of [false, true]) {
-    const login = { id: 'login', deletedAtEpochSeconds: 0, linkedOtpAccountId: '' };
+    const login = { id: 'login', groupId: 'g', deletedAtEpochSeconds: 0, linkedOtpAccountId: '' };
     const account = { id: 'new-otp', secretBase32: 'SECRET', deletedAtEpochSeconds: 0 };
-    const { page, messages, writes, setSave } = mutationPageHarness({ vaultLogins: [login] });
+    const { page, messages, writes, setSave } = mutationPageHarness({ vaultGroups: [{ id: 'g', deletedAtEpochSeconds: 0 }], vaultLogins: [login] });
     page.parseImportText = () => [account];
     setSave(async () => { if (!saved) throw new Error('disk full'); });
     await page.importAndLinkOtpText('otpauth://', login);
@@ -1112,9 +1516,8 @@ test('软删除、恢复、彻底删除及关联保存失败时不报成功，�
   const group = { id: 'group', name: '组', deletedAtEpochSeconds: 0 };
   const login = { id: 'login', groupId: 'group', title: '账号', deletedAtEpochSeconds: 0, linkedOtpAccountId: 'otp' };
   const actions = [page => page.moveToTrash(account), page => page.restoreAccount(account),
-    page => page.permanentlyDelete(account), page => page.confirmDeleteGroup(), page => page.restoreGroup(group),
-    page => page.permanentlyDeleteGroup(group), page => page.confirmDeleteLogin(login),
-    page => page.restoreLogin(login, true), page => page.permanentlyDeleteLogin(login),
+    page => page.confirmDeleteGroup(), page => page.restoreGroup(group), page => page.confirmDeleteLogin(login),
+    page => page.restoreLogin(login, true),
     page => page.linkOtpToLogin(account, login), page => page.unlinkOtpFromLogin(account)];
   for (const action of actions) {
     const { page, messages, setSave } = mutationPageHarness({ otpAccounts: [account], vaultGroups: [group],
@@ -1130,73 +1533,112 @@ test('软删除、恢复、彻底删除及关联保存失败时不报成功，�
   }
 });
 
+test('彻底删除仅接受当前回收站记录，写入失败保留密码、验证码和分组', async () => {
+  for (const [method, field] of [['permanentlyDelete', 'otpAccounts'], ['permanentlyDeleteGroup', 'vaultGroups'],
+    ['permanentlyDeleteLogin', 'vaultLogins']]) {
+    const deleted = { id: 'fixture', deletedAtEpochSeconds: 90 };
+    const h = mutationPageHarness({ [field]: [deleted] });
+    h.setSave(async () => { throw new Error('disk full'); });
+    await h.page[method](deleted);
+    assert.equal(h.writes.length, 1);
+    assert.deepEqual(h.page.currentAppData()[field], [deleted]);
+    const fresh = mutationPageHarness({ [field]: [{ ...deleted, deletedAtEpochSeconds: 0 }] });
+    await fresh.page[method](deleted);
+    assert.equal(fresh.writes.length, 0);
+    assert.match(fresh.messages[0], /回收站内容已变化/);
+  }
+});
+
+test('删除分组后搜索和扫码都不能访问或抢占其中的关联，恢复不会复活单独删除的账号', async () => {
+  const account = { id: 'otp', issuer: 'test', accountName: 'example', secretBase32: 'CODE', deletedAtEpochSeconds: 0 };
+  const group = { id: 'g', deletedAtEpochSeconds: 90 };
+  const owner = { id: 'owner', groupId: 'g', title: 'private', username: 'user', notes: '', linkedOtpAccountId: 'otp', deletedAtEpochSeconds: 0 };
+  const trashed = { ...owner, id: 'deleted', linkedOtpAccountId: '', deletedAtEpochSeconds: 90 };
+  const target = { ...trashed, id: 'new', groupId: 'other', deletedAtEpochSeconds: 0 };
+  const { page, writes, messages } = mutationPageHarness({ otpAccounts: [account],
+    vaultGroups: [group, { id: 'other', deletedAtEpochSeconds: 0 }], vaultLogins: [owner, trashed, target] });
+  page.searchQuery = 'private';
+  assert.deepEqual(page.visibleAccounts(), []);
+  assert.equal(page.linkableLoginsForAccount('otp').length, 1);
+  assert.equal(page.totalLoginCount('g'), 2);
+  assert.equal(page.availableOtpAccountsForLogin('new').length, 0);
+  page.parseImportText = () => [account];
+  await page.importAndLinkOtpText('otpauth://', target);
+  assert.match(messages[0], /已关联其他账号/);
+  await page.linkOtpToLogin(account, target);
+  assert.equal(writes.length, 0);
+  page.restoreGroup(group);
+  assert.equal(page.visibleAccounts().length, 1);
+  assert.equal(page.vaultLogins[1].deletedAtEpochSeconds, 90);
+  page.accounts = [{ ...account, deletedAtEpochSeconds: 91 }];
+  assert.equal(page.linkedOtpAccount(owner), undefined);
+});
+
 function clipboardHarness() {
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
   const start = source.indexOf('  private copySensitiveText(');
   const snippet = source.slice(start, source.indexOf('\n  private ', start + 1));
   const js = ts.transpileModule(`class Page {${snippet}}`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
   const timers = [];
-  let current, reads = 0, clears = 0;
+  let current, reads = 0, clears = 0, version = 0;
   const data = (text, mime = 'text/plain', count = 1) => ({
     getPrimaryText: () => text, getPrimaryMimeType: () => mime, getRecordCount: () => count,
+    getProperty: () => ({}), setProperty: p => assert.equal(p.shareOption, 'local'),
   });
-  const board = { async setData(value) { current = value; },
+  const board = { setDataSync(value) { current = value; version++; }, getChangeCount() { return version; },
     async getData() { reads++; if (current instanceof Error) throw current; return current; },
-    async clearData() { clears++; current = data(''); } };
+    clearDataSync() { clears++; current = data(''); version++; } };
   const Page = new Function('pasteboard', 'setTimeout', `${js}; return Page;`)(
-    { getSystemPasteboard: () => board, createPlainTextData: data, MIMETYPE_TEXT_PLAIN: 'text/plain' },
+    { getSystemPasteboard: () => board, createData: (mime, text) => data(text, mime), MIMETYPE_TEXT_PLAIN: 'text/plain', ShareOption: { LOCALDEVICE: 'local' } },
     (callback, delay) => { assert.equal(delay, 30000); timers.push(callback); });
   const page = new Page();
-  page.clipboardWriteGeneration = 0; page.toast = () => {};
-  return { page, board, data, timers, replace: value => current = value, counts: () => ({ reads, clears }) };
+  page.clipboardWriteGeneration = 0; page.toast = () => {}; page.isUnlocked = true; page.isForeground = true;
+  return { page, board, data, timers, replace: value => { current = value; version++; }, counts: () => ({ reads, clears }) };
 }
 
-test('剪贴板仅清理本次单条纯文本，保留其他应用文本、富文本、多记录或读取失败的内容', async () => {
-  for (const replacement of ['original', 'other', 'rich', 'multiple', 'error']) {
+test('剪贴板不读取内容，仅清理本次复制，保留其余应用写入及版本不可用的内容', async () => {
+  for (const replacement of ['original', 'other', 'same', 'rich', 'multiple', 'error']) {
     const h = clipboardHarness();
     h.page.copySensitiveText('123456', '验证码');
     await Promise.resolve();
+    if (replacement === 'same') h.replace(h.data('123456'));
     if (replacement === 'other') h.replace(h.data('其他应用内容'));
     if (replacement === 'rich') h.replace(h.data('123456', 'text/html'));
     if (replacement === 'multiple') h.replace(h.data('123456', 'text/plain', 2));
-    if (replacement === 'error') h.replace(new Error('permission denied'));
+    if (replacement === 'error') h.board.getChangeCount = () => { throw new Error('unavailable'); };
     h.timers[0]();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(h.counts().clears, replacement === 'original' ? 1 : 0);
+    assert.deepEqual(h.counts(), { reads: 0, clears: replacement === 'original' ? 1 : 0 });
   }
 });
 
-test('读取剪贴板期间本应用又复制时，旧定时器不能清除新内容', async () => {
+test('本应用连续复制相同内容，旧定时器不能清掉新内容', () => {
   const h = clipboardHarness();
-  h.page.copySensitiveText('first', '验证码');
-  await Promise.resolve();
-  let complete;
-  h.board.getData = () => new Promise(resolve => complete = resolve);
+  h.page.copySensitiveText('same', '密码');
+  h.page.copySensitiveText('same', '密码');
   h.timers[0]();
-  h.page.copySensitiveText('second', '验证码');
-  await Promise.resolve();
-  complete(h.data('first'));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.counts().clears, 0);
+  assert.deepEqual(h.counts(), { reads: 0, clears: 0 });
+  h.timers[1]();
+  assert.deepEqual(h.counts(), { reads: 0, clears: 1 });
 });
 
 function lifecyclePageHarness() {
   const { defaultAppData } = fixture().load('data/OtpStore.ets');
   const source = fs.readFileSync(path.join(sourceRoot, 'pages/Index.ets'), 'utf8');
   const names = ['loadAppData', 'clearUnlockedData', 'onForegroundChanged', 'startCameraScan',
-    'startGalleryScan', 'startSystemAuth', 'requestAppUnlock'];
+    'startGalleryScan', 'startSystemAuth', 'requestAppUnlock', 'scheduleAppUnlock'];
   const snippets = names.map(name => {
     const start = source.search(new RegExp(`  private (?:async )?${name}\\(`));
     assert.ok(start >= 0, name);
     return source.slice(start, source.indexOf('\n  private ', start + 1));
   });
   let finishLoad, finishCamera, finishPicker, finishDecode, authCallback;
-  const messages = [], imports = [], linkedImports = [];
+  const messages = [], imports = [], linkedImports = [], timers = [];
   const js = ts.transpileModule(`class Page {${snippets.join('\n')}}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const Page = new Function('OtpStore', 'getContext', 'defaultAppData', 'expireSyncItems',
-    'scanBarcode', 'photoAccessHelper', 'detectBarcode', 'userAuth', `${js}; return Page;`)(
+    'scanBarcode', 'photoAccessHelper', 'detectBarcode', 'userAuth', 'setTimeout', `${js}; return Page;`)(
     { loadAppData: () => new Promise((resolve, reject) => finishLoad = { resolve, reject }), keyProtectionWarning: '' },
     () => ({}), defaultAppData, items => items,
     { startScanForResult: () => new Promise((resolve, reject) => finishCamera = { resolve, reject }) },
@@ -1204,14 +1646,14 @@ function lifecyclePageHarness() {
       PhotoSelectOptions: class {}, PhotoViewMIMETypes: { IMAGE_TYPE: 'image' } },
     { decode: () => new Promise((resolve, reject) => finishDecode = { resolve, reject }) },
     { getUserAuthInstance: () => ({ on(_event, cb) { authCallback = cb; }, off() {}, start() {} }),
-      UserAuthResultCode: { SUCCESS: 0 } });
+      UserAuthResultCode: { SUCCESS: 0 } }, callback => timers.push(callback));
   const page = new Page();
-  Object.assign(page, { isForeground: true, isUnlocked: true, appDataLoaded: true, appDataLoading: false,
+  Object.assign(page, { isForeground: true, isUnlocked: true, appDataLoaded: true, appDataLoading: false, backupFileUri: '',
     unlockedDataGeneration: 0, isAuthPromptVisible: false, now: () => 100, webDavOutboxRetrySeconds: () => 604800,
     sortAccounts: x => x, sortGroups: x => x, sortUrls: x => x, sortLogins: x => x,
-    toast: x => messages.push(x), scheduleAppUnlock() {}, createAuthChallenge: () => new Uint8Array([1]),
+    toast: x => messages.push(x), unlockPromptTimerId: -1, createAuthChallenge: () => new Uint8Array([1]),
     importOtpText: text => imports.push(text), importAndLinkOtpText: (text, login) => linkedImports.push({ text, login }) });
-  return { page, messages, imports, linkedImports, defaultAppData,
+  return { page, messages, imports, linkedImports, defaultAppData, timers,
     load: () => finishLoad, camera: () => finishCamera, picker: () => finishPicker, decode: () => finishDecode,
     auth: () => authCallback };
 }
@@ -1254,6 +1696,36 @@ test('后台不发起解锁；旧系统认证成功不能解锁或触发敏感�
   assert.equal(accepted, 0);
   assert.equal(h.page.isAuthPromptVisible, false);
   assert.equal(h.page.isUnlocked, false);
+});
+
+test('取消首轮解锁后不循环弹窗，仍允许手动重试', () => {
+  const { page, timers } = lifecyclePageHarness();
+  let calls = 0;
+  page.isUnlocked = false;
+  page.requestSystemAuth = () => calls++;
+  page.scheduleAppUnlock();
+  timers.shift()();
+  page.scheduleAppUnlock();
+  assert.equal(timers.length, 0);
+  assert.equal(calls, 1);
+  page.requestAppUnlock();
+  assert.equal(calls, 2);
+});
+
+test('旧认证回调迟到不会关闭新认证', () => {
+  const h = lifecyclePageHarness();
+  let successes = 0;
+  const start = () => h.page.startSystemAuth('test', 'failed', () => successes++, { authTypes: [], trustLevel: 1 }, () => {});
+  start();
+  const stale = h.auth();
+  h.page.clearUnlockedData();
+  start();
+  stale.onResult({ result: 0 });
+  assert.equal(h.page.isAuthPromptVisible, true);
+  assert.equal(successes, 0);
+  h.auth().onResult({ result: 0 });
+  assert.equal(h.page.isAuthPromptVisible, false);
+  assert.equal(successes, 1);
 });
 
 test('相机结果跨锁定会话失效，不能普通导入或关联；当前会话仍正常导入', async () => {

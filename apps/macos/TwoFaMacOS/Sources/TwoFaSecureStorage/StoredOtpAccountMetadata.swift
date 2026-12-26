@@ -2,6 +2,9 @@ import Foundation
 import TwoFaCoreBridge
 
 public struct StoredOtpAccountMetadata: Identifiable, Equatable, Sendable {
+    // 本地 SQLite INTEGER 为有符号 64 位，计数器在入库前按相同上限校验。
+    public static let maximumCounter = UInt64(Int64.max)
+
     public let id: String
     public let issuer: String
     public let accountName: String

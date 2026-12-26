@@ -72,33 +72,49 @@ class VaultRepository(
             ),
         )
         firstUrl?.takeIf { value -> value.trim().isNotEmpty() }?.let { url ->
-            addUrl(groupId = groupId, label = trimmedName, url = url, enqueueSync = false)
+            saveUrl(groupId = groupId, label = trimmedName, url = url, enqueueSync = false)
         }
         enqueueSyncChange("VAULT_GROUP_UPSERT")
         groupId
     }
 
-    suspend fun addUrl(
+    suspend fun saveUrl(
         groupId: String,
         label: String,
         url: String,
+        original: VaultGroupUrl? = null,
         enqueueSync: Boolean = true,
     ) = writeTransaction {
         val trimmedUrl = url.trim()
         require(trimmedUrl.isNotEmpty()) { "网站地址不能为空。" }
-        val trimmedLabel = label.trim().ifBlank { trimmedUrl }
-        dao.upsertUrl(
-            VaultGroupUrlEntity(
-                id = UUID.randomUUID().toString(),
-                groupId = groupId,
-                label = trimmedLabel,
-                url = trimmedUrl,
-                sortIndex = dao.countUrls(groupId),
-            ),
-        )
-        if (enqueueSync) {
-            enqueueSyncChange("VAULT_URL_UPSERT")
+        val group = requireNotNull(dao.getActiveGroup(groupId)) { "分组已不存在。" }
+        // 防止过期的编辑表单覆盖同步变更或重新插入已删除的网站。
+        if (original != null) {
+            require(original.groupId == groupId && dao.getUrl(original.id)?.toDomain() == original) {
+                "网站已变更或删除，请重新打开。"
+            }
         }
+        val entity = VaultGroupUrlEntity(
+            id = original?.id ?: UUID.randomUUID().toString(),
+            groupId = groupId,
+            label = label.trim().ifBlank { group.name },
+            url = trimmedUrl,
+            sortIndex = original?.sortIndex ?: dao.nextUrlIndex(groupId),
+        )
+        if (entity.toDomain() == original) return@writeTransaction
+        dao.upsertUrl(entity)
+        if (enqueueSync) {
+            enqueueSyncChange("VAULT_URL_UPSERT", "VAULT_URL", entity.id)
+        }
+    }
+
+    suspend fun deleteUrl(original: VaultGroupUrl) = writeTransaction {
+        require(dao.getActiveGroup(original.groupId) != null && dao.getUrl(original.id)?.toDomain() == original) {
+            "网站已变更或删除，请重新打开。"
+        }
+        upsertVaultTombstone(VaultTombstoneType.URL, original.id, currentEpochSeconds())
+        dao.deleteUrlById(original.id)
+        enqueueSyncChange("VAULT_URL_DELETE", "VAULT_URL", original.id)
     }
 
     suspend fun addLogin(
@@ -109,6 +125,7 @@ class VaultRepository(
         notes: String,
         linkedOtpAccountIds: List<String>,
     ): String = writeTransaction {
+        require(dao.getActiveGroup(groupId) != null) { "分组已移入回收站或不存在。" }
         val trimmedTitle = title.trim()
         val trimmedUsername = username.trim()
         require(trimmedTitle.isNotEmpty()) { "账号名称不能为空。" }
@@ -133,7 +150,8 @@ class VaultRepository(
                 deletedAtEpochSeconds = null,
             ),
         )
-        linkedOtpAccountIds.firstOrNull { value -> value.isNotBlank() }?.let { otpId ->
+        require(linkedOtpAccountIds.size <= 1) { "每个账号只能关联一个验证码。" }
+        linkedOtpAccountIds.singleOrNull()?.takeIf { it.isNotBlank() }?.let { otpId ->
             linkOtp(loginId = loginId, totpAccountId = otpId, enqueueSync = false)
         }
         enqueueSyncChange("VAULT_LOGIN_UPSERT")
@@ -148,6 +166,7 @@ class VaultRepository(
         notes: String,
         linkedOtpAccountIds: List<String>,
     ) = writeTransaction {
+        require(dao.isLoginActive(login.id)) { "账号已删除或所属分组已移入回收站。" }
         val trimmedTitle = title.trim()
         val trimmedUsername = username.trim()
         require(trimmedTitle.isNotEmpty()) { "账号名称不能为空。" }
@@ -170,8 +189,11 @@ class VaultRepository(
                 deletedAtEpochSeconds = login.deletedAtEpochSeconds,
             ),
         )
-        dao.clearOtpLinks(login.id)
-        linkedOtpAccountIds.firstOrNull { value -> value.isNotBlank() }?.let { otpId ->
+        require(linkedOtpAccountIds.size <= 1) { "每个账号只能关联一个验证码。" }
+        val otpId = linkedOtpAccountIds.singleOrNull()
+        if (otpId.isNullOrBlank()) {
+            dao.clearOtpLinks(login.id)
+        } else {
             linkOtp(loginId = login.id, totpAccountId = otpId, enqueueSync = false)
         }
         enqueueSyncChange("VAULT_LOGIN_UPSERT")
@@ -198,8 +220,8 @@ class VaultRepository(
 
     suspend fun permanentlyDeleteLogin(login: VaultLogin) = writeTransaction {
         val deletedAt = currentEpochSeconds()
+        require(dao.deleteLogin(login.id) == 1) { "账号已恢复或不存在，请刷新回收站。" }
         dao.clearOtpLinks(login.id)
-        dao.deleteLogin(login.id)
         upsertVaultTombstone(
             entityType = VaultTombstoneType.LOGIN,
             entityId = login.id,
@@ -223,6 +245,10 @@ class VaultRepository(
 
     suspend fun deleteGroup(group: VaultGroup) = writeTransaction {
         val deletedAt = currentEpochSeconds()
+        // 对话框打开后同步可能新增密码，空组的免验证入口不能继续执行。
+        require(dao.getActiveGroup(group.id) != null && (group.totalLoginCount > 0 || !dao.hasAnyLogin(group.id))) {
+            "分组内容已变化，请重新确认删除。"
+        }
         dao.moveGroupToTrash(groupId = group.id, deletedAtEpochSeconds = deletedAt)
         upsertVaultTombstone(
             entityType = VaultTombstoneType.GROUP,
@@ -230,7 +256,7 @@ class VaultRepository(
             deletedAtEpochSeconds = deletedAt,
         )
         enqueueSyncChange(
-            operation = if (group.loginCount == 0) "VAULT_GROUP_DELETE" else "VAULT_GROUP_DELETE_WITH_LOGINS",
+            operation = if (group.totalLoginCount == 0) "VAULT_GROUP_DELETE" else "VAULT_GROUP_DELETE_WITH_LOGINS",
             entityType = VaultTombstoneType.GROUP.name,
             entityId = group.id,
         )
@@ -251,8 +277,12 @@ class VaultRepository(
 
     suspend fun permanentlyDeleteGroup(group: VaultGroup) = writeTransaction {
         val deletedAt = currentEpochSeconds()
+        require(group.deletedAtEpochSeconds != null && dao.groupDeletionTime(group.id) == group.deletedAtEpochSeconds) {
+            "分组已变化，请刷新回收站。"
+        }
         val urls = dao.getUrlsByGroupId(group.id)
         val logins = dao.getLoginRowsByGroupId(group.id)
+        require(group.totalLoginCount > 0 || logins.isEmpty()) { "分组内容已变化，请重新确认删除。" }
 
         upsertVaultTombstone(
             entityType = VaultTombstoneType.GROUP,
@@ -290,8 +320,14 @@ class VaultRepository(
         totpAccountId: String,
         enqueueSync: Boolean = true,
     ) = writeTransaction {
+        // 软删除仍保留原关联。扫码、手动选择和过期表单都不能替其他账号解绑。
+        require(dao.isLoginActive(loginId)) { "账号已删除或所属分组已移入回收站。" }
+        val owner = dao.otpOwner(totpAccountId)
+        require(owner == null || owner == loginId) { "此验证码已关联其他账号，请先解除原关联或检查回收站。" }
+        // 只改密码时保留原有软删除关联，新建关联则必须重新核实验证码仍有效。
+        if (owner == loginId) return@writeTransaction
+        require(database.totpAccountDao().isActive(totpAccountId)) { "验证码已删除，请重新选择。" }
         dao.clearOtpLinks(loginId)
-        dao.clearLoginLinksForOtp(totpAccountId)
         dao.insertOtpLink(
             VaultLoginOtpLinkEntity(
                 loginId = loginId,
@@ -332,7 +368,7 @@ class VaultRepository(
         skippedRemoteLoginIds: Set<String> = emptySet(),
         forcedRemoteGroupIds: Set<String> = emptySet(),
         forcedRemoteLoginIds: Set<String> = emptySet(),
-    ) = withContext(Dispatchers.IO) {
+    ) = writeTransaction {
         // 删除墓碑先落库并应用，避免离线删除的分组或账号被旧远端快照复活。
         snapshot.deletedTombstones.forEach { tombstone ->
             upsertVaultTombstone(tombstone)
@@ -349,8 +385,8 @@ class VaultRepository(
                 }
 
                 VaultTombstoneType.LOGIN -> {
-                    dao.clearOtpLinks(tombstone.entityId)
-                    dao.deleteLogin(tombstone.entityId)
+                    // 远端删除只隐藏记录。同步自己的删除标记时也必须保留可恢复的密码及关联。
+                    dao.moveLoginToTrash(tombstone.entityId, tombstone.deletedAtEpochSeconds)
                 }
             }
         }
@@ -385,8 +421,12 @@ class VaultRepository(
                 ),
             )
         }
+        // URL 没有独立更新时间，拉取旧快照时不能覆盖尚未上传的本地编辑。
+        val pendingUrlIds = syncDao?.getPendingOutbox().orEmpty()
+            .filter { it.operation == "VAULT_URL_UPSERT" }.mapNotNull { it.entityId }.toSet()
         snapshot.urls.filter { url ->
             url.id !in deletedUrlIds &&
+                url.id !in pendingUrlIds &&
                 url.id !in skippedRemoteUrlIds &&
                 url.groupId !in deletedGroupIds &&
                 url.groupId !in skippedRemoteGroupIds
@@ -401,7 +441,7 @@ class VaultRepository(
                 ),
             )
         }
-        snapshot.logins.filter { login ->
+        val incomingLogins = snapshot.logins.filter { login ->
             val existing = existingLoginsById[login.id]
             login.id !in deletedLoginIds &&
                 login.id !in skippedRemoteLoginIds &&
@@ -412,7 +452,10 @@ class VaultRepository(
                         existing == null ||
                         login.updatedAtEpochSeconds >= existing.updatedAtEpochSeconds
                 )
-        }.forEach { login ->
+        }
+        // 允许同一批更新互换关联，未参加本次写入的账号仍拥有原验证码。
+        incomingLogins.forEach { dao.clearOtpLinks(it.id) }
+        incomingLogins.forEach { login ->
             val encrypted = secretCipher.encrypt(login.password.toByteArray(Charsets.UTF_8))
             dao.upsertLogin(
                 VaultLoginEntity(
@@ -429,9 +472,8 @@ class VaultRepository(
                     deletedAtEpochSeconds = login.deletedAtEpochSeconds,
                 ),
             )
-            dao.clearOtpLinks(login.id)
-            login.linkedOtpAccountIds.firstOrNull { otpId -> otpId.isNotBlank() }?.let { otpId ->
-                dao.clearLoginLinksForOtp(otpId)
+            login.linkedOtpAccountIds.singleOrNull()?.takeIf { it.isNotBlank() }?.let { otpId ->
+                require(dao.otpOwner(otpId) == null) { "验证码关联与本地账号冲突，请检查原关联和回收站。" }
                 dao.insertOtpLink(VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId))
             }
         }
@@ -478,7 +520,7 @@ class VaultRepository(
             )
         }
         val linkEntities = snapshot.logins.mapNotNull { login ->
-            login.linkedOtpAccountIds.firstOrNull { otpId -> otpId.isNotBlank() }?.let { otpId ->
+            login.linkedOtpAccountIds.singleOrNull()?.let { otpId ->
                 VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId)
             }
         }
@@ -534,6 +576,7 @@ class VaultRepository(
             deletedAtEpochSeconds = deletedAtEpochSeconds,
             urlCount = urlCount,
             loginCount = loginCount,
+            totalLoginCount = totalLoginCount,
             otpCount = otpCount,
         )
 
@@ -654,6 +697,7 @@ class VaultRepository(
             "VAULT_GROUP_PERMANENT_DELETE" -> "彻底删除密码库分组"
             "VAULT_GROUP_PERMANENT_DELETE_WITH_LOGINS" -> "彻底删除密码库分组和组内账号"
             "VAULT_URL_UPSERT" -> "保存网站地址"
+            "VAULT_URL_DELETE" -> "删除网站地址"
             "VAULT_LOGIN_UPSERT" -> "保存账号密码"
             "VAULT_LOGIN_DELETE" -> "删除账号密码"
             "VAULT_LOGIN_RESTORE" -> "恢复账号密码"

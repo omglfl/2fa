@@ -1,9 +1,10 @@
+import { buffer } from '@kit.ArkTS';
 import { rustOkValue } from '../core/OtpCore';
 import twofaRust from '../core/TwoFaRustNative';
 
 type CryptoStepReporter = (message: string) => void;
 
-const MIN_PASSWORD_LENGTH = 8;
+const MIN_PASSWORD_BYTES = 8;
 const WEBDAV_SYNC_PLAINTEXT_FORMAT = 'com.liaofl.2fa.webdav-sync.plaintext';
 
 export class WebDavSyncCrypto {
@@ -30,8 +31,8 @@ export class WebDavSyncCrypto {
 }
 
 function validatePassword(password: string): void {
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    throw new Error('加密密码至少需要 8 个字符。');
+  if (buffer.byteLength(password) < MIN_PASSWORD_BYTES) {
+    throw new Error('加密密码至少需要 8 个 UTF-8 字节。');
   }
 }
 

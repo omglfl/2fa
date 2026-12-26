@@ -38,6 +38,9 @@ interface TotpAccountDao {
     @Query("SELECT * FROM totp_accounts ORDER BY sort_index ASC, issuer ASC, account_name ASC")
     suspend fun getAllIncludingDeleted(): List<TotpAccountEntity>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM totp_accounts WHERE id = :id AND deleted_at_epoch_seconds IS NULL)")
+    suspend fun isActive(id: String): Boolean
+
     @Query("SELECT COUNT(*) FROM totp_accounts WHERE deleted_at_epoch_seconds IS NULL")
     suspend fun count(): Int
 
@@ -74,8 +77,15 @@ interface TotpAccountDao {
     )
     suspend fun incrementHotpCounter(id: String, updatedAtEpochSeconds: Long): Int
 
-    @Query("DELETE FROM totp_accounts WHERE id = :id")
-    suspend fun deleteById(id: String)
+    @Query("DELETE FROM totp_accounts WHERE id = :id AND deleted_at_epoch_seconds IS NOT NULL")
+    suspend fun deleteById(id: String): Int
+
+    @Query("""
+        DELETE FROM vault_login_otp_links WHERE totp_account_id IN (
+            SELECT id FROM totp_accounts WHERE deleted_at_epoch_seconds < :cutoffEpochSeconds
+        )
+    """)
+    suspend fun deleteExpiredOtpLinks(cutoffEpochSeconds: Long)
 
     @Query("DELETE FROM totp_accounts")
     suspend fun clearAll()

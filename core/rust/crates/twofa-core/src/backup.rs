@@ -45,6 +45,10 @@ pub fn detect_backup_import_format(text: &str) -> CoreResult<BackupImportFormat>
     let object = root.as_object().ok_or(CoreError::UnsupportedBackupFormat)?;
     match object.get("format").and_then(Value::as_str) {
         Some(ENCRYPTED_FORMAT) => Ok(BackupImportFormat::EncryptedJson),
+        // 早期 macOS 把完整密码库写在 OTP 备份容器内，不能只提取 accounts。
+        Some(PLAINTEXT_FORMAT) if root.pointer("/payload/vault").is_some() => {
+            Ok(BackupImportFormat::FullPlaintextJson)
+        }
         Some(PLAINTEXT_FORMAT) => Ok(BackupImportFormat::PlaintextJson),
         Some(WEBDAV_SYNC_FORMAT) => Ok(BackupImportFormat::FullEncryptedJson),
         Some(WEBDAV_SYNC_PLAINTEXT_FORMAT) => Ok(BackupImportFormat::FullPlaintextJson),
@@ -226,8 +230,10 @@ pub fn export_webdav_plaintext_backup(
 pub fn decode_webdav_plaintext_backup(text: &str) -> CoreResult<WebDavSyncSnapshot> {
     let root = parse_json_value(text)?;
     let object = root.as_object().ok_or(CoreError::InvalidBackupPayload)?;
-    if object.get("format").and_then(Value::as_str) != Some(WEBDAV_SYNC_PLAINTEXT_FORMAT) {
-        return Err(CoreError::UnsupportedBackupFormat);
+    match object.get("format").and_then(Value::as_str) {
+        Some(WEBDAV_SYNC_PLAINTEXT_FORMAT) => {}
+        Some(PLAINTEXT_FORMAT) if root.pointer("/payload/vault").is_some() => {}
+        _ => return Err(CoreError::UnsupportedBackupFormat),
     }
     require_version(object)?;
     parse_webdav_payload(
@@ -413,12 +419,18 @@ fn parse_webdav_payload(payload: &Map<String, Value>) -> CoreResult<WebDavSyncSn
         })
         .transpose()?
         .unwrap_or_default();
-    let vault = payload
-        .get("vault")
-        .and_then(Value::as_object)
-        .map(vault_snapshot_from_json)
-        .transpose()?
-        .unwrap_or_default();
+    let vault = match payload.get("vault") {
+        Some(value) => {
+            let object = value.as_object().ok_or(CoreError::InvalidBackupPayload)?;
+            for key in ["groups", "urls", "logins", "deleted_vault_tombstones"] {
+                if object.get(key).is_some_and(|items| !items.is_array()) {
+                    return Err(CoreError::InvalidBackupPayload);
+                }
+            }
+            vault_snapshot_from_json(object)?
+        }
+        None => VaultSyncSnapshot::default(),
+    };
 
     Ok(WebDavSyncSnapshot {
         accounts,

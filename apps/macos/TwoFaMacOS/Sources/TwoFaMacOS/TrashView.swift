@@ -28,54 +28,34 @@ struct TrashView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            LibrarySheetHeader(title: "验证码回收站", symbol: "trash") { dismiss() }
+            Divider()
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("回收站")
-                        .font(.system(size: 18, weight: .semibold))
-                    Text("删除的账号不会出现在验证码列表中")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Text(selectedIDs.isEmpty ? "已删除 \(items.count) 个账号" : "已选择 \(selectedIDs.count) 个账号")
+                    .font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                Button {
+                Button(selectedIDs.count == items.count && !items.isEmpty ? "取消全选" : "全选") {
                     selectedIDs = selectedIDs.count == items.count ? [] : Set(items.map(\.id))
-                } label: {
-                    Text(selectedIDs.count == items.count && !items.isEmpty ? "取消全选" : "全选")
-                }
-                .disabled(items.isEmpty)
+                }.buttonStyle(.borderless).disabled(items.isEmpty)
             }
-            .padding(18)
-
+            .padding(.horizontal, 20)
+            .frame(height: 40)
             Divider()
             ZStack {
                 List(items) { item in
                     Toggle(isOn: selectionBinding(id: item.id)) {
-                        HStack {
-                            Image(systemName: "trash")
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.issuer)
-                                    .font(.system(size: 13, weight: .medium))
-                                Text(item.accountName)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(item.tokenType.rawValue)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
+                        LibraryAccountLabel(issuer: item.issuer, accountName: item.accountName,
+                                            badge: item.tokenType.rawValue.uppercased())
                     }
+                    .toggleStyle(.checkbox)
                 }
+                .listStyle(.inset)
                 .opacity(items.isEmpty ? 0 : 1)
 
                 if items.isEmpty && !isLoading {
-                    VStack(spacing: 8) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.secondary)
-                        Text("回收站为空")
-                            .foregroundStyle(.secondary)
+                    LibraryEmptyState(symbol: "trash", title: "回收站为空",
+                                      message: "删除的验证码账号会暂时保留在这里。") {
+                        Button("返回") { dismiss() }
                     }
                 }
                 if isLoading {
@@ -84,25 +64,23 @@ struct TrashView: View {
                 }
             }
 
-            Divider()
-            HStack {
-                Button("彻底删除", role: .destructive) {
-                    confirmsPermanentDeletion = true
+            if !items.isEmpty {
+                LibraryFooter {
+                    Button("彻底删除…", role: .destructive) { confirmsPermanentDeletion = true }
+                        .disabled(selectedIDs.isEmpty)
+                    Spacer()
+                    Button(selectedIDs.isEmpty ? "恢复所选" : "恢复 \(selectedIDs.count) 个账号") {
+                        onRestore(selectedIDs)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedIDs.isEmpty)
                 }
-                .disabled(selectedIDs.isEmpty)
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("恢复") {
-                    onRestore(selectedIDs)
-                    selectedIDs.removeAll()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedIDs.isEmpty)
             }
-            .padding(16)
         }
-        .frame(width: 520, height: 500)
+        .disabled(isLoading)
+        .interactiveDismissDisabled(isLoading)
+        .frame(width: 540, height: 500)
+        .background(LibraryStyle.sheetBackground)
         .onAppear(perform: onRefresh)
         .onChange(of: items) { updatedItems in
             selectedIDs.formIntersection(updatedItems.map(\.id))
@@ -114,11 +92,10 @@ struct TrashView: View {
         ) {
             Button("彻底删除 \(selectedIDs.count) 个账号", role: .destructive) {
                 onPermanentlyDelete(selectedIDs)
-                selectedIDs.removeAll()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("此操作无法撤销，账号 secret 将从本机数据库永久移除。")
+            Text("此操作无法撤销，账号密钥将从本机数据库永久移除。")
         }
     }
 

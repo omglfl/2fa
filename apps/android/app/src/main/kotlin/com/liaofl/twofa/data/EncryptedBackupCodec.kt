@@ -58,12 +58,16 @@ object EncryptedBackupCodec {
             .toString(2)
     }
 
-    fun decrypt(json: String, password: String): List<TotpAccount> {
+    fun decrypt(json: String, password: String): List<TotpAccount> =
+        decodeAccounts(decryptPayloadJson(json, password))
+
+    // 解密后才能区分普通 OTP 备份和旧版 macOS 含 vault 的完整备份。
+    internal fun decryptPayloadJson(json: String, password: String): JSONObject {
         validatePassword(password)
 
         try {
             RustOtpCore.decodeEncryptedPayloadOrNull(documentJson = json, password = password)?.let { payloadJson ->
-                return payloadJson.toAccounts()
+                return payloadJson
             }
 
             val container = JSONObject(json)
@@ -87,7 +91,7 @@ object EncryptedBackupCodec {
                 key = key,
                 nonce = cipherInfo.getString("nonce").fromBase64(),
             )
-            return JSONObject(payload.toString(Charsets.UTF_8)).toAccounts()
+            return JSONObject(payload.toString(Charsets.UTF_8))
         } catch (error: JSONException) {
             throw IllegalArgumentException("备份文件不是合法 JSON。", error)
         } catch (error: IllegalArgumentException) {
@@ -147,13 +151,17 @@ object EncryptedBackupCodec {
         )
     }
 
-    private fun JSONObject.toAccounts(): List<TotpAccount> {
-        val accounts = getJSONArray("accounts")
-        return buildList {
+    internal fun decodeAccounts(payload: JSONObject): List<TotpAccount> = try {
+        val accounts = payload.getJSONArray("accounts")
+        buildList {
             for (index in 0 until accounts.length()) {
                 add(accounts.getJSONObject(index).toAccount())
             }
         }
+    } catch (error: JSONException) {
+        throw IllegalArgumentException("备份账号数据不完整。", error)
+    } catch (error: java.time.format.DateTimeParseException) {
+        throw IllegalArgumentException("备份账号时间格式错误。", error)
     }
 
     private fun JSONObject.optInstantEpochSeconds(name: String): Long =
@@ -194,7 +202,7 @@ object EncryptedBackupCodec {
     }
 
     private fun validatePassword(password: String) {
-        require(password.length >= MIN_PASSWORD_LENGTH) { "备份密码至少需要 8 个字符。" }
+        require(password.toByteArray(Charsets.UTF_8).size >= MIN_PASSWORD_BYTES) { "备份密码至少需要 8 个 UTF-8 字节。" }
     }
 
     private fun randomBytes(size: Int): ByteArray =
@@ -219,7 +227,7 @@ object EncryptedBackupCodec {
     private const val GCM_TAG_BYTES = 16
     private const val KDF_ITERATIONS = 600_000
     private const val KDF_NAME = "PBKDF2-HMAC-SHA256"
-    private const val MIN_PASSWORD_LENGTH = 8
+    private const val MIN_PASSWORD_BYTES = 8
     private const val NONCE_BYTES = 12
     private const val SALT_BYTES = 16
     private const val VERSION = 1

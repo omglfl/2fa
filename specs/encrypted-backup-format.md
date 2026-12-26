@@ -67,7 +67,7 @@
 
 ## 基于密码的加密
 
-MVP 使用用户提供的备份密码进行加密。
+MVP 使用用户提供的备份密码进行加密。备份密码和 WebDAV 同步加密密码按原值的 UTF-8 编码校验，最少 8 字节，不裁剪首尾空格。长度边界见 `test-vectors/backup-format-cases.json` 的 `password_length_cases`。
 
 默认参数：
 

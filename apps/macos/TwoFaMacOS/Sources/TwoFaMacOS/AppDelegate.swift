@@ -9,6 +9,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 菜单栏应用保持后台常驻，不占用程序坞位置。
         NSApp.setActivationPolicy(.accessory)
         autoSyncCoordinator.start()
+
+        // 用户手动启动菜单栏应用时主动显示主窗口，登录项自启动仍保持静默。
+        let launchReason = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+        guard launchReason != OSType(keyAELaunchedAsLogInItem) else { return }
+        DispatchQueue.main.async { [weak self] in
+            // 通过 otpauth URL 启动时，打开事件可能已创建窗口。
+            guard let self, self.mainWindowController == nil else { return }
+            self.showMainWindow()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ExpiringClipboard.clearIfOwned()
     }
 
     func showMainWindow() {

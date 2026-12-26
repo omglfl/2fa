@@ -19,11 +19,12 @@ interface VaultDao {
             g.updated_at_epoch_seconds AS updatedAtEpochSeconds,
             g.deleted_at_epoch_seconds AS deletedAtEpochSeconds,
             COUNT(DISTINCT u.id) AS urlCount,
-            COUNT(DISTINCT l.id) AS loginCount,
-            COUNT(DISTINCT link.totp_account_id) AS otpCount
+            COUNT(DISTINCT CASE WHEN l.deleted_at_epoch_seconds IS NULL THEN l.id END) AS loginCount,
+            COUNT(DISTINCT l.id) AS totalLoginCount,
+            COUNT(DISTINCT CASE WHEN l.deleted_at_epoch_seconds IS NULL THEN link.totp_account_id END) AS otpCount
         FROM vault_groups g
         LEFT JOIN vault_group_urls u ON u.group_id = g.id
-        LEFT JOIN vault_logins l ON l.group_id = g.id AND l.deleted_at_epoch_seconds IS NULL
+        LEFT JOIN vault_logins l ON l.group_id = g.id
         LEFT JOIN vault_login_otp_links link ON link.login_id = l.id
         WHERE g.deleted_at_epoch_seconds IS NULL
         GROUP BY g.id
@@ -42,11 +43,12 @@ interface VaultDao {
             g.updated_at_epoch_seconds AS updatedAtEpochSeconds,
             g.deleted_at_epoch_seconds AS deletedAtEpochSeconds,
             COUNT(DISTINCT u.id) AS urlCount,
-            COUNT(DISTINCT l.id) AS loginCount,
-            COUNT(DISTINCT link.totp_account_id) AS otpCount
+            COUNT(DISTINCT CASE WHEN l.deleted_at_epoch_seconds IS NULL THEN l.id END) AS loginCount,
+            COUNT(DISTINCT l.id) AS totalLoginCount,
+            COUNT(DISTINCT CASE WHEN l.deleted_at_epoch_seconds IS NULL THEN link.totp_account_id END) AS otpCount
         FROM vault_groups g
         LEFT JOIN vault_group_urls u ON u.group_id = g.id
-        LEFT JOIN vault_logins l ON l.group_id = g.id AND l.deleted_at_epoch_seconds IS NULL
+        LEFT JOIN vault_logins l ON l.group_id = g.id
         LEFT JOIN vault_login_otp_links link ON link.login_id = l.id
         WHERE g.deleted_at_epoch_seconds IS NOT NULL
         GROUP BY g.id
@@ -58,8 +60,14 @@ interface VaultDao {
     @Query("SELECT COUNT(*) FROM vault_groups WHERE deleted_at_epoch_seconds IS NULL")
     suspend fun countGroups(): Int
 
-    @Query("SELECT COUNT(*) FROM vault_group_urls WHERE group_id = :groupId")
-    suspend fun countUrls(groupId: String): Int
+    @Query("SELECT * FROM vault_groups WHERE id = :groupId AND deleted_at_epoch_seconds IS NULL")
+    suspend fun getActiveGroup(groupId: String): VaultGroupEntity?
+
+    @Query("SELECT * FROM vault_group_urls WHERE id = :urlId")
+    suspend fun getUrl(urlId: String): VaultGroupUrlEntity?
+
+    @Query("SELECT COALESCE(MAX(sort_index), -1) + 1 FROM vault_group_urls WHERE group_id = :groupId")
+    suspend fun nextUrlIndex(groupId: String): Int
 
     @Query("SELECT COUNT(*) FROM vault_logins WHERE group_id = :groupId AND deleted_at_epoch_seconds IS NULL")
     suspend fun countLogins(groupId: String): Int
@@ -88,7 +96,13 @@ interface VaultDao {
     )
     fun observeUrls(groupId: String): Flow<List<VaultGroupUrlEntity>>
 
-    @Query("SELECT * FROM vault_group_urls ORDER BY sort_index ASC, label ASC, url ASC")
+    @Query(
+        """
+        SELECT u.* FROM vault_group_urls u
+        INNER JOIN vault_groups g ON g.id = u.group_id AND g.deleted_at_epoch_seconds IS NULL
+        ORDER BY u.sort_index ASC, u.label ASC, u.url ASC
+        """,
+    )
     fun observeAllUrls(): Flow<List<VaultGroupUrlEntity>>
 
     @Query("SELECT * FROM vault_group_urls WHERE group_id = :groupId ORDER BY sort_index ASC, label ASC, url ASC")
@@ -226,7 +240,22 @@ interface VaultDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLogin(login: VaultLoginEntity)
 
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    @Query("SELECT login_id FROM vault_login_otp_links WHERE totp_account_id = :otpId")
+    suspend fun otpOwner(otpId: String): String?
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM vault_logins l JOIN vault_groups g ON g.id = l.group_id
+            WHERE l.id = :loginId AND l.deleted_at_epoch_seconds IS NULL AND g.deleted_at_epoch_seconds IS NULL)
+    """)
+    suspend fun isLoginActive(loginId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM vault_logins WHERE group_id = :groupId)")
+    suspend fun hasAnyLogin(groupId: String): Boolean
+
+    @Query("SELECT deleted_at_epoch_seconds FROM vault_groups WHERE id = :groupId")
+    suspend fun groupDeletionTime(groupId: String): Long?
+
+    @Insert
     suspend fun insertOtpLink(link: VaultLoginOtpLinkEntity)
 
     @Query("DELETE FROM vault_login_otp_links WHERE login_id = :loginId")
@@ -291,8 +320,8 @@ interface VaultDao {
     )
     suspend fun restoreGroupById(groupId: String, updatedAtEpochSeconds: Long)
 
-    @Query("DELETE FROM vault_logins WHERE id = :loginId")
-    suspend fun deleteLogin(loginId: String)
+    @Query("DELETE FROM vault_logins WHERE id = :loginId AND deleted_at_epoch_seconds IS NOT NULL")
+    suspend fun deleteLogin(loginId: String): Int
 
     @Query("DELETE FROM vault_logins WHERE group_id = :groupId")
     suspend fun deleteLoginsByGroupId(groupId: String)
@@ -350,6 +379,7 @@ data class VaultGroupRow(
     val deletedAtEpochSeconds: Long?,
     val urlCount: Int,
     val loginCount: Int,
+    val totalLoginCount: Int,
     val otpCount: Int,
 )
 

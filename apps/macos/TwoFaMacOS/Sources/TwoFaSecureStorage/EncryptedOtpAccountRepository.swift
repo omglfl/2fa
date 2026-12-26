@@ -6,18 +6,13 @@ public actor EncryptedOtpAccountRepository {
     private let database: OtpDatabase
     private let cipher: AccountSecretCipher
 
-    public init(databaseURL: URL? = nil) throws {
-        let resolvedDatabaseURL: URL
-        if let databaseURL {
-            resolvedDatabaseURL = databaseURL
-        } else {
-            resolvedDatabaseURL = Self.defaultDatabaseURL()
-        }
-        let keyData = try KeychainMasterKeyStore().loadOrCreateKeyData()
-        let resolvedCipher = try AccountSecretCipher(keyData: keyData)
-        let resolvedDatabase = try OtpDatabase(url: resolvedDatabaseURL)
-        cipher = resolvedCipher
-        database = resolvedDatabase
+    public init(databaseURL: URL? = nil, automaticSync: Bool = false) throws {
+        let database = try OtpDatabase(url: databaseURL ?? Self.defaultDatabaseURL())
+        let key = try KeychainMasterKeyStore().loadKey(
+            for: database, access: automaticSync ? .automatic : .userInitiated
+        )
+        cipher = try AccountSecretCipher(keyData: key)
+        self.database = database
     }
 
     public init(databaseURL: URL, masterKeyData: Data) throws {
@@ -65,19 +60,48 @@ public actor EncryptedOtpAccountRepository {
         }
     }
 
-    public func importAccounts(_ accounts: [CoreOtpAccount]) throws {
-        // 所有账号已在 Rust core 完成格式和密文校验后才进入持久化阶段。
-        for account in accounts {
-            try save(account)
+    public func duplicateImportIndices(in candidates: [CoreOtpAccount]) throws -> Set<Int> {
+        struct Name: Hashable {
+            let issuer: String
+            let account: String
+
+            init(_ issuer: String, _ account: String) {
+                self.issuer = issuer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                self.account = account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
         }
+
+        // 同名账号可有不同密钥。仅解密名称匹配的本地记录，比较密钥摘要，预览层不接触原有密钥。
+        let names = Set(candidates.map { Name($0.issuer, $0.accountName) })
+        var known: [Name: Set<String>] = [:]
+        for item in try database.listMetadata(deleted: false) {
+            let name = Name(item.issuer, item.accountName)
+            guard names.contains(name), let stored = try loadAccount(id: item.id) else { continue }
+            known[name, default: []].insert(try Self.secretHash(stored.secretBase32))
+        }
+        var duplicates = Set<Int>()
+        for (index, item) in candidates.enumerated() {
+            let name = Name(item.issuer, item.accountName)
+            if try !known[name, default: []].insert(Self.secretHash(item.secretBase32)).inserted {
+                duplicates.insert(index)
+            }
+        }
+        return duplicates
+    }
+
+    public func importAccounts(_ accounts: [CoreOtpAccount]) throws {
+        guard !accounts.isEmpty else { return }
+        // 整批加密并在同一个事务中写入。任一条失败时预览可安全重试。
+        let encrypted = try accounts.map { ($0, try cipher.encrypt($0.secretBase32)) }
+        try database.importAtomically(accounts: encrypted, groups: [], urls: [], logins: [])
+        notifyDataChanged()
     }
 
     public func moveToTrash(id: String, at date: Date = Date()) throws {
         guard let account = try loadAccount(id: id) else {
             throw SecureStorageError.invalidStoredAccount
         }
-        let secret = try decodeBase32(account.secretBase32)
-        let secretHash = SHA256.hash(data: secret).map { String(format: "%02x", $0) }.joined()
+        let secretHash = try Self.secretHash(account.secretBase32)
         try database.moveToTrash(
             id: id, secretHash: secretHash, timestamp: timestamp(from: date)
         )
@@ -85,12 +109,22 @@ public actor EncryptedOtpAccountRepository {
     }
 
     public func restore(id: String, at date: Date = Date()) throws {
-        try database.restore(id: id, timestamp: timestamp(from: date))
+        try restore(ids: [id], at: date)
+    }
+
+    public func restore(ids: Set<String>, at date: Date = Date()) throws {
+        guard !ids.isEmpty else { return }
+        try database.restore(ids: ids, timestamp: timestamp(from: date))
         notifyDataChanged()
     }
 
     public func permanentlyDelete(id: String) throws {
-        try database.permanentlyDelete(id: id)
+        try permanentlyDelete(ids: [id])
+    }
+
+    public func permanentlyDelete(ids: Set<String>) throws {
+        guard !ids.isEmpty else { return }
+        try database.permanentlyDelete(ids: ids)
         notifyDataChanged()
     }
 
@@ -121,8 +155,8 @@ public actor EncryptedOtpAccountRepository {
         try database.listSyncOutbox()
     }
 
-    public func markSyncSucceeded() throws {
-        try database.clearSyncOutbox()
+    public func markSyncSucceeded(uploadedIDs: [String]) throws {
+        try database.clearSyncOutbox(uploadedIDs: uploadedIDs)
     }
 
     public func clearExpiredSyncOutbox() throws {
@@ -134,10 +168,10 @@ public actor EncryptedOtpAccountRepository {
         try database.pruneTombstones(before: timestamp(from: cutoff))
     }
 
-    public func markSyncFailed(_ message: String, at date: Date = Date()) throws {
+    public func markSyncFailed(_ message: String, attemptedIDs: [String], at date: Date = Date()) throws {
         let cutoff = date.addingTimeInterval(-7 * 24 * 60 * 60)
         try database.recordSyncFailure(
-            message: message, timestamp: timestamp(from: date), cutoff: timestamp(from: cutoff)
+            attemptedIDs: attemptedIDs, message: message, timestamp: timestamp(from: date), cutoff: timestamp(from: cutoff)
         )
     }
 
@@ -151,7 +185,8 @@ public actor EncryptedOtpAccountRepository {
         )
     }
 
-    private func decodeBase32(_ value: String) throws -> Data {
+    // 本地删除和跨设备删除需要按相同的原始密钥识别不同 ID 的 OTP。
+    static func secretHash(_ value: String) throws -> String {
         let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
         let lookup = Dictionary(uniqueKeysWithValues: alphabet.enumerated().map { ($0.element, $0.offset) })
         var buffer = 0
@@ -168,7 +203,7 @@ public actor EncryptedOtpAccountRepository {
             }
         }
         guard !bytes.isEmpty else { throw SecureStorageError.invalidStoredAccount }
-        return Data(bytes)
+        return SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
     }
 
     private nonisolated static func defaultDatabaseURL() -> URL {

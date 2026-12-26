@@ -1,8 +1,24 @@
 import AppKit
+import Combine
 import Foundation
 import TwoFaCoreBridge
 import TwoFaSecureStorage
 import UniformTypeIdentifiers
+
+// 本地备份和 WebDAV 都需要多轮密码派生，不能阻塞主线程上的输入与验证码刷新。
+extension TwoFaCoreBridge {
+    func encryptInBackground(payloadJSON: String, password: String) async throws -> String {
+        try await Task.detached(priority: Task.currentPriority) {
+            try encodeEncryptedBackup(payloadJSON: payloadJSON, password: password)
+        }.value
+    }
+
+    func decryptInBackground(documentJSON: String, password: String) async throws -> String {
+        try await Task.detached(priority: Task.currentPriority) {
+            try decodeEncryptedBackup(documentJSON: documentJSON, password: password)
+        }.value
+    }
+}
 
 struct BackupImportPreview: Identifiable {
     let id = UUID()
@@ -17,6 +33,7 @@ final class BackupViewModel: ObservableObject {
     @Published var password = ""
     @Published var passwordConfirmation = ""
     @Published var importPassword = ""
+    @Published var importFileName: String?
     @Published var pendingEncryptedDocument: String?
     @Published var preview: BackupImportPreview?
     @Published var statusMessage: String?
@@ -24,11 +41,25 @@ final class BackupViewModel: ObservableObject {
     @Published var isWorking = false
 
     private let bridge = TwoFaCoreBridge()
+    private var operationTask: Task<Void, Never>?
+    private var lockObserver: AnyCancellable?
     private var repository: EncryptedOtpAccountRepository?
     private var vaultRepository: EncryptedVaultRepository?
     private var atomicRestoreRepository: AtomicRestoreRepository?
 
     init() {
+        // 关闭页面的动画可能晚于锁定，立即丢弃密码与待导入的明文，并禁止旧任务继续写入。
+        lockObserver = NotificationCenter.default.publisher(for: .libraryDidLock).sink { [weak self] _ in
+            guard let self else { return }
+            self.operationTask?.cancel()
+            self.password = ""
+            self.passwordConfirmation = ""
+            self.importPassword = ""
+            self.pendingEncryptedDocument = nil
+            self.preview = nil
+            self.importFileName = nil
+            self.errorMessage = nil
+        }
         do {
             repository = try EncryptedOtpAccountRepository()
             vaultRepository = try EncryptedVaultRepository()
@@ -38,141 +69,121 @@ final class BackupViewModel: ObservableObject {
         }
     }
 
-    func exportEncrypted() {
-        guard !password.isEmpty else { errorMessage = "请输入备份密码"; return }
-        guard password == passwordConfirmation else { errorMessage = "两次输入的密码不一致"; return }
-        guard let destination = saveURL(defaultName: "2fa-backup.json") else { return }
+    // 和共享 core 一致，按 UTF-8 字节数校验新密码。
+    var passwordTooShort: Bool { password.utf8.count < 8 }
+
+    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !isWorking else { return }
         isWorking = true
-        Task {
+        statusMessage = nil
+        errorMessage = nil
+        operationTask = Task {
+            defer { isWorking = false }
+            guard !Task.isCancelled else { return }
             do {
-                let payload = try await exportPayload()
-                let document = try bridge.encodeEncryptedBackup(
-                    payloadJSON: try Self.encode(payload), password: password
-                )
-                try Data(document.utf8).write(to: destination, options: .atomic)
-                password = ""
-                passwordConfirmation = ""
-                statusMessage = Self.exportMessage(payload)
+                try await operation()
             } catch {
-                errorMessage = error.localizedDescription
+                if !Task.isCancelled { errorMessage = error.localizedDescription }
             }
-            isWorking = false
+        }
+    }
+
+    func exportEncrypted() {
+        guard !passwordTooShort else { errorMessage = "备份密码至少需要 8 个字节"; return }
+        guard password == passwordConfirmation else { errorMessage = "两次输入的密码不一致"; return }
+        perform {
+            guard let destination = await self.saveURL(defaultName: "2fa-backup.json") else { return }
+            let payload = try await self.exportPayload()
+            let document = try await self.bridge.encryptInBackground(
+                payloadJSON: try Self.encode(payload), password: self.password
+            )
+            try Task.checkCancellation()
+            try Data(document.utf8).write(to: destination, options: .atomic)
+            self.password = ""
+            self.passwordConfirmation = ""
+            self.statusMessage = Self.exportMessage(payload)
         }
     }
 
     func exportPlaintext() {
-        guard let destination = saveURL(defaultName: "2fa-backup-plaintext.json") else { return }
-        isWorking = true
-        Task {
-            do {
-                let payload = try await exportPayload()
-                try Self.prettyEncoder.encode(PlaintextBackupDocument(payload: payload))
-                    .write(to: destination, options: .atomic)
-                statusMessage = Self.exportMessage(payload)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
+        perform {
+            guard let destination = await self.saveURL(defaultName: "2fa-backup-plaintext.json") else { return }
+            let payload = try await self.exportPayload()
+            try Task.checkCancellation()
+            try Self.prettyEncoder.encode(PlaintextBackupDocument(payload: payload))
+                .write(to: destination, options: .atomic)
+            self.statusMessage = Self.exportMessage(payload)
         }
     }
 
     func chooseImportFile() {
-        let panel = NSOpenPanel()
-        panel.title = "导入 2FA 备份"
-        panel.allowedContentTypes = [.json, .plainText]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let text = try String(contentsOf: url, encoding: .utf8)
-            if Self.isEncryptedDocument(text) {
-                pendingEncryptedDocument = text
-                importPassword = ""
-                preview = nil
-            } else {
-                preparePlaintext(text)
+        perform {
+            let panel = NSOpenPanel()
+            panel.title = "导入 2FA 备份"
+            panel.allowedContentTypes = [.json, .plainText]
+            panel.allowsMultipleSelection = false
+            guard let url = await panel.selectURL() else { return }
+            // 先撤销旧文件的预览，避免新文件读取失败后误导入上一份备份。
+            self.pendingEncryptedDocument = nil
+            self.importPassword = ""
+            self.preview = nil
+            self.importFileName = nil
+            let (text, encrypted) = try await Task.detached(priority: .userInitiated) {
+                let text = try String(contentsOf: url, encoding: .utf8)
+                return (text, TwoFaCoreBridge.isEncryptedDocument(text))
+            }.value
+            try Task.checkCancellation()
+            self.importFileName = url.lastPathComponent
+            if encrypted {
+                self.pendingEncryptedDocument = text
+                return
             }
-        } catch {
-            errorMessage = error.localizedDescription
+            let decoded = try await Task.detached(priority: .userInitiated) { [bridge = self.bridge] in
+                try bridge.decodePlaintextImport(text)
+            }.value
+            try Task.checkCancellation()
+            // 完整快照必须整体解析，密码库异常时禁止降级成仅导入 OTP。
+            let payload: BackupPayload
+            if let snapshot = decoded.snapshotJSON {
+                payload = try JSONDecoder().decode(BackupPayload.self, from: Data(snapshot.utf8))
+            } else {
+                payload = BackupPayload(accounts: decoded.accounts, vault: .empty)
+            }
+            try await self.preparePreview(payload: payload, source: decoded.format)
         }
     }
 
     func decryptPendingImport() {
         guard let document = pendingEncryptedDocument else { return }
         guard !importPassword.isEmpty else { errorMessage = "请输入备份密码"; return }
-        isWorking = true
-        Task {
-            do {
-                let payloadJSON = try bridge.decodeEncryptedBackup(
-                    documentJSON: document, password: importPassword
-                )
-                let payload = try JSONDecoder().decode(BackupPayload.self, from: Data(payloadJSON.utf8))
-                try await preparePreview(payload: payload, source: "加密 JSON")
-                pendingEncryptedDocument = nil
-                importPassword = ""
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
+        perform {
+            let payloadJSON = try await self.bridge.decryptInBackground(
+                documentJSON: document, password: self.importPassword
+            )
+            try Task.checkCancellation()
+            let payload = try JSONDecoder().decode(BackupPayload.self, from: Data(payloadJSON.utf8))
+            try await self.preparePreview(payload: payload, source: "加密 JSON")
+            self.pendingEncryptedDocument = nil
+            self.importPassword = ""
         }
     }
 
     func commitImport() {
         guard let preview, !preview.accounts.isEmpty || !preview.vault.isEmpty else { return }
-        isWorking = true
-        Task {
-            do {
-                guard let atomicRestoreRepository else { throw BackupError.repositoryUnavailable }
-                try await atomicRestoreRepository.importAtomically(
-                    accounts: preview.accounts, vault: preview.vault
-                )
-                statusMessage = "已导入 \(preview.accounts.count) 个 OTP 账号和 \(preview.vault.logins.count) 个密码登录项"
-                self.preview = nil
-                NotificationCenter.default.post(name: .syncSnapshotApplied, object: nil)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
-        }
-    }
-
-    func prepareDecryptedPayloadJSON(_ payloadJSON: String, source: String) {
-        isWorking = true
-        Task {
-            do {
-                let payload = try JSONDecoder().decode(
-                    BackupPayload.self, from: Data(payloadJSON.utf8)
-                )
-                try await preparePreview(payload: payload, source: source)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
-        }
-    }
-
-    private func preparePlaintext(_ text: String) {
-        isWorking = true
-        Task {
-            do {
-                // Rust core 先验证格式；本应用自己的 JSON 再读取可选的密码库快照。
-                let decoded = try bridge.decodePlaintextImport(text)
-                let ownPayload = try? JSONDecoder().decode(
-                    BackupDocumentEnvelope.self, from: Data(text.utf8)
-                ).payload
-                try await preparePreview(
-                    payload: ownPayload ?? BackupPayload(accounts: decoded.accounts, vault: .empty),
-                    source: decoded.format
-                )
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
+        perform {
+            guard let repository = self.atomicRestoreRepository else { throw BackupError.repositoryUnavailable }
+            try await repository.importAtomically(accounts: preview.accounts, vault: preview.vault)
+            self.statusMessage = "已导入 \(preview.accounts.count) 个 OTP 账号和 \(preview.vault.logins.count) 个密码登录项"
+            self.preview = nil
+            self.importFileName = nil
+            NotificationCenter.default.post(name: .syncSnapshotApplied, object: nil)
         }
     }
 
     private func exportPayload() async throws -> BackupPayload {
         let accounts = try await requiredRepository().exportAccounts()
         let vault = try await requiredVaultRepository().exportSnapshot()
+        try Task.checkCancellation()
         guard !accounts.isEmpty || !vault.isEmpty else { throw BackupError.noData }
         return BackupPayload(accounts: accounts, vault: vault)
     }
@@ -181,12 +192,14 @@ final class BackupViewModel: ObservableObject {
         guard !payload.accounts.isEmpty || !payload.vault.isEmpty else {
             throw BackupError.noImportableData
         }
+        try VaultBackupLogin.validateLinksForRestore(payload.vault.logins)
         let existing = try await requiredRepository().exportAccounts()
         let existingVault = try await requiredVaultRepository().exportSnapshot()
+        try Task.checkCancellation()
         let now = ISO8601DateFormatter().string(from: Date())
 
         var accountsBySignature = Dictionary(
-            uniqueKeysWithValues: existing.map { (Self.signature($0), $0.id) }
+            existing.map { (Self.signature($0), $0.id) }, uniquingKeysWith: { first, _ in first }
         )
         var usedAccountIDs = Set(existing.map(\.id))
         var accountIDMap: [String: String] = [:]
@@ -208,21 +221,18 @@ final class BackupViewModel: ObservableObject {
         }
 
         var groupIDs = Set(existingVault.groups.map(\.id))
-        var groupsByName = Dictionary(uniqueKeysWithValues: existingVault.groups.map {
-            ($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0.id)
-        })
         var groupIDMap: [String: String] = [:]
         var groups: [VaultBackupGroup] = []
         for group in payload.vault.groups {
-            let key = group.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let existingID = groupsByName[key] {
-                groupIDMap[group.id] = existingID
+            // 同名分组可有不同 ID，不能把其中的密码合并到另一个分组。
+            if groupIDs.contains(group.id) {
+                groupIDMap[group.id] = group.id
                 skipped += 1
                 continue
             }
-            let id = groupIDs.insert(group.id).inserted ? group.id : UUID().uuidString
+            let id = group.id
+            groupIDs.insert(id)
             groupIDMap[group.id] = id
-            groupsByName[key] = id
             groups.append(VaultBackupGroup(
                 id: id, name: group.name, sortIndex: existingVault.groups.count + groups.count,
                 createdAt: group.createdAt, updatedAt: now
@@ -281,20 +291,12 @@ final class BackupViewModel: ObservableObject {
         return vaultRepository
     }
 
-    private func saveURL(defaultName: String) -> URL? {
+    private func saveURL(defaultName: String) async -> URL? {
         let panel = NSSavePanel()
         panel.title = "导出 2FA 备份"
         panel.nameFieldStringValue = defaultName
         panel.allowedContentTypes = [.json]
-        return panel.runModal() == .OK ? panel.url : nil
-    }
-
-    private static func isEncryptedDocument(_ text: String) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(
-            with: Data(text.utf8)
-        ) as? [String: Any], let format = object["format"] as? String else { return false }
-        return format == "com.liaofl.2fa.backup.encrypted"
-            || format == "com.liaofl.2fa.webdav-sync.encrypted"
+        return await panel.selectURL()
     }
 
     private static func signature(_ account: CoreOtpAccount) -> String {
@@ -332,11 +334,14 @@ final class BackupViewModel: ObservableObject {
 }
 
 private struct BackupPayload: Codable {
+    // Rust 通过 schema_version 区分完整备份和仅含 OTP 的备份。
+    let schemaVersion: Int
     let accounts: [CoreOtpAccount]
     let vault: VaultBackupSnapshot
     let exportedBy: ExportedBy?
 
     init(accounts: [CoreOtpAccount], vault: VaultBackupSnapshot) {
+        schemaVersion = 1
         self.accounts = accounts
         self.vault = vault
         exportedBy = ExportedBy(platform: "macos", appVersion: "0.1.0")
@@ -344,19 +349,18 @@ private struct BackupPayload: Codable {
 
     enum CodingKeys: String, CodingKey {
         case accounts, vault
+        case schemaVersion = "schema_version"
         case exportedBy = "exported_by"
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try values.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        guard schemaVersion == 1 else { throw BackupError.invalidEncoding }
         accounts = try values.decode([CoreOtpAccount].self, forKey: .accounts)
-        vault = try values.decodeIfPresent(VaultBackupSnapshot.self, forKey: .vault) ?? .empty
+        vault = values.contains(.vault) ? try values.decode(VaultBackupSnapshot.self, forKey: .vault) : .empty
         exportedBy = try values.decodeIfPresent(ExportedBy.self, forKey: .exportedBy)
     }
-}
-
-private struct BackupDocumentEnvelope: Decodable {
-    let payload: BackupPayload
 }
 
 private struct ExportedBy: Codable {
@@ -366,7 +370,7 @@ private struct ExportedBy: Codable {
 }
 
 private struct PlaintextBackupDocument: Encodable {
-    let format = "com.liaofl.2fa.backup.plaintext"
+    let format = "com.liaofl.2fa.webdav-sync.plaintext"
     let version = 1
     let createdAt = ISO8601DateFormatter().string(from: Date())
     let payload: BackupPayload

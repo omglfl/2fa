@@ -43,6 +43,13 @@ final class OtpDatabase {
         }
     }
 
+    func containsEncryptedRecords() throws -> Bool {
+        try withStatement("SELECT EXISTS(SELECT 1 FROM otp_accounts) OR EXISTS(SELECT 1 FROM vault_logins)") { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else { throw SecureStorageError.invalidStoredAccount }
+            return sqlite3_column_int(statement, 0) != 0
+        }
+    }
+
     func upsert(_ account: CoreOtpAccount, encryptedSecret: EncryptedAccountSecret) throws {
         let sql = """
         INSERT INTO otp_accounts (
@@ -157,19 +164,23 @@ final class OtpDatabase {
         }
     }
 
-    func restore(id: String, timestamp: String) throws {
+    func restore(ids: Set<String>, timestamp: String) throws {
+        // 回收站列表可能落后于同步结果。逐行核对删除状态，任一行变化则整批回滚。
         try execute("BEGIN IMMEDIATE")
         do {
-            try updateDeletionState(
-                sql: "UPDATE otp_accounts SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL",
-                id: id,
-                timestamp: timestamp
-            )
-            try withStatement("DELETE FROM deleted_otp_tombstones WHERE account_id = ?") { statement in
-                try bindText(id, to: statement, at: 1)
-                try requireDone(sqlite3_step(statement))
+            for id in ids {
+                try updateDeletionState(
+                    sql: "UPDATE otp_accounts SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL",
+                    id: id,
+                    timestamp: timestamp
+                )
+                guard sqlite3_changes(connection) == 1 else { throw SecureStorageError.staleTrash }
+                try withStatement("DELETE FROM deleted_otp_tombstones WHERE account_id = ?") { statement in
+                    try bindText(id, to: statement, at: 1)
+                    try requireDone(sqlite3_step(statement))
+                }
+                try enqueue(operation: "OTP_RESTORE", entityType: "OTP", entityID: id, timestamp: timestamp)
             }
-            try enqueue(operation: "OTP_RESTORE", entityType: "OTP", entityID: id, timestamp: timestamp)
             try execute("COMMIT")
         } catch {
             try? execute("ROLLBACK")
@@ -177,10 +188,21 @@ final class OtpDatabase {
         }
     }
 
-    func permanentlyDelete(id: String) throws {
-        try withStatement("DELETE FROM otp_accounts WHERE id = ?") { statement in
-            try bindText(id, to: statement, at: 1)
-            try requireDone(sqlite3_step(statement))
+    func permanentlyDelete(ids: Set<String>) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try withStatement("DELETE FROM otp_accounts WHERE id = ? AND deleted_at IS NOT NULL") { statement in
+                for id in ids {
+                    sqlite3_reset(statement)
+                    try bindText(id, to: statement, at: 1)
+                    try requireDone(sqlite3_step(statement))
+                    guard sqlite3_changes(connection) == 1 else { throw SecureStorageError.staleTrash }
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
         }
     }
 
@@ -248,7 +270,8 @@ final class OtpDatabase {
     func listVaultGroups(deleted: Bool) throws -> [StoredVaultGroup] {
         try withStatement("""
         SELECT g.id, g.name, g.sort_index, g.created_at, g.updated_at,
-               (SELECT COUNT(*) FROM vault_logins l WHERE l.group_id = g.id AND l.deleted_at IS NULL),
+               -- 删除分组会影响组内所有密码，包括已单独移入回收站的登录项。
+               (SELECT COUNT(*) FROM vault_logins l WHERE l.group_id = g.id),
                (SELECT COUNT(*) FROM vault_group_urls u WHERE u.group_id = g.id)
         FROM vault_groups g WHERE g.deleted_at IS \(deleted ? "NOT NULL" : "NULL")
         ORDER BY g.sort_index, g.name COLLATE NOCASE
@@ -270,7 +293,8 @@ final class OtpDatabase {
     func upsertVaultURL(_ url: StoredVaultURL) throws {
         try withStatement("""
         INSERT INTO vault_group_urls (id, group_id, label, url, sort_index) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET label = excluded.label, url = excluded.url, sort_index = excluded.sort_index
+        ON CONFLICT(id) DO UPDATE SET group_id = excluded.group_id, label = excluded.label,
+            url = excluded.url, sort_index = excluded.sort_index
         """) { statement in
             try bindText(url.id, to: statement, at: 1); try bindText(url.groupID, to: statement, at: 2)
             try bindText(url.label, to: statement, at: 3); try bindText(url.url, to: statement, at: 4)
@@ -279,7 +303,11 @@ final class OtpDatabase {
     }
 
     func listVaultURLs(groupID: String) throws -> [StoredVaultURL] {
-        try withStatement("SELECT id, group_id, label, url, sort_index FROM vault_group_urls WHERE group_id = ? ORDER BY sort_index, label") { statement in
+        try withStatement("""
+        SELECT u.id, u.group_id, u.label, u.url, u.sort_index FROM vault_group_urls u
+        INNER JOIN vault_groups g ON g.id = u.group_id AND g.deleted_at IS NULL
+        WHERE u.group_id = ? ORDER BY u.sort_index, u.label
+        """) { statement in
             try bindText(groupID, to: statement, at: 1)
             var result: [StoredVaultURL] = []
             while sqlite3_step(statement) == SQLITE_ROW {
@@ -292,7 +320,7 @@ final class OtpDatabase {
     func upsertVaultLogin(_ login: StoredVaultLogin, encrypted: EncryptedAccountSecret) throws {
         try execute("BEGIN IMMEDIATE")
         do {
-            try upsertVaultLoginRows(login, encrypted: encrypted)
+            try upsertVaultLoginRows([(login, encrypted)])
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }
@@ -301,7 +329,8 @@ final class OtpDatabase {
         accounts: [(CoreOtpAccount, EncryptedAccountSecret)],
         groups: [VaultBackupGroup],
         urls: [VaultBackupURL],
-        logins: [(StoredVaultLogin, EncryptedAccountSecret)]
+        logins: [(StoredVaultLogin, EncryptedAccountSecret)],
+        backupImport: Bool = false
     ) throws {
         try execute("BEGIN IMMEDIATE")
         do {
@@ -320,8 +349,10 @@ final class OtpDatabase {
                     url: url.url, sortIndex: url.sortIndex
                 ))
             }
-            for (login, encrypted) in logins {
-                try upsertVaultLoginRows(login, encrypted: encrypted)
+            try upsertVaultLoginRows(logins)
+            if backupImport {
+                try enqueue(operation: "BACKUP_IMPORT", entityType: "BACKUP", entityID: UUID().uuidString,
+                            timestamp: ISO8601DateFormatter().string(from: Date()))
             }
             try execute("COMMIT")
         } catch {
@@ -330,17 +361,21 @@ final class OtpDatabase {
         }
     }
 
-    func replaceAtomically(
+    func applyMergedSnapshot(
         accounts: [(CoreOtpAccount, EncryptedAccountSecret)],
         snapshot: SyncSnapshot,
-        logins: [(StoredVaultLogin, EncryptedAccountSecret)]
+        logins: [(StoredVaultLogin, EncryptedAccountSecret)],
+        otpDeletions: [String: String]
     ) throws {
         try execute("BEGIN IMMEDIATE")
         do {
-            try execute("DELETE FROM vault_groups")
-            try execute("DELETE FROM otp_accounts")
-            try execute("DELETE FROM deleted_otp_tombstones")
-            try execute("DELETE FROM deleted_vault_tombstones")
+            // 合并不清表，否则级联删除会永久清空回收站及其网址、登录项和关联。
+            for (id, deletedAt) in otpDeletions {
+                try updateDeletionState(
+                    sql: "UPDATE otp_accounts SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+                    id: id, timestamp: deletedAt
+                )
+            }
             for (account, encrypted) in accounts {
                 try upsert(account, encryptedSecret: encrypted)
             }
@@ -356,13 +391,13 @@ final class OtpDatabase {
                     url: url.url, sortIndex: url.sortIndex
                 ))
             }
-            for (login, encrypted) in logins {
-                try upsertVaultLoginRows(login, encrypted: encrypted)
-            }
+            try upsertVaultLoginRows(logins)
             for tombstone in snapshot.deletedOtpTombstones {
                 try withStatement("""
                 INSERT INTO deleted_otp_tombstones(account_id, secret_hash, deleted_at)
                 VALUES (?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET secret_hash = excluded.secret_hash,
+                    deleted_at = excluded.deleted_at WHERE excluded.deleted_at > deleted_otp_tombstones.deleted_at
                 """) { statement in
                     try bindText(tombstone.accountID, to: statement, at: 1)
                     try bindText(tombstone.secretHash, to: statement, at: 2)
@@ -371,6 +406,22 @@ final class OtpDatabase {
                 }
             }
             for tombstone in snapshot.vault.deletedVaultTombstones {
+                switch tombstone.entityType {
+                case "GROUP", "LOGIN":
+                    // 普通分组删除只隐藏父行；恢复时子项及其原删除状态仍可用。
+                    let table = tombstone.entityType == "GROUP" ? "vault_groups" : "vault_logins"
+                    try updateDeletionState(
+                        sql: "UPDATE \(table) SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+                        id: tombstone.entityID, timestamp: tombstone.deletedAt
+                    )
+                case "URL":
+                    try withStatement("DELETE FROM vault_group_urls WHERE id = ?") { statement in
+                        try bindText(tombstone.entityID, to: statement, at: 1)
+                        try requireDone(sqlite3_step(statement))
+                    }
+                default:
+                    throw SecureStorageError.invalidStoredAccount
+                }
                 try upsertVaultTombstone(
                     entityType: tombstone.entityType,
                     entityID: tombstone.entityID,
@@ -384,33 +435,43 @@ final class OtpDatabase {
         }
     }
 
-    private func upsertVaultLoginRows(
-        _ login: StoredVaultLogin,
-        encrypted: EncryptedAccountSecret
-    ) throws {
-        try withStatement("""
-            INSERT INTO vault_logins (id, group_id, title, username, password_ciphertext, password_nonce,
-                password_tag, notes, sort_index, created_at, updated_at, deleted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-            ON CONFLICT(id) DO UPDATE SET title = excluded.title, username = excluded.username,
-                password_ciphertext = excluded.password_ciphertext, password_nonce = excluded.password_nonce,
-                password_tag = excluded.password_tag, notes = excluded.notes, sort_index = excluded.sort_index,
-                updated_at = excluded.updated_at, deleted_at = NULL
-        """) { statement in
-            try bindText(login.id, to: statement, at: 1); try bindText(login.groupID, to: statement, at: 2)
-            try bindText(login.title, to: statement, at: 3); try bindText(login.username, to: statement, at: 4)
-            try bindData(encrypted.ciphertext, to: statement, at: 5); try bindData(encrypted.nonce, to: statement, at: 6)
-            try bindData(encrypted.tag, to: statement, at: 7); try bindText(login.notes, to: statement, at: 8)
-            try bind(Int64(login.sortIndex), to: statement, at: 9); try bindText(login.createdAt, to: statement, at: 10)
-            try bindText(login.updatedAt, to: statement, at: 11); try requireDone(sqlite3_step(statement))
-        }
+    private func upsertVaultLoginRows(_ logins: [(StoredVaultLogin, EncryptedAccountSecret)]) throws {
+        guard !logins.isEmpty else { return }
+        // 在外层事务内只解绑本批次明确更新的登录项，允许合并时交换关联，保留其他分组及回收站的关联。
         try withStatement("DELETE FROM vault_login_otp_links WHERE login_id = ?") { statement in
-            try bindText(login.id, to: statement, at: 1); try requireDone(sqlite3_step(statement))
-        }
-        if let otpID = login.linkedOtpAccountID {
-            try withStatement("INSERT OR REPLACE INTO vault_login_otp_links (login_id, otp_account_id) VALUES (?, ?)") { statement in
-                try bindText(login.id, to: statement, at: 1); try bindText(otpID, to: statement, at: 2)
+            for (login, _) in logins {
+                sqlite3_reset(statement)
+                try bindText(login.id, to: statement, at: 1)
                 try requireDone(sqlite3_step(statement))
+            }
+        }
+        for (login, encrypted) in logins {
+            try withStatement("""
+                INSERT INTO vault_logins (id, group_id, title, username, password_ciphertext, password_nonce,
+                    password_tag, notes, sort_index, created_at, updated_at, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(id) DO UPDATE SET group_id = excluded.group_id, title = excluded.title, username = excluded.username,
+                    password_ciphertext = excluded.password_ciphertext, password_nonce = excluded.password_nonce,
+                    password_tag = excluded.password_tag, notes = excluded.notes, sort_index = excluded.sort_index,
+                    updated_at = excluded.updated_at, deleted_at = NULL
+            """) { statement in
+                try bindText(login.id, to: statement, at: 1); try bindText(login.groupID, to: statement, at: 2)
+                try bindText(login.title, to: statement, at: 3); try bindText(login.username, to: statement, at: 4)
+                try bindData(encrypted.ciphertext, to: statement, at: 5); try bindData(encrypted.nonce, to: statement, at: 6)
+                try bindData(encrypted.tag, to: statement, at: 7); try bindText(login.notes, to: statement, at: 8)
+                try bind(Int64(login.sortIndex), to: statement, at: 9); try bindText(login.createdAt, to: statement, at: 10)
+                try bindText(login.updatedAt, to: statement, at: 11); try requireDone(sqlite3_step(statement))
+            }
+            if let otpID = login.linkedOtpAccountID {
+                try withStatement("""
+                INSERT INTO vault_login_otp_links (login_id, otp_account_id) VALUES (?, ?)
+                ON CONFLICT(otp_account_id) DO NOTHING
+                """) { statement in
+                    try bindText(login.id, to: statement, at: 1)
+                    try bindText(otpID, to: statement, at: 2)
+                    try requireDone(sqlite3_step(statement))
+                    guard sqlite3_changes(connection) == 1 else { throw SecureStorageError.otpAlreadyLinked }
+                }
             }
         }
     }
@@ -466,6 +527,7 @@ final class OtpDatabase {
         SELECT l.id, l.group_id, l.title, l.username, l.notes, l.sort_index, link.otp_account_id,
                l.created_at, l.updated_at, l.password_ciphertext, l.password_nonce, l.password_tag
         FROM vault_logins l LEFT JOIN vault_login_otp_links link ON link.login_id = l.id
+        INNER JOIN vault_groups g ON g.id = l.group_id AND g.deleted_at IS NULL
         WHERE l.id = ? AND l.deleted_at IS NULL LIMIT 1
         """) { statement in
             try bindText(id, to: statement, at: 1); guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
@@ -642,8 +704,23 @@ final class OtpDatabase {
         }
     }
 
-    func clearSyncOutbox() throws {
-        try execute("DELETE FROM sync_outbox")
+    func clearSyncOutbox(uploadedIDs: [String]) throws {
+        guard !uploadedIDs.isEmpty else { return }
+        // 仅确认生成快照前已入队的任务，保留上传期间新增的变更。
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try withStatement("DELETE FROM sync_outbox WHERE id = ? AND status = 'PENDING'") { statement in
+                for id in uploadedIDs {
+                    sqlite3_reset(statement)
+                    try bindText(id, to: statement, at: 1)
+                    try requireDone(sqlite3_step(statement))
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 
     func clearExpiredSyncOutbox() throws {
@@ -668,16 +745,29 @@ final class OtpDatabase {
         }
     }
 
-    func recordSyncFailure(message: String, timestamp: String, cutoff: String) throws {
-        try withStatement("""
-        UPDATE sync_outbox SET attempt_count = attempt_count + 1, last_error = ?,
-            updated_at = ?, status = CASE WHEN created_at < ? THEN 'EXPIRED' ELSE 'PENDING' END
-        WHERE status = 'PENDING'
-        """) { statement in
-            try bindText(message, to: statement, at: 1)
-            try bindText(timestamp, to: statement, at: 2)
-            try bindText(cutoff, to: statement, at: 3)
-            try requireDone(sqlite3_step(statement))
+    func recordSyncFailure(attemptedIDs: [String], message: String, timestamp: String, cutoff: String) throws {
+        guard !attemptedIDs.isEmpty else { return }
+        // 与上传成功时使用相同的任务范围，上传期间产生的修改仍是零次尝试。
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try withStatement("""
+            UPDATE sync_outbox SET attempt_count = attempt_count + 1, last_error = ?,
+                updated_at = ?, status = CASE WHEN created_at < ? THEN 'EXPIRED' ELSE 'PENDING' END
+            WHERE status = 'PENDING' AND id = ?
+            """) { statement in
+                try bindText(message, to: statement, at: 1)
+                try bindText(timestamp, to: statement, at: 2)
+                try bindText(cutoff, to: statement, at: 3)
+                for id in attemptedIDs {
+                    sqlite3_reset(statement)
+                    try bindText(id, to: statement, at: 4)
+                    try requireDone(sqlite3_step(statement))
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
         }
     }
 

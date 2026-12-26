@@ -67,6 +67,8 @@ data class VaultGroup(
     val urlCount: Int,
     val loginCount: Int,
     val otpCount: Int,
+    // 展示活动账号数，删除鉴权还要计入已单独移入回收站的密码。
+    val totalLoginCount: Int = loginCount,
 )
 
 data class VaultGroupUrl(

@@ -85,27 +85,33 @@ class WebDavSyncRepository(
         }
         val syncPasswordSecret = when {
             syncPassword.isNotEmpty() -> {
-                require(syncPassword.length >= 8) { "同步加密密码至少需要 8 个字符。" }
+                require(syncPassword.toByteArray(Charsets.UTF_8).size >= 8) { "同步加密密码至少需要 8 个 UTF-8 字节。" }
                 secretCipher.encrypt(syncPassword.toByteArray(Charsets.UTF_8))
             }
             existing != null -> EncryptedSecret(existing.encryptedSyncPassword, existing.syncPasswordIv)
             else -> throw IllegalArgumentException("同步加密密码不能为空。")
         }
 
-        dao.upsertConfig(
-            WebDavSyncConfigEntity(
-                externalUrl = normalizedExternalUrl,
-                internalUrl = normalizedInternalUrl,
-                username = trimmedUsername,
-                encryptedPassword = passwordSecret.ciphertext,
-                passwordIv = passwordSecret.iv,
-                encryptedSyncPassword = syncPasswordSecret.ciphertext,
-                syncPasswordIv = syncPasswordSecret.iv,
-                allowUntrustedHttps = allowUntrustedHttps,
-                enabled = enabled,
-                updatedAtEpochSeconds = currentEpochSeconds(),
-            ),
+        val config = WebDavSyncConfigEntity(
+            externalUrl = normalizedExternalUrl,
+            internalUrl = normalizedInternalUrl,
+            username = trimmedUsername,
+            encryptedPassword = passwordSecret.ciphertext,
+            passwordIv = passwordSecret.iv,
+            encryptedSyncPassword = syncPasswordSecret.ciphertext,
+            syncPasswordIv = syncPasswordSecret.iv,
+            allowUntrustedHttps = allowUntrustedHttps,
+            enabled = enabled,
+            updatedAtEpochSeconds = currentEpochSeconds(),
         )
+        database.withTransaction {
+            dao.upsertConfig(config)
+            // 切换账号或目录后旧服务器的 ETag 和同步时间均不可复用。
+            if (existing?.username != config.username || existing.internalUrl != config.internalUrl ||
+                existing.externalUrl != config.externalUrl) {
+                dao.getState()?.let { dao.upsertState(WebDavSyncStateEntity(deviceId = it.deviceId)) }
+            }
+        }
     }
 
     suspend fun revealConfigSecrets(): WebDavSyncSecrets = withContext(Dispatchers.IO) {
@@ -138,8 +144,9 @@ class WebDavSyncRepository(
             expireOldOutbox()
             val deviceId = getOrCreateDeviceId()
             // 同一个读取事务抓取快照和对应 outbox，后续新增修改仍保留在队列中。
-            val (uploadedIds, snapshot) = database.withTransaction {
-                dao.getPendingOutbox().map { entry -> entry.id } to buildSnapshot()
+            val (uploadedIds, snapshot, state) = database.withTransaction {
+                require(dao.getConfig()?.let(::configIdentity) == config.identity) { "同步配置已变化，请重新上传。" }
+                Triple(dao.getPendingOutbox().map { entry -> entry.id }, buildSnapshot(), dao.getState())
             }
             require(hasSyncData(snapshot)) { "本机没有可上传的数据，请先从远端恢复。" }
             val encryptedBackup = WebDavSyncBackupCodec.encrypt(
@@ -163,30 +170,30 @@ class WebDavSyncRepository(
                         allowUntrustedHttps = config.allowUntrustedHttps,
                     )
                     client.ensureCollection(rootUrl)
-                    val backupResponse = client.putText(
+                    val etag = client.putSnapshot(
                         url = appendWebDavPath(rootUrl, BACKUP_FILE),
                         text = encryptedBackup,
-                        contentType = "application/json; charset=utf-8",
+                        expectedEtag = state?.takeIf { it.lastEndpointUrl == rootUrl }?.lastRemoteEtag,
                     )
                     client.putText(
                         url = appendWebDavPath(rootUrl, MANIFEST_FILE),
                         text = manifest,
                         contentType = "application/json; charset=utf-8",
                     )
-                    rootUrl to backupResponse.etag
+                    rootUrl to etag
                 }
-                if (dao.getConfig()?.let(::configIdentity) == config.identity) {
-                    if (uploadedIds.isNotEmpty()) {
-                        dao.clearPendingOutboxByIds(uploadedIds)
+                database.withTransaction {
+                    if (dao.getConfig()?.let(::configIdentity) == config.identity) {
+                        if (uploadedIds.isNotEmpty()) dao.clearPendingOutboxByIds(uploadedIds)
+                        updateStateSuccess(endpoint.first, endpoint.second)
                     }
-                    updateStateSuccess(endpoint.first, endpoint.second)
                 }
                 endpoint.first
             } catch (error: IOException) {
-                markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
+                markSyncFailure(config.identity, error.message ?: "WebDAV 上传失败。", uploadedIds)
                 throw error
             } catch (error: IllegalArgumentException) {
-                markSyncFailure(error.message ?: "WebDAV 上传失败。", uploadedIds)
+                markSyncFailure(config.identity, error.message ?: "WebDAV 上传失败。", uploadedIds)
                 throw error
             }
         }
@@ -243,7 +250,15 @@ class WebDavSyncRepository(
                 importLocalSnapshot(WebDavSyncBackupCodec.decodePlaintextJson(text), localChoices, localRevision, recoverUnreadableLocalData)
             }
 
-            BackupImportFormat.EncryptedJson,
+            BackupImportFormat.EncryptedJson -> {
+                val payload = EncryptedBackupCodec.decryptPayloadJson(text, requireNotNull(password) { "加密备份需要输入密码。" })
+                if (payload.has("vault")) {
+                    importLocalSnapshot(WebDavSyncBackupCodec.decodeSnapshotPayloadJson(payload), localChoices, localRevision, recoverUnreadableLocalData)
+                } else {
+                    require(!recoverUnreadableLocalData) { "必须使用包含密码库的完整备份恢复。" }
+                    totpRepository.importAccounts(EncryptedBackupCodec.decodeAccounts(payload), overwriteExisting)
+                }
+            }
             BackupImportFormat.PlaintextJson,
             BackupImportFormat.OtpAuthText,
             BackupImportFormat.TwoFasJson -> {
@@ -270,7 +285,14 @@ class WebDavSyncRepository(
             BackupImportFormat.FullPlaintextJson ->
                 WebDavSyncBackupCodec.decodePlaintextJson(text).toLocalBackupImportPreview()
 
-            BackupImportFormat.EncryptedJson,
+            BackupImportFormat.EncryptedJson -> {
+                val payload = EncryptedBackupCodec.decryptPayloadJson(text, requireNotNull(password) { "加密备份需要输入密码。" })
+                if (payload.has("vault")) {
+                    WebDavSyncBackupCodec.decodeSnapshotPayloadJson(payload).toLocalBackupImportPreview()
+                } else {
+                    LocalBackupImportPreview(EncryptedBackupCodec.decodeAccounts(payload).size, 0, 0)
+                }
+            }
             BackupImportFormat.PlaintextJson,
             BackupImportFormat.OtpAuthText,
             BackupImportFormat.TwoFasJson -> LocalBackupImportPreview(
@@ -301,7 +323,7 @@ class WebDavSyncRepository(
                 Triple(rootUrl, response.text, response.etag)
             }
         } catch (error: IOException) {
-            markSyncFailure(error.message ?: "WebDAV 下载失败。")
+            markSyncFailure(config.identity, error.message ?: "WebDAV 下载失败。")
             throw error
         }
         val snapshot = WebDavSyncBackupCodec.decrypt(remote.second, config.syncPassword)
@@ -311,6 +333,7 @@ class WebDavSyncRepository(
         WebDavPullPreview(
             endpointUrl = remote.first,
             remoteEtag = remote.third,
+            configIdentity = config.identity,
             snapshot = snapshot,
             conflicts = buildConflictsViaRust(
                 localSnapshot = localSnapshot,
@@ -336,6 +359,9 @@ class WebDavSyncRepository(
         preview: WebDavPullPreview,
         choices: Map<String, WebDavConflictChoice>,
     ): Int = database.withTransaction {
+        require(preview.configIdentity == null || dao.getConfig()?.let(::configIdentity) == preview.configIdentity) {
+            "同步配置已变化，请重新下载远端快照。"
+        }
         val effectiveChoices = preview.conflicts.associate { conflict ->
             conflict.key to (choices[conflict.key] ?: conflict.defaultChoice)
         }
@@ -483,7 +509,7 @@ class WebDavSyncRepository(
                 lastSuccessAtEpochSeconds = currentEpochSeconds(),
                 lastError = null,
                 lastEndpointUrl = folder.url,
-                lastRemoteEtag = backup.etag,
+                lastRemoteEtag = null,
                 deviceId = getOrCreateDeviceId(),
             ),
         )
@@ -597,7 +623,7 @@ class WebDavSyncRepository(
             vaultUrls = vault.urls.map { url -> url.toReplacementEntity() },
             vaultLogins = vaultLoginEntities,
             vaultOtpLinks = vault.logins.mapNotNull { login ->
-                login.linkedOtpAccountIds.firstOrNull { otpId -> otpId.isNotBlank() }?.let { otpId ->
+                login.linkedOtpAccountIds.singleOrNull()?.let { otpId ->
                     VaultLoginOtpLinkEntity(loginId = login.id, totpAccountId = otpId)
                 }
             },
@@ -770,7 +796,14 @@ class WebDavSyncRepository(
             database.vaultDao().clearOtpLinks(it.id)
         }
         data.vaultOtpLinks.forEach {
-            database.vaultDao().clearLoginLinksForOtp(it.totpAccountId)
+            // 规划器只看到活动分组，不能在落库时无条件抢走回收站中的关联。
+            val owner = database.vaultDao().otpOwner(it.totpAccountId)
+            if (owner != null && owner != it.loginId) {
+                require(effectiveChoices["LINK:" + it.loginId] == "REMOTE") {
+                    "验证码已关联其他账号，请检查原关联和回收站。"
+                }
+                database.vaultDao().clearLoginLinksForOtp(it.totpAccountId)
+            }
             dao.insertVaultOtpLink(it)
         }
         val count = data.otpAccounts.size + data.vaultGroups.size + data.vaultUrls.size + data.vaultLogins.size
@@ -863,14 +896,10 @@ class WebDavSyncRepository(
         )
     }
 
-    private suspend fun getOrCreateDeviceId(): String {
-        val existing = dao.getState()
-        if (existing != null) {
-            return existing.deviceId
+    private suspend fun getOrCreateDeviceId(): String = database.withTransaction {
+        dao.getState()?.deviceId ?: UUID.randomUUID().toString().also { deviceId ->
+            dao.upsertState(WebDavSyncStateEntity(deviceId = deviceId))
         }
-        val deviceId = UUID.randomUUID().toString()
-        dao.upsertState(WebDavSyncStateEntity(deviceId = deviceId))
-        return deviceId
     }
 
     private suspend fun updateStateSuccess(endpointUrl: String, etag: String?) {
@@ -885,22 +914,16 @@ class WebDavSyncRepository(
         )
     }
 
-    private suspend fun markSyncFailure(message: String, attemptedIds: List<String>? = null) {
+    private suspend fun markSyncFailure(identity: String, message: String, attemptedIds: List<String> = emptyList()) = database.withTransaction {
+        // 旧请求的失败不能把已切换的配置或其他任务刚确认的版本写回旧值。
+        if (dao.getConfig()?.let(::configIdentity) != identity) return@withTransaction
         val now = currentEpochSeconds()
-        if (attemptedIds == null) {
-            dao.markPendingFailed(message = message, nowEpochSeconds = now)
-        } else if (attemptedIds.isNotEmpty()) {
+        // 下载失败只记录连接错误，不能增加未尝试上传的任务次数。
+        if (attemptedIds.isNotEmpty()) {
             dao.markPendingFailedByIds(ids = attemptedIds, message = message, nowEpochSeconds = now)
         }
-        dao.upsertState(
-            WebDavSyncStateEntity(
-                lastSuccessAtEpochSeconds = dao.getState()?.lastSuccessAtEpochSeconds,
-                lastError = message,
-                lastEndpointUrl = dao.getState()?.lastEndpointUrl,
-                lastRemoteEtag = dao.getState()?.lastRemoteEtag,
-                deviceId = getOrCreateDeviceId(),
-            ),
-        )
+        val state = dao.getState() ?: WebDavSyncStateEntity(deviceId = UUID.randomUUID().toString())
+        dao.upsertState(state.copy(lastError = message))
     }
 
     private fun createManifest(
@@ -973,6 +996,9 @@ class WebDavSyncRepository(
         endpoints.forEach { endpoint ->
             try {
                 return block(endpoint)
+            } catch (error: WebDavVersionException) {
+                // 版本冲突不能通过另一个地址绕过。
+                throw error
             } catch (error: IOException) {
                 lastError = error
             } catch (error: IllegalArgumentException) {

@@ -15,46 +15,58 @@ final class VaultViewModel: ObservableObject {
     @Published var urlDraft: VaultURLDraft?
     @Published var searchText = ""
     @Published var errorMessage: String?
+    @Published private(set) var copyNotice: String?
+    @Published private(set) var isLoading = true
+    private var copyTask: Task<Void, Never>?
+    private var lockObserver: AnyCancellable?
+    private var active = false
 
     private var repository: EncryptedVaultRepository?
 
     init() {
+        // 锁定通知早于 SwiftUI 移除页面，避免异步读取的密码在剪贴板清理后又被写回。
+        lockObserver = NotificationCenter.default.publisher(for: .libraryDidLock).sink { [weak self] _ in
+            self?.leave()
+        }
         do { repository = try EncryptedVaultRepository() }
         catch { errorMessage = error.localizedDescription }
     }
 
-    func load() { Task { await refreshAll() } }
+    func load() {
+        active = true
+        Task { await refreshAll(); isLoading = false }
+    }
+
+    func leave() {
+        active = false
+        copyTask?.cancel()
+        copyTask = nil
+        copyNotice = nil
+        loginDraft = nil
+        urlDraft = nil
+    }
 
     func selectGroup(_ id: String?) {
+        guard id != selectedGroupID else { return }
         selectedGroupID = id
+        searchText = ""
+        urls = []
+        logins = []
+        deletedLogins = []
         Task { await refreshDetails() }
     }
 
-    func addGroup(name: String, firstURL: String) {
-        Task {
-            do {
-                guard let repository else { throw VaultUIError.repositoryUnavailable }
-                let id = try await repository.saveGroup(name: name, sortIndex: groups.count)
-                if !firstURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    try await repository.saveURL(groupID: id, label: name, url: firstURL, sortIndex: 0)
-                }
-                await refreshAll(); selectGroup(id)
-            } catch { errorMessage = error.localizedDescription }
+    func saveGroup(id: String, existing: StoredVaultGroup?, name: String, firstURL: String) async throws {
+        guard let repository else { throw VaultUIError.repositoryUnavailable }
+        let savedID = try await repository.saveGroup(
+            id: id, name: name, sortIndex: existing?.sortIndex ?? groups.count,
+            createdAt: existing?.createdAt, firstURL: existing == nil ? firstURL : nil
+        )
+        if existing == nil {
+            selectedGroupID = savedID
+            searchText = ""
         }
-    }
-
-    func renameGroup(_ group: StoredVaultGroup, name: String) {
-        Task {
-            do {
-                _ = try await repository?.saveGroup(
-                    id: group.id,
-                    name: name,
-                    sortIndex: group.sortIndex,
-                    createdAt: group.createdAt
-                )
-                await refreshAll()
-            } catch { errorMessage = error.localizedDescription }
-        }
+        await refreshAll()
     }
 
     func beginNewLogin() {
@@ -64,31 +76,28 @@ final class VaultViewModel: ObservableObject {
 
     func beginNewURL() {
         guard let groupID = selectedGroupID else { return }
-        urlDraft = VaultURLDraft(groupID: groupID, sortIndex: urls.count)
+        urlDraft = VaultURLDraft(groupID: groupID, sortIndex: (urls.map(\.sortIndex).max() ?? -1) + 1)
     }
 
     func beginEditingURL(_ url: StoredVaultURL) {
         urlDraft = VaultURLDraft(url: url)
     }
 
-    func saveURL(_ draft: VaultURLDraft) -> Bool {
+    func saveURL(_ draft: VaultURLDraft) async throws {
         let label = draft.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = draft.url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { errorMessage = "网址不能为空"; return false }
-        Task {
-            do {
-                try await repository?.saveURL(id: draft.urlID, groupID: draft.groupID,
-                    label: label, url: value, sortIndex: draft.sortIndex)
-                await refreshDetails()
-            } catch { errorMessage = error.localizedDescription }
+        guard let repository, let group = groups.first(where: { $0.id == draft.groupID }) else {
+            throw VaultUIError.repositoryUnavailable
         }
-        return true
+        try await repository.saveURL(id: draft.urlID, groupID: draft.groupID,
+            label: label.isEmpty ? group.name : label, url: draft.url, sortIndex: draft.sortIndex)
+        searchText = ""
+        await refreshAll()
     }
 
-    func deleteURL(id: String) { mutateDetail { try await $0.deleteURL(id: id) } }
-    func moveLoginToTrash(id: String) { mutateDetail { try await $0.moveLoginToTrash(id: id) } }
-    func restoreLogin(id: String) { mutateDetail { try await $0.restoreLogin(id: id) } }
-    func permanentlyDeleteLogin(id: String) { mutateDetail { try await $0.permanentlyDeleteLogin(id: id) } }
+    func deleteURL(id: String) { mutate { try await $0.deleteURL(id: id) } }
+    func moveLoginToTrash(id: String) { mutate { try await $0.moveLoginToTrash(id: id) } }
+    func restoreLogin(id: String) { mutate { try await $0.restoreLogin(id: id) } }
+    func permanentlyDeleteLogin(id: String) { mutate { try await $0.permanentlyDeleteLogin(id: id) } }
 
     var filteredURLs: [StoredVaultURL] {
         guard !searchText.isEmpty else { return urls }
@@ -106,60 +115,56 @@ final class VaultViewModel: ObservableObject {
                 guard let repository, let login = try await repository.loadLogin(id: id) else {
                     throw VaultUIError.loginNotFound
                 }
+                guard active, login.groupID == selectedGroupID else { return }
                 loginDraft = VaultLoginDraft(login: login)
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
-    func saveLogin(_ draft: VaultLoginDraft) -> Bool {
-        do {
-            let login = try draft.makeLogin()
-            loginDraft = nil
-            Task {
-                do { try await repository?.saveLogin(login); await refreshAll(); await refreshDetails() }
-                catch { errorMessage = error.localizedDescription }
+    func saveLogin(_ draft: VaultLoginDraft) async throws {
+        guard let repository else { throw VaultUIError.repositoryUnavailable }
+        try await repository.saveLogin(draft.makeLogin())
+        searchText = ""
+        await refreshAll()
+    }
+
+    func copy(_ label: String, value: @escaping @MainActor () async throws -> String) {
+        guard active else { return }
+        // 连续点击时以后一次为准，慢速读取不能覆盖后来复制的值。
+        copyTask?.cancel()
+        copyNotice = nil
+        copyTask = Task {
+            do {
+                try Task.checkCancellation()
+                let text = try await value()
+                guard active, !Task.isCancelled else { return }
+                guard ExpiringClipboard.copy(text) else { errorMessage = "无法写入剪贴板"; return }
+                copyNotice = "\(label)已复制，30 秒后自动清理"
+                try await Task.sleep(for: .seconds(2))
+                copyNotice = nil
+            } catch {
+                if active && !Task.isCancelled { errorMessage = error.localizedDescription }
             }
-            return true
-        } catch { errorMessage = error.localizedDescription; return false }
+        }
     }
 
     func copyPassword(id: String) {
-        Task {
-            do {
-                guard let password = try await repository?.loadLogin(id: id)?.password else {
-                    throw VaultUIError.loginNotFound
-                }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(password, forType: .string)
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(30))
-                    if NSPasteboard.general.string(forType: .string) == password { NSPasteboard.general.clearContents() }
-                }
-            } catch { errorMessage = error.localizedDescription }
+        copy("密码") { [repository] in
+            guard let login = try await repository?.loadLogin(id: id) else { throw VaultUIError.loginNotFound }
+            return login.password
         }
     }
 
-    func moveGroupToTrash(id: String) { mutateGroup { try await $0.moveGroupToTrash(id: id) } }
-    func restoreGroup(id: String) { mutateGroup { try await $0.restoreGroup(id: id) } }
-    func permanentlyDeleteGroup(id: String) { mutateGroup { try await $0.permanentlyDeleteGroup(id: id) } }
+    func moveGroupToTrash(id: String) { mutate { try await $0.moveGroupToTrash(id: id) } }
+    func restoreGroup(id: String) { mutate { try await $0.restoreGroup(id: id) } }
+    func permanentlyDeleteGroup(id: String) { mutate { try await $0.permanentlyDeleteGroup(id: id) } }
 
-    private func mutateGroup(_ operation: @escaping (EncryptedVaultRepository) async throws -> Void) {
+    private func mutate(_ operation: @escaping (EncryptedVaultRepository) async throws -> Void) {
         Task {
             do {
                 guard let repository else { throw VaultUIError.repositoryUnavailable }
                 try await operation(repository)
-                if selectedGroupID != nil && !groups.contains(where: { $0.id == selectedGroupID }) { selectedGroupID = nil }
-                await refreshAll(); await refreshDetails()
-            } catch { errorMessage = error.localizedDescription }
-        }
-    }
-
-    private func mutateDetail(_ operation: @escaping (EncryptedVaultRepository) async throws -> Void) {
-        Task {
-            do {
-                guard let repository else { throw VaultUIError.repositoryUnavailable }
-                try await operation(repository)
-                await refreshAll(); await refreshDetails()
+                await refreshAll()
             } catch { errorMessage = error.localizedDescription }
         }
     }
@@ -178,15 +183,21 @@ final class VaultViewModel: ObservableObject {
     private func refreshDetails() async {
         guard let selectedGroupID else { urls = []; logins = []; deletedLogins = []; return }
         do {
-            urls = try await repository?.listURLs(groupID: selectedGroupID) ?? []
-            logins = try await repository?.listLoginMetadata(groupID: selectedGroupID) ?? []
-            deletedLogins = try await repository?.listDeletedLoginMetadata(groupID: selectedGroupID) ?? []
+            // 快速切换分组时只显示最后一次选择的内容，避免上一组的登录项短暂出现在新组中。
+            let sites = try await repository?.listURLs(groupID: selectedGroupID) ?? []
+            let entries = try await repository?.listLoginMetadata(groupID: selectedGroupID) ?? []
+            let deleted = try await repository?.listDeletedLoginMetadata(groupID: selectedGroupID) ?? []
+            guard selectedGroupID == self.selectedGroupID else { return }
+            urls = sites
+            logins = entries
+            deletedLogins = deleted
         } catch { errorMessage = error.localizedDescription }
     }
 }
 
 struct VaultURLDraft: Identifiable {
     let id = UUID()
+    let isNew: Bool
     let urlID: String
     let groupID: String
     let sortIndex: Int
@@ -194,24 +205,29 @@ struct VaultURLDraft: Identifiable {
     var url = ""
 
     init(groupID: String, sortIndex: Int) {
+        isNew = true
         urlID = UUID().uuidString; self.groupID = groupID; self.sortIndex = sortIndex
     }
 
     init(url: StoredVaultURL) {
+        isNew = false
         urlID = url.id; groupID = url.groupID; sortIndex = url.sortIndex
         label = url.label; self.url = url.url
     }
 }
 
 struct VaultLoginDraft: Identifiable {
+    let isNew: Bool
     let id = UUID(); let loginID: String; let groupID: String; let sortIndex: Int; let createdAt: String
     var title = ""; var username = ""; var password = ""; var notes = ""; var linkedOtpAccountID: String?
 
     init(groupID: String, sortIndex: Int) {
+        isNew = true
         loginID = UUID().uuidString; self.groupID = groupID; self.sortIndex = sortIndex
         createdAt = ISO8601DateFormatter().string(from: Date())
     }
     init(login: StoredVaultLogin) {
+        isNew = false
         loginID = login.id; groupID = login.groupID; sortIndex = login.sortIndex; createdAt = login.createdAt
         title = login.title; username = login.username; password = login.password; notes = login.notes
         linkedOtpAccountID = login.linkedOtpAccountID

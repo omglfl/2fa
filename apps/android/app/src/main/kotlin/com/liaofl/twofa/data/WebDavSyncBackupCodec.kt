@@ -133,7 +133,7 @@ object WebDavSyncBackupCodec {
 
         try {
             val container = JSONObject(json)
-            require(container.getString("format") == PLAINTEXT_FORMAT) { "WebDAV 明文备份格式不受支持。" }
+            require(PlaintextBackupCodec.detect(json) == BackupImportFormat.FullPlaintextJson) { "WebDAV 明文备份格式不受支持。" }
             require(container.getInt("version") == VERSION) { "WebDAV 明文备份版本不受支持。" }
             return parsePayload(container.getJSONObject("payload"))
         } catch (error: JSONException) {
@@ -195,19 +195,29 @@ object WebDavSyncBackupCodec {
             )
     }
 
-    private fun parsePayload(payload: JSONObject): WebDavSyncSnapshot {
+    private fun parsePayload(payload: JSONObject): WebDavSyncSnapshot = try {
         require(payload.optInt("schema_version", 1) == 1) { "WebDAV 同步备份数据版本不受支持。" }
         val accounts = payload.getJSONArray("accounts").mapObjects { item -> item.toAccount() }
         val tombstones = payload.optJSONArray("deleted_otp_tombstones")
             ?.mapObjects { item -> item.toDeletedOtpTombstone() }
             .orEmpty()
+        if (payload.has("vault")) {
+            val vault = payload.getJSONObject("vault")
+            for (key in listOf("groups", "urls", "logins", "deleted_vault_tombstones")) {
+                require(!vault.has(key) || vault.optJSONArray(key) != null) { "密码库备份数据损坏。" }
+            }
+        }
         val vault = payload.optJSONObject("vault")?.toVaultSyncSnapshot()
             ?: VaultSyncSnapshot(groups = emptyList(), urls = emptyList(), logins = emptyList(), deletedTombstones = emptyList())
-        return WebDavSyncSnapshot(
+        WebDavSyncSnapshot(
             accounts = accounts,
             deletedOtpTombstones = tombstones,
             vault = vault,
         )
+    } catch (error: JSONException) {
+        throw IllegalArgumentException("完整备份数据不完整。", error)
+    } catch (error: java.time.format.DateTimeParseException) {
+        throw IllegalArgumentException("完整备份时间格式错误。", error)
     }
 
     private fun TotpAccount.toJson(): JSONObject =
@@ -434,7 +444,7 @@ object WebDavSyncBackupCodec {
     }
 
     private fun validatePassword(password: String) {
-        require(password.length >= MIN_PASSWORD_LENGTH) { "同步加密密码至少需要 8 个字符。" }
+        require(password.toByteArray(Charsets.UTF_8).size >= MIN_PASSWORD_BYTES) { "同步加密密码至少需要 8 个 UTF-8 字节。" }
     }
 
     private fun randomBytes(size: Int): ByteArray =
@@ -460,7 +470,7 @@ object WebDavSyncBackupCodec {
     private const val GCM_TAG_BYTES = 16
     private const val KDF_ITERATIONS = 600_000
     private const val KDF_NAME = "PBKDF2-HMAC-SHA256"
-    private const val MIN_PASSWORD_LENGTH = 8
+    private const val MIN_PASSWORD_BYTES = 8
     private const val NONCE_BYTES = 12
     private const val SALT_BYTES = 16
     private const val VERSION = 1

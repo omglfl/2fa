@@ -7,7 +7,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.hardware.biometrics.BiometricManager
@@ -19,11 +18,13 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -174,6 +175,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.EnumMap
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -185,6 +187,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val IDLE_TIMEOUT_MS = 5 * 60 * 1_000L
+
+// 系统相册可能触发锁定，只暂存目标 id 和所选图片 URI，不保存二维码原文。
+private data class GalleryScanRequest(val loginId: String?, val uri: Uri? = null)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -270,11 +277,14 @@ private fun TwoFaApp() {
     var vaultLoginSearchQuery by rememberSaveable { mutableStateOf("") }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     var showAddVaultGroupDialog by rememberSaveable { mutableStateOf(false) }
-    var showAddVaultUrlDialog by rememberSaveable { mutableStateOf(false) }
+    var showVaultUrlDialog by remember { mutableStateOf(false) }
+    var editingUrl by remember { mutableStateOf<VaultGroupUrl?>(null) }
+    var deletingUrl by remember { mutableStateOf<VaultGroupUrl?>(null) }
     var showAddVaultLoginDialog by rememberSaveable { mutableStateOf(false) }
-    var showScanner by rememberSaveable { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
+    var galleryRequest by remember { mutableStateOf<GalleryScanRequest?>(null) }
     var selectedVaultGroupId by rememberSaveable { mutableStateOf<String?>(null) }
-    var otpScanTargetLoginId by rememberSaveable { mutableStateOf<String?>(null) }
+    var otpScanTargetLoginId by remember { mutableStateOf<String?>(null) }
     var editingAccount by remember { mutableStateOf<TotpAccount?>(null) }
     var deletingAccount by remember { mutableStateOf<TotpAccount?>(null) }
     var permanentlyDeletingAccount by remember { mutableStateOf<TotpAccount?>(null) }
@@ -292,19 +302,20 @@ private fun TwoFaApp() {
     var showWebDavFailureDetails by rememberSaveable { mutableStateOf(false) }
     var pendingWebDavPullPreview by remember { mutableStateOf<WebDavPullPreview?>(null) }
     var showPlaintextWebDavBackupConfirm by rememberSaveable { mutableStateOf(false) }
-    var showPlaintextWebDavRestoreFolders by rememberSaveable { mutableStateOf(false) }
+    var showPlaintextWebDavRestoreFolders by remember { mutableStateOf(false) }
     var plaintextWebDavRestoreFolders by remember { mutableStateOf(emptyList<WebDavPlaintextBackupFolder>()) }
     var pendingPlaintextWebDavRestoreFolder by remember { mutableStateOf<WebDavPlaintextBackupFolder?>(null) }
-    var isWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
-    var isAutoWebDavSyncRunning by rememberSaveable { mutableStateOf(false) }
-    var backupAction by rememberSaveable { mutableStateOf<BackupAction?>(null) }
+    var isWebDavSyncRunning by remember { mutableStateOf(false) }
+    var isAutoWebDavSyncRunning by remember { mutableStateOf(false) }
+    var backupAction by remember { mutableStateOf<BackupAction?>(null) }
+    var backupPreviewError by remember { mutableStateOf<String?>(null) }
     var pendingImportText by remember { mutableStateOf<String?>(null) }
     var pendingLocalBackupImport by remember { mutableStateOf<PendingLocalBackupImport?>(null) }
     var pendingDuplicateImport by remember { mutableStateOf<PendingDuplicateImport?>(null) }
     var isUnlocked by remember { mutableStateOf(false) }
-    var isUnlockPromptVisible by rememberSaveable { mutableStateOf(false) }
+    var isUnlockPromptVisible by remember { mutableStateOf(false) }
     var isDeviceSecure by remember { mutableStateOf(context.isDeviceSecure()) }
-    var isQrAuthPromptVisible by rememberSaveable { mutableStateOf(false) }
+    var isQrAuthPromptVisible by remember { mutableStateOf(false) }
     var isForeground by remember {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
     }
@@ -313,7 +324,7 @@ private fun TwoFaApp() {
     var selectedTab by rememberSaveable { mutableStateOf(HomeTab.Codes) }
     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.Main) }
     var nowSeconds by remember { mutableLongStateOf(currentEpochSeconds()) }
-    var lastInteractionAtMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastInteractionAtMillis by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     val scope = remember(isUnlocked, session.generation) {
         val generation = session.generation
         CoroutineScope(session.scope.coroutineContext + CoroutineExceptionHandler { _, error ->
@@ -325,6 +336,7 @@ private fun TwoFaApp() {
 
     // 锁定是会话边界：同步取消旧任务，并销毁所有包含明文或 secret 的界面状态。
     fun lockSession(preserveUnlockAuthentication: Boolean = false) {
+        if (isUnlocked && galleryRequest?.uri != null) galleryRequest = null
         session.lock()
         authenticationSignals.toList().forEach { it.cancel() }
         authenticationSignals.clear()
@@ -365,13 +377,16 @@ private fun TwoFaApp() {
         pendingPlaintextWebDavRestoreFolder = null
         plaintextWebDavRestoreFolders = emptyList()
         pendingImportText = null
+        backupPreviewError = null
         pendingLocalBackupImport = null
         pendingDuplicateImport = null
         localImportConflict = null
         backupAction = null
         showAddDialog = false
         showAddVaultGroupDialog = false
-        showAddVaultUrlDialog = false
+        showVaultUrlDialog = false
+        editingUrl = null
+        deletingUrl = null
         showAddVaultLoginDialog = false
         showScanner = false
         otpScanTargetLoginId = null
@@ -455,6 +470,18 @@ private fun TwoFaApp() {
         vaultLogins = emptyList()
     }
 
+    // 注册在锁屏页之外，选择器遮住 Activity 后仍可接收返回值。重新解锁前不读取图片。
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        galleryRequest = if (uri != null) galleryRequest?.copy(uri = uri) else null
+    }
+    LaunchedEffect(isUnlocked, isForeground, galleryRequest) {
+        val pending = galleryRequest
+        if (isUnlocked && isForeground && pending?.uri != null) {
+            otpScanTargetLoginId = pending.loginId
+            showScanner = true
+        }
+    }
+
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri -> pendingExportUri = uri }
@@ -501,7 +528,9 @@ private fun TwoFaApp() {
                 Lifecycle.Event.ON_RESUME -> {
                     isForeground = true
                     isDeviceSecure = context.isDeviceSecure()
-                    lastInteractionAtMillis = System.currentTimeMillis()
+                    // 只暂停未停止时也要检查是否已超时，不能靠回到前台续期。
+                    if (isUnlocked && SystemClock.elapsedRealtime() - lastInteractionAtMillis >= IDLE_TIMEOUT_MS) lockSession()
+                    SensitiveClipboard.clearExpired(context)
                 }
 
                 Lifecycle.Event.ON_STOP -> {
@@ -858,7 +887,7 @@ private fun TwoFaApp() {
         if (unlockResultReady && appUnlockRequest.consumeInForeground(isForeground)) {
             session.unlock()
             isUnlocked = true
-            lastInteractionAtMillis = System.currentTimeMillis()
+            lastInteractionAtMillis = SystemClock.elapsedRealtime()
             isUnlockPromptVisible = false
             unlockMessage = null
             unlockResultReady = false
@@ -872,7 +901,7 @@ private fun TwoFaApp() {
             if (isUnlockPromptVisible && !appUnlockRequest.isPending) {
                 lockSession()
             }
-            if (isUnlocked && System.currentTimeMillis() - lastInteractionAtMillis >= 5 * 60 * 1_000L) {
+            if (isUnlocked && SystemClock.elapsedRealtime() - lastInteractionAtMillis >= IDLE_TIMEOUT_MS) {
                 lockSession()
             }
             delay(1_000)
@@ -895,8 +924,14 @@ private fun TwoFaApp() {
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
-                            awaitPointerEvent()
-                            lastInteractionAtMillis = System.currentTimeMillis()
+                            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            val now = SystemClock.elapsedRealtime()
+                            if (isUnlocked && now - lastInteractionAtMillis >= IDLE_TIMEOUT_MS) {
+                                event.changes.forEach { it.consume() }
+                                lockSession()
+                            } else {
+                                lastInteractionAtMillis = now
+                            }
                         }
                     }
                 },
@@ -938,12 +973,26 @@ private fun TwoFaApp() {
             }
 
             if (showScanner) {
+                val scanningImage = galleryRequest?.uri
                 TotpQrScanScreen(
-                    onOtpAuthUriScanned = { uri ->
+                    galleryUri = scanningImage,
+                    onPickImage = {
+                        galleryRequest = GalleryScanRequest(otpScanTargetLoginId)
+                        galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onGalleryFinished = { galleryRequest = null },
+                    onOtpAuthUriScanned = scanned@{ uri ->
+                        // 相册打开时丢弃尚未完成的相机帧，避免两个识别结果重复入库。
+                        if (!showScanner || !isUnlocked || !isForeground ||
+                            (galleryRequest != null && scanningImage == null) || galleryRequest?.uri != scanningImage
+                        ) return@scanned
+                        val targetLoginId = otpScanTargetLoginId
+                        showScanner = false
+                        otpScanTargetLoginId = null
+                        galleryRequest = null
                         scope.launch {
                             try {
                                 val importedAccounts = parseOtpImportViaRust(uri)
-                                val targetLoginId = otpScanTargetLoginId
                                 val importedCount = if (targetLoginId == null) {
                                     repository.importAccounts(importedAccounts)
                                 } else {
@@ -955,10 +1004,8 @@ private fun TwoFaApp() {
                                             totpAccountId = otpId,
                                         )
                                     }
-                                    otpScanTargetLoginId = null
                                     1
                                 }
-                                showScanner = false
                                 snackbarHostState.showLatestSnackbar(
                                     if (targetLoginId == null) {
                                         "已添加 $importedCount 个扫码账号。"
@@ -967,8 +1014,6 @@ private fun TwoFaApp() {
                                     },
                                 )
                             } catch (duplicate: DuplicateOtpSecretException) {
-                                showScanner = false
-                                otpScanTargetLoginId = null
                                 pendingDuplicateImport = duplicate.toPendingImport()
                             } catch (error: OtpAuthUriParseException) {
                                 snackbarHostState.showLatestSnackbar(error.toUserMessage())
@@ -978,6 +1023,7 @@ private fun TwoFaApp() {
                         }
                     },
                     onClose = {
+                        galleryRequest = null
                         showScanner = false
                         otpScanTargetLoginId = null
                     },
@@ -1062,7 +1108,15 @@ private fun TwoFaApp() {
                                     selectedVaultGroupId = null
                                     vaultLoginSearchQuery = ""
                                 },
-                                onAddUrl = { showAddVaultUrlDialog = true },
+                                onAddUrl = {
+                                    editingUrl = null
+                                    showVaultUrlDialog = true
+                                },
+                                onEditUrl = {
+                                    editingUrl = it
+                                    showVaultUrlDialog = true
+                                },
+                                onDeleteUrl = { deletingUrl = it },
                                 onAddLogin = { showAddVaultLoginDialog = true },
                                 onDeleteGroup = { group -> deletingVaultGroup = group },
                                 onOpenUrl = { url ->
@@ -1347,24 +1401,64 @@ private fun TwoFaApp() {
                 )
             }
 
-            if (showAddVaultUrlDialog && selectedVaultGroup != null) {
-                AddVaultUrlDialog(
+            if (showVaultUrlDialog && selectedVaultGroup != null) {
+                val original = editingUrl
+                var saving by remember { mutableStateOf(false) }
+                VaultUrlDialog(
                     group = selectedVaultGroup,
-                    onDismiss = { showAddVaultUrlDialog = false },
-                    onAdd = { label, url ->
+                    original = original,
+                    saving = saving,
+                    onDismiss = {
+                        if (!saving) {
+                            showVaultUrlDialog = false
+                            editingUrl = null
+                        }
+                    },
+                    onSave = { label, url ->
+                        saving = true
                         scope.launch {
                             try {
-                                vaultRepository.addUrl(
-                                    groupId = selectedVaultGroup.id,
-                                    label = label,
-                                    url = url,
-                                )
-                                showAddVaultUrlDialog = false
-                                snackbarHostState.showLatestSnackbar("已添加网站地址。")
+                                vaultRepository.saveUrl(selectedVaultGroup.id, label, url, original)
+                                showVaultUrlDialog = false
+                                editingUrl = null
+                                snackbarHostState.showLatestSnackbar(if (original == null) "已添加网站地址。" else "已更新网站地址。")
                             } catch (error: IllegalArgumentException) {
-                                snackbarHostState.showLatestSnackbar(error.message ?: "添加网站失败。")
+                                showVaultUrlDialog = false
+                                editingUrl = null
+                                snackbarHostState.showLatestSnackbar(error.message ?: "保存网站失败。")
+                            } finally {
+                                saving = false
                             }
                         }
+                    },
+                )
+            }
+
+            deletingUrl?.let { target ->
+                AlertDialog(
+                    onDismissRequest = { deletingUrl = null },
+                    title = { Text("删除网站") },
+                    text = {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            Text("确认删除以下网站地址？不会删除分组或账号，此操作不能撤销。")
+                            Text(target.url, modifier = Modifier.padding(top = 8.dp))
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            deletingUrl = null
+                            scope.launch {
+                                try {
+                                    vaultRepository.deleteUrl(target)
+                                    snackbarHostState.showLatestSnackbar("已删除网站地址。")
+                                } catch (error: IllegalArgumentException) {
+                                    snackbarHostState.showLatestSnackbar(error.message ?: "删除网站失败。")
+                                }
+                            }
+                        }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { deletingUrl = null }) { Text("取消") }
                     },
                 )
             }
@@ -1527,7 +1621,7 @@ private fun TwoFaApp() {
                     group = group,
                     onDismiss = { permanentlyDeletingVaultGroup = null },
                     onConfirm = {
-                        if (group.loginCount > 0) {
+                        if (group.totalLoginCount > 0) {
                             if (isQrAuthPromptVisible) {
                                 scope.launch { snackbarHostState.showLatestSnackbar("正在等待系统验证。") }
                             } else if (!isDeviceSecure) {
@@ -1576,7 +1670,7 @@ private fun TwoFaApp() {
                     group = group,
                     onDismiss = { deletingVaultGroup = null },
                     onConfirm = {
-                        if (group.loginCount > 0) {
+                        if (group.totalLoginCount > 0) {
                             if (isQrAuthPromptVisible) {
                                 scope.launch { snackbarHostState.showLatestSnackbar("正在等待系统验证。") }
                             } else if (!isDeviceSecure) {
@@ -1635,6 +1729,10 @@ private fun TwoFaApp() {
                     onUpdate = { updatedAccount ->
                         scope.launch {
                             try {
+                                if (!updatedAccount.secret.contentEquals(account.secret)) {
+                                    val duplicate = repository.findActiveAccountBySecret(updatedAccount.secret)
+                                    require(duplicate == null || duplicate.id == account.id) { "其他账号已使用此密钥，请检查后重试。" }
+                                }
                                 repository.update(updatedAccount)
                                 editingAccount = null
                             } catch (error: IllegalArgumentException) {
@@ -1653,10 +1751,12 @@ private fun TwoFaApp() {
                     onDismiss = { linkingOtpAccount = null },
                     onLink = { login ->
                         scope.launch {
-                            vaultRepository.linkOtp(
-                                loginId = login.id,
-                                totpAccountId = account.id,
-                            )
+                            try {
+                                vaultRepository.linkOtp(loginId = login.id, totpAccountId = account.id)
+                            } catch (error: IllegalArgumentException) {
+                                snackbarHostState.showLatestSnackbar(error.message ?: "无法关联此验证码。")
+                                return@launch
+                            }
                             linkingOtpAccount = null
                             snackbarHostState.showLatestSnackbar("已关联到 ${login.title}。")
                         }
@@ -1940,7 +2040,10 @@ private fun TwoFaApp() {
             backupAction?.let { action ->
                 BackupPasswordDialog(
                     action = action,
+                    isWorking = isLocalImportRunning,
+                    previewError = backupPreviewError,
                     onDismiss = {
+                        backupPreviewError = null
                         backupAction = null
                         if (action == BackupAction.Export) pendingExportUri = null
                         if (action == BackupAction.ImportEncrypted) {
@@ -1955,7 +2058,7 @@ private fun TwoFaApp() {
                                 backupAction = null
                                 if (uri != null) scope.launch {
                                     try {
-                                        val backup = if (password.isBlank()) {
+                                        val backup = if (password.isEmpty()) {
                                             webDavSyncRepository.exportLocalPlaintextBackup(appVersion)
                                         } else {
                                             webDavSyncRepository.exportLocalEncryptedBackup(password, appVersion)
@@ -1972,11 +2075,13 @@ private fun TwoFaApp() {
 
                             BackupAction.ImportEncrypted -> {
                                 val backupText = pendingImportText
-                                backupAction = null
-                                pendingImportText = null
                                 if (backupText == null) {
+                                    backupAction = null
                                     scope.launch { snackbarHostState.showLatestSnackbar("未选择备份文件。") }
-                                } else {
+                                } else if (!isLocalImportRunning) {
+                                    // 输入错误时保留已选文件，解密和预览成功后才关闭密码框。
+                                    isLocalImportRunning = true
+                                    backupPreviewError = null
                                     scope.launch {
                                         try {
                                             pendingLocalBackupImport = PendingLocalBackupImport(
@@ -1984,8 +2089,14 @@ private fun TwoFaApp() {
                                                 password = password,
                                                 preview = webDavSyncRepository.previewLocalDetectedBackup(backupText, password),
                                             )
-                                        } catch (error: IllegalArgumentException) {
-                                            snackbarHostState.showLatestSnackbar(error.message ?: "备份预览失败。")
+                                            backupAction = null
+                                            pendingImportText = null
+                                        } catch (error: Exception) {
+                                            if (error is CancellationException) throw error
+                                            coroutineContext.ensureActive()
+                                            backupPreviewError = error.message ?: "备份预览失败，请重试。"
+                                        } finally {
+                                            if (scope.coroutineContext.isActive) isLocalImportRunning = false
                                         }
                                     }
                                 }
@@ -2325,6 +2436,8 @@ private fun VaultGroupDetailContent(
     nowSeconds: Long,
     onBack: () -> Unit,
     onAddUrl: () -> Unit,
+    onEditUrl: (VaultGroupUrl) -> Unit,
+    onDeleteUrl: (VaultGroupUrl) -> Unit,
     onAddLogin: () -> Unit,
     onDeleteGroup: (VaultGroup) -> Unit,
     onOpenUrl: (VaultGroupUrl) -> Unit,
@@ -2392,6 +2505,8 @@ private fun VaultGroupDetailContent(
                         VaultUrlRow(
                             url = url,
                             onOpen = { onOpenUrl(url) },
+                            onEdit = { onEditUrl(url) },
+                            onDelete = { onDeleteUrl(url) },
                         )
                     }
                 }
@@ -2481,7 +2596,10 @@ private fun VaultGroupDetailContent(
 private fun VaultUrlRow(
     url: VaultGroupUrl,
     onOpen: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
 ) {
+    var menuExpanded by remember(url.id) { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -2514,6 +2632,27 @@ private fun VaultUrlRow(
             colors = ButtonDefaults.outlinedButtonColors(contentColor = AppBlue),
         ) {
             Text(text = "打开")
+        }
+        Box {
+            IconButton(onClick = { menuExpanded = true }) {
+                Icon(Icons.Filled.MoreVert, contentDescription = "网站操作", tint = AppMuted)
+            }
+            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                DropdownMenuItem(
+                    text = { Text("编辑网站") },
+                    onClick = {
+                        menuExpanded = false
+                        onEdit()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("删除网站", color = MaterialTheme.colorScheme.error) },
+                    onClick = {
+                        menuExpanded = false
+                        onDelete()
+                    },
+                )
+            }
         }
     }
 }
@@ -4256,8 +4395,8 @@ private fun EditAccountDialog(
 ) {
     var issuer by rememberSaveable(account.id) { mutableStateOf(account.issuer) }
     var accountName by rememberSaveable(account.id) { mutableStateOf(account.accountName) }
-    var newSecret by rememberSaveable(account.id) { mutableStateOf("") }
-    var newSecretVisible by rememberSaveable(account.id) { mutableStateOf(false) }
+    var newSecret by remember(account.id) { mutableStateOf("") }
+    var newSecretVisible by remember(account.id) { mutableStateOf(false) }
     var type by remember(account.id) { mutableStateOf(account.type) }
     var digits by rememberSaveable(account.id) { mutableStateOf(account.digits.toString()) }
     var period by rememberSaveable(account.id) { mutableStateOf(account.periodSeconds.toString()) }
@@ -4683,10 +4822,8 @@ private fun WebDavConfigDialog(
                         error = "WebDAV 用户名不能为空。"
                     } else if (!isEditing && password.isBlank()) {
                         error = "WebDAV 密码不能为空。"
-                    } else if (!isEditing && syncPassword.length < 8) {
-                        error = "同步加密密码至少需要 8 个字符。"
-                    } else if (syncPassword.isNotBlank() && syncPassword.length < 8) {
-                        error = "同步加密密码至少需要 8 个字符。"
+                    } else if ((!isEditing || syncPassword.isNotEmpty()) && syncPassword.toByteArray(Charsets.UTF_8).size < 8) {
+                        error = "同步加密密码至少需要 8 个 UTF-8 字节。"
                     } else {
                         onSave(externalUrl, internalUrl, username, password, syncPassword, allowUntrustedHttps, enabled)
                     }
@@ -4886,26 +5023,28 @@ private fun DuplicateVaultLoginDialog(
 @Composable
 private fun BackupPasswordDialog(
     action: BackupAction,
+    isWorking: Boolean,
+    previewError: String?,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
     var password by remember(action.name) { mutableStateOf("") }
-    var error by rememberSaveable(action.name) { mutableStateOf<String?>(null) }
+    var error by remember(action, previewError) { mutableStateOf(previewError) }
     val title = when (action) {
         BackupAction.Export -> "导出备份"
         BackupAction.ImportEncrypted -> "导入加密备份"
     }
     val message = when (action) {
-        BackupAction.Export -> "填写至少 8 位密码将导出加密 JSON；留空则导出明文 JSON。"
+        BackupAction.Export -> "输入密码可加密备份，至少需要 8 个 UTF-8 字节。留空将导出明文。"
         BackupAction.ImportEncrypted -> "检测到加密备份，请输入创建备份时设置的密码。"
     }
     val confirmText = when (action) {
-        BackupAction.Export -> "导出"
-        BackupAction.ImportEncrypted -> "导入"
+        BackupAction.Export -> if (password.isEmpty()) "确认明文导出" else "加密导出"
+        BackupAction.ImportEncrypted -> if (isWorking) "正在解密…" else "查看预览"
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isWorking) onDismiss() },
         title = { Text(text = title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -4916,6 +5055,7 @@ private fun BackupPasswordDialog(
                 )
                 OutlinedTextField(
                     value = password,
+                    enabled = !isWorking,
                     onValueChange = {
                         password = it
                         error = null
@@ -4926,9 +5066,9 @@ private fun BackupPasswordDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (action == BackupAction.Export && password.isBlank()) {
+                if (action == BackupAction.Export && password.isEmpty()) {
                     Text(
-                        text = "将进行明文导出",
+                        text = "明文文件包含全部验证码密钥和登录密码，任何人拿到文件都能查看。",
                         style = MaterialTheme.typography.bodySmall,
                         color = AppAmber,
                     )
@@ -4944,11 +5084,13 @@ private fun BackupPasswordDialog(
         },
         confirmButton = {
             Button(
+                enabled = !isWorking,
                 onClick = {
-                    if (action == BackupAction.ImportEncrypted && password.length < 8) {
-                        error = "备份密码至少需要 8 个字符。"
-                    } else if (action == BackupAction.Export && password.isNotBlank() && password.length < 8) {
-                        error = "备份密码至少需要 8 个字符。"
+                    if (action == BackupAction.Export && password.isNotEmpty() && password.isBlank()) {
+                        error = "备份密码不能只有空白字符。"
+                    } else if ((action == BackupAction.ImportEncrypted || password.isNotEmpty()) &&
+                        password.toByteArray(Charsets.UTF_8).size < 8) {
+                        error = "备份密码至少需要 8 个 UTF-8 字节。"
                     } else {
                         onConfirm(password)
                     }
@@ -4958,7 +5100,7 @@ private fun BackupPasswordDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(enabled = !isWorking, onClick = onDismiss) {
                 Text(text = "取消")
             }
         },
@@ -5065,18 +5207,20 @@ private fun AddVaultGroupDialog(
 }
 
 @Composable
-private fun AddVaultUrlDialog(
+private fun VaultUrlDialog(
     group: VaultGroup,
+    original: VaultGroupUrl?,
+    saving: Boolean,
     onDismiss: () -> Unit,
-    onAdd: (label: String, url: String) -> Unit,
+    onSave: (label: String, url: String) -> Unit,
 ) {
-    var label by rememberSaveable(group.id) { mutableStateOf(group.name) }
-    var url by rememberSaveable(group.id) { mutableStateOf("") }
-    var error by rememberSaveable(group.id) { mutableStateOf<String?>(null) }
+    var label by remember(group.id, original) { mutableStateOf(original?.label ?: group.name) }
+    var url by remember(group.id, original) { mutableStateOf(original?.url.orEmpty()) }
+    var error by remember(group.id, original) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(text = "添加网站") },
+        title = { Text(text = if (original == null) "添加网站" else "编辑网站") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
@@ -5115,11 +5259,12 @@ private fun AddVaultUrlDialog(
                     if (url.trim().isEmpty()) {
                         error = "网站地址不能为空。"
                     } else {
-                        onAdd(label, url)
+                        onSave(label, url)
                     }
                 },
+                enabled = !saving,
             ) {
-                Text(text = "添加")
+                Text(text = if (original == null) "添加" else "保存")
             }
         },
         dismissButton = {
@@ -5140,7 +5285,7 @@ private fun AddVaultLoginDialog(
     var title by rememberSaveable(group.id) { mutableStateOf("") }
     var username by rememberSaveable(group.id) { mutableStateOf("") }
     var password by remember(group.id) { mutableStateOf("") }
-    var notes by rememberSaveable(group.id) { mutableStateOf("") }
+    var notes by remember(group.id) { mutableStateOf("") }
     var selectedOtpAccountIds by rememberSaveable(group.id) { mutableStateOf(emptyList<String>()) }
     var error by rememberSaveable(group.id) { mutableStateOf<String?>(null) }
 
@@ -5263,7 +5408,7 @@ private fun ViewVaultLoginDialog(
     nowSeconds: Long,
     onDismiss: () -> Unit,
 ) {
-    var showPassword by rememberSaveable(login.id) { mutableStateOf(false) }
+    var showPassword by remember(login.id) { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -5380,8 +5525,8 @@ private fun EditVaultLoginDialog(
     var title by rememberSaveable(login.id) { mutableStateOf(login.title) }
     var username by rememberSaveable(login.id) { mutableStateOf(login.username) }
     var password by remember(login.id) { mutableStateOf(login.password) }
-    var showPassword by rememberSaveable(login.id) { mutableStateOf(false) }
-    var notes by rememberSaveable(login.id) { mutableStateOf(login.notes) }
+    var showPassword by remember(login.id) { mutableStateOf(false) }
+    var notes by remember(login.id) { mutableStateOf(login.notes) }
     var selectedOtpAccountIds by rememberSaveable(login.id) { mutableStateOf(login.linkedOtpAccountIds) }
     var error by rememberSaveable(login.id) { mutableStateOf<String?>(null) }
 
@@ -5520,14 +5665,14 @@ private fun DeleteVaultGroupDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    val hasLogins = group.loginCount > 0
+    val hasLogins = group.totalLoginCount > 0
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(text = "删除分组") },
         text = {
             Text(
                 text = if (hasLogins) {
-                    "“${group.name}”包含 ${group.loginCount} 个账号密码。继续后会将该分组、${group.urlCount} 个网站地址和组内账号移入回收站，并同步到 WebDAV；执行前需要系统验证。30 天内可以恢复。"
+                    "“${group.name}”共有 ${group.totalLoginCount} 个账号密码（含回收站）。分组和 ${group.urlCount} 个网站地址将移入回收站并同步到 WebDAV。删除前需要验证身份，30 天内可以恢复。"
                 } else {
                     "确认将空分组“${group.name}”移入回收站？将同时隐藏 ${group.urlCount} 个网站地址，并同步到 WebDAV。"
                 },
@@ -5556,7 +5701,7 @@ private fun PermanentlyDeleteVaultGroupDialog(
         onDismissRequest = onDismiss,
         title = { Text(text = "彻底删除分组") },
         text = {
-            Text(text = "确认彻底删除“${group.name}”？将同时删除 ${group.urlCount} 个网站地址和 ${group.loginCount} 个账号密码，此操作不能撤销。")
+            Text(text = "确认彻底删除“${group.name}”？将同时删除 ${group.urlCount} 个网站地址和 ${group.totalLoginCount} 个账号密码，此操作不能撤销。")
         },
         confirmButton = {
             Button(onClick = onConfirm) {
@@ -5726,11 +5871,11 @@ private fun AddAccountDialog(
     onScan: () -> Unit,
     onAdd: (List<TotpAccount>) -> Unit,
 ) {
-    var uri by rememberSaveable { mutableStateOf("") }
+    var uri by remember { mutableStateOf("") }
     var issuer by rememberSaveable { mutableStateOf("") }
     var accountName by rememberSaveable { mutableStateOf("") }
     var secret by remember { mutableStateOf("") }
-    var secretVisible by rememberSaveable { mutableStateOf(false) }
+    var secretVisible by remember { mutableStateOf(false) }
     var type by remember { mutableStateOf(OtpType.TOTP) }
     var digits by rememberSaveable { mutableStateOf("6") }
     var period by rememberSaveable { mutableStateOf("30") }
@@ -5753,6 +5898,8 @@ private fun AddAccountDialog(
                         error = null
                     },
                     label = { Text(text = "otpauth:// 或迁移链接（可选）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = PasswordVisualTransformation(),
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -6030,8 +6177,8 @@ private fun formatCode(code: String): String =
     }
 
 private fun copyCode(context: Context, account: TotpAccount, code: String) {
-    setSensitiveClipboard(context, "${account.issuer} ${account.accountName}", code)
-    Toast.makeText(context, "已复制验证码", Toast.LENGTH_SHORT).show()
+    val copied = SensitiveClipboard.copy(context, "2FA 验证码", code)
+    Toast.makeText(context, if (copied) "已复制验证码" else "复制失败，请重试。", Toast.LENGTH_SHORT).show()
 }
 
 private fun TotpAccount.currentCodeViaRust(unixTimeSeconds: Long): String =
@@ -6047,29 +6194,49 @@ private fun parseOtpImportViaRust(value: String): List<TotpAccount> =
     RustOtpCore.parseOtpImportOrNull(value) ?: OtpAuthImportParser.parse(value)
 
 private fun copyPassword(context: Context, login: VaultLogin) {
-    setSensitiveClipboard(context, "${login.title} password", login.password)
-    Toast.makeText(context, "已复制密码", Toast.LENGTH_SHORT).show()
+    val copied = SensitiveClipboard.copy(context, "2FA 密码", login.password)
+    Toast.makeText(context, if (copied) "已复制密码" else "复制失败，请重试。", Toast.LENGTH_SHORT).show()
 }
 
-private fun setSensitiveClipboard(context: Context, label: String, text: String) {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    val clip = ClipData.newPlainText(label, text)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+// 系统可能禁止后台读取剪贴板。仅记住本次复制的随机标识和期限，回到前台后可补做过期清理。
+internal object SensitiveClipboard {
+    private const val OWNER_KEY = "com.liaofl.twofa.clip"
+    private var owner: String? = null
+    private var expiresAt = 0L
+
+    fun copy(context: Context, label: String, text: String): Boolean {
+        val app = context.applicationContext
+        val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return false
+        val token = UUID.randomUUID().toString()
+        val clip = ClipData.newPlainText(label, text)
         clip.description.extras = PersistableBundle().apply {
             putBoolean("android.content.extra.IS_SENSITIVE", true)
+            putString(OWNER_KEY, token)
+        }
+        try {
+            clipboard.setPrimaryClip(clip)
+        } catch (_: SecurityException) {
+            return false
+        }
+        owner = token
+        expiresAt = SystemClock.elapsedRealtime() + 30_000
+        Handler(Looper.getMainLooper()).postDelayed({ clearExpired(app) }, 30_000)
+        return true
+    }
+
+    fun clearExpired(context: Context) {
+        val token = owner ?: return
+        if (SystemClock.elapsedRealtime() < expiresAt) return
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+        try {
+            val description = clipboard.primaryClipDescription ?: return
+            // 即使其他应用复制了相同文本，也不能清掉用户的新内容。
+            if (description.extras?.getString(OWNER_KEY) == token) clipboard.clearPrimaryClip()
+            owner = null
+        } catch (_: SecurityException) {
+            // 部分系统只允许有焦点的应用访问，保留标记供下次恢复时复查。
         }
     }
-    clipboard.setPrimaryClip(clip)
-    Handler(Looper.getMainLooper()).postDelayed({
-        val currentText = clipboard.primaryClip
-            ?.takeIf { current -> current.itemCount > 0 }
-            ?.getItemAt(0)
-            ?.coerceToText(context)
-            ?.toString()
-        if (currentText == text) {
-            clipboard.clearPrimaryClip()
-        }
-    }, 30_000)
 }
 
 private fun copyText(context: Context, label: String, text: String) {
@@ -6109,25 +6276,8 @@ private fun openUrlInBrowserChooser(context: Context, rawUrl: String) {
     val baseIntent = Intent(Intent.ACTION_VIEW, uri).apply {
         addCategory(Intent.CATEGORY_BROWSABLE)
     }
-    val packageManager = context.packageManager
-    val browserIntents = packageManager
-        .queryIntentActivities(baseIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        .map { resolveInfo ->
-            Intent(baseIntent).apply {
-                setClassName(resolveInfo.activityInfo.packageName, resolveInfo.activityInfo.name)
-            }
-        }
-        .distinctBy { intent -> intent.component?.flattenToString() }
-
-    if (browserIntents.isEmpty()) {
-        context.startActivity(Intent.createChooser(baseIntent, "选择浏览器"))
-        return
-    }
-
-    val chooser = Intent.createChooser(browserIntents.first(), "选择浏览器").apply {
-        putExtra(Intent.EXTRA_INITIAL_INTENTS, browserIntents.drop(1).toTypedArray())
-    }
-    context.startActivity(chooser)
+    // 系统选择器可列出能处理网址的应用，无需查询已安装应用。
+    context.startActivity(Intent.createChooser(baseIntent, "选择浏览器"))
 }
 
 private suspend fun importOrFindOtpIds(

@@ -6,7 +6,7 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.result.PickVisualMediaRequest
+import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.view.CameraController
@@ -57,38 +57,52 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.barcode.common.Barcode.FORMAT_QR_CODE
 import com.google.mlkit.vision.common.InputImage
 import com.liaofl.twofa.core.totp.OtpAuthImportParser
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun TotpQrScanScreen(
     onOtpAuthUriScanned: (String) -> Unit,
+    galleryUri: Uri?,
+    onPickImage: () -> Unit,
+    onGalleryFinished: () -> Unit,
     modifier: Modifier = Modifier,
     onClose: () -> Unit = {},
 ) {
     val context = LocalContext.current
     BackHandler(onBack = onClose)
     var galleryMessage by remember { mutableStateOf<String?>(null) }
-    val galleryScanner = remember {
-        BarcodeScanning.getClient(
-            BarcodeScannerOptions.Builder()
-                .setBarcodeFormats(FORMAT_QR_CODE)
-                .build(),
-        )
+    val hasCamera = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
     }
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            galleryMessage = "正在识别图片..."
-            galleryScanner.scanImageUri(
-                context = context,
-                uri = uri,
-                onOtpAuthUriScanned = onOtpAuthUriScanned,
-                onMessage = { message -> galleryMessage = message },
+    if (galleryUri != null) {
+        // 相册识别时不启动相机。退出扫码页或锁定后，丢弃仍在运行的识别结果。
+        DisposableEffect(galleryUri) {
+            var active = true
+            val scanner = BarcodeScanning.getClient(
+                BarcodeScannerOptions.Builder().setBarcodeFormats(FORMAT_QR_CODE).build(),
             )
+            scanner.scanImageUri(
+                context, galleryUri,
+                onOtpAuthUriScanned = { value ->
+                    if (active) onOtpAuthUriScanned(value)
+                },
+                onMessage = { message ->
+                    if (active) {
+                        galleryMessage = message
+                        onGalleryFinished()
+                    }
+                },
+            )
+            onDispose {
+                active = false
+                scanner.close()
+            }
         }
+        Box(modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            Text("正在识别图片…", color = Color.White)
+        }
+        return
     }
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -102,34 +116,21 @@ fun TotpQrScanScreen(
         hasCameraPermission = granted
     }
 
-    DisposableEffect(galleryScanner) {
-        onDispose {
-            galleryScanner.close()
-        }
-    }
-
     Surface(modifier = modifier.fillMaxSize(), color = Color.Black) {
-        if (hasCameraPermission) {
+        if (hasCamera && hasCameraPermission) {
             TotpQrCameraScanner(
                 onOtpAuthUriScanned = onOtpAuthUriScanned,
-                onPickImage = {
-                    galleryLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                    )
-                },
+                onPickImage = onPickImage,
                 galleryMessage = galleryMessage,
                 onClose = onClose,
             )
         } else {
             CameraPermissionPrompt(
+                hasCamera = hasCamera,
                 onRequestPermission = {
                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 },
-                onPickImage = {
-                    galleryLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                    )
-                },
+                onPickImage = onPickImage,
                 galleryMessage = galleryMessage,
                 onClose = onClose,
             )
@@ -168,6 +169,11 @@ private fun TotpQrCameraScanner(
     }
     val cameraController = remember {
         LifecycleCameraController(context).apply {
+            if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA) &&
+                context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT)
+            ) {
+                cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
+            }
             setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
         }
     }
@@ -179,6 +185,8 @@ private fun TotpQrCameraScanner(
 
     DisposableEffect(cameraController, barcodeScanner, analysisExecutor) {
         onDispose {
+            // 切换到相册或退出扫码后，尚未返回的相机结果不再交给页面。
+            scanDelivered.set(true)
             cameraController.clearImageAnalysisAnalyzer()
             cameraController.unbind()
             barcodeScanner.close()
@@ -268,6 +276,7 @@ private fun ScanOverlay(
 
 @Composable
 private fun CameraPermissionPrompt(
+    hasCamera: Boolean,
     onRequestPermission: () -> Unit,
     onPickImage: () -> Unit,
     galleryMessage: String?,
@@ -289,20 +298,21 @@ private fun CameraPermissionPrompt(
         )
         Spacer(modifier = Modifier.height(18.dp))
         Text(
-            text = "需要相机权限",
+            text = if (hasCamera) "需要相机权限" else "从图片识别二维码",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.SemiBold,
             color = Color.White,
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = galleryMessage ?: "授权后即可扫描 otpauth:// 或迁移二维码，也可以从本地图库选择二维码图片。",
+            text = galleryMessage ?: if (hasCamera) "授权后即可扫码，也可以从相册选择二维码图片。"
+                else "此设备没有相机，请从相册选择二维码图片。",
             style = MaterialTheme.typography.bodyMedium,
             color = Color.White.copy(alpha = 0.76f),
         )
         Spacer(modifier = Modifier.height(22.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = onRequestPermission) {
+            if (hasCamera) Button(onClick = onRequestPermission) {
                 Text(text = "授权相机")
             }
             Button(onClick = onPickImage) {
@@ -349,6 +359,7 @@ private class OtpAuthQrAnalyzer(
     private val isProcessing = AtomicBoolean(false)
     private val hasMatched = AtomicBoolean(false)
 
+    @androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
     override fun analyze(imageProxy: ImageProxy) {
         if (hasMatched.get() || !isProcessing.compareAndSet(false, true)) {
             imageProxy.close()
@@ -361,8 +372,14 @@ private class OtpAuthQrAnalyzer(
             return
         }
 
-        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-        scanner.process(image)
+        // 离开扫码页时客户端可能正在关闭，同步失败也必须归还相机帧。
+        val task = try {
+            scanner.process(InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees))
+        } catch (_: RuntimeException) {
+            finishFrame(imageProxy)
+            return
+        }
+        task
             .addOnSuccessListener { barcodes ->
                 barcodes.firstOtpAuthUri()?.let { uri ->
                     if (hasMatched.compareAndSet(false, true)) {

@@ -105,6 +105,12 @@ pub fn twofa_decode_encrypted_backup(document_json: &str, password: &str) -> Str
             .and_then(|object| object.get("format"))
             .and_then(Value::as_str)
             .ok_or(CoreError::UnsupportedBackupFormat)?;
+        if !matches!(
+            format,
+            "com.liaofl.2fa.backup" | "com.liaofl.2fa.webdav-sync"
+        ) {
+            return Err(CoreError::UnsupportedBackupFormat);
+        }
         let payload = decrypt_backup_payload_value(document_json, password, format)?;
         Ok(json!({ "payload": payload }))
     })

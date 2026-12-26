@@ -27,34 +27,39 @@ enum AccountQRCodeRenderer {
 
 struct AccountQRCodeView: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var active = NSApp.isActive
     let export: AccountQRCodeExport
 
     var body: some View {
-        VStack(spacing: 14) {
-            VStack(spacing: 3) {
-                Text(export.issuer)
-                    .font(.system(size: 18, weight: .semibold))
-                Text(export.accountName)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-
+        VStack(spacing: 0) {
+            LibrarySheetHeader(title: "迁移二维码", symbol: "qrcode",
+                               subtitle: [export.issuer, export.accountName].filter { !$0.isEmpty }.joined(separator: " · "))
+            Divider()
+            Spacer()
             Image(nsImage: export.image)
-                .interpolation(.none)
-                .resizable()
-                .frame(width: 320, height: 320)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            Label("二维码包含账号 secret，仅在可信设备上扫描", systemImage: "exclamationmark.shield")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-
-            Button("完成") { dismiss() }
-                .keyboardShortcut(.defaultAction)
+                .interpolation(.none).resizable()
+                .frame(width: 288, height: 288)
+                .padding(16)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                .opacity(active ? 1 : 0)
+                .overlay {
+                    if !active { Label("回到 2FA 查看二维码", systemImage: "eye.slash") }
+                }
+                .accessibilityLabel("账号迁移二维码")
+            Spacer()
+            LibraryFooter {
+                Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                Text("包含账号密钥，请仅在可信设备上扫描。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
         }
-        .padding(22)
-        .frame(width: 400, height: 470)
+        .frame(width: 442, height: 496)
+        .background(LibraryStyle.sheetBackground)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in active = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in active = true }
+        .onExitCommand { dismiss() }
     }
 }
 

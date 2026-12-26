@@ -75,17 +75,6 @@ interface WebDavSyncDao {
         SET attempts = attempts + 1,
             updated_at_epoch_seconds = :nowEpochSeconds,
             last_error = :message
-        WHERE status = 'PENDING'
-        """,
-    )
-    suspend fun markPendingFailed(message: String, nowEpochSeconds: Long)
-
-    @Query(
-        """
-        UPDATE sync_outbox
-        SET attempts = attempts + 1,
-            updated_at_epoch_seconds = :nowEpochSeconds,
-            last_error = :message
         WHERE status = 'PENDING' AND id IN (:ids)
         """,
     )
@@ -133,7 +122,7 @@ interface WebDavSyncDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertVaultLogin(login: VaultLoginEntity)
 
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    @Insert
     suspend fun insertVaultOtpLink(link: VaultLoginOtpLinkEntity)
 
     @Query("DELETE FROM vault_login_otp_links")

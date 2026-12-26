@@ -11,10 +11,16 @@ const LEGACY_PLAINTEXT_BACKUP_FILE = 'backup.json';
 const MANIFEST_FILE = 'manifest.json';
 
 interface WebDavHeader {
-  Authorization?: string;
-  'Content-Type'?: string;
-  Accept?: string;
   Depth?: string;
+  ifMatch?: string;
+  ifNoneMatch?: string;
+}
+
+// 同一远端的版本冲突不能通过外网重试绕过。
+class WebDavVersionError extends Error {
+  constructor(message: string = '远端快照已变化，请先从 WebDAV 恢复并合并，再上传。本地待同步数据已保留。') {
+    super(message);
+  }
 }
 
 export interface WebDavSyncResult {
@@ -65,12 +71,36 @@ export class WebDavSyncService {
       const endpoint = endpoints[index];
       try {
         await WebDavSyncService.ensureCollection(endpoint, config);
+        const backupUrl = appendWebDavPath(endpoint, ENCRYPTED_BACKUP_FILE);
+        const current = await WebDavSyncService.request(backupUrl, http.RequestMethod.GET, '', config, '');
+        const condition: WebDavHeader = {};
+        if (current.responseCode === 404) {
+          condition.ifNoneMatch = '*';
+        } else if (current.responseCode === 200) {
+          const currentTag = extractEtag(current);
+          if (!/^"[!#-~]*"$/.test(currentTag)) {
+            throw new WebDavVersionError('远端快照缺少强 ETag，已停止覆盖。请检查 WebDAV 服务的版本支持。');
+          }
+          if (config.lastEndpointUrl !== endpoint || config.lastRemoteEtag !== currentTag) {
+            throw new WebDavVersionError();
+          }
+          condition.ifMatch = currentTag;
+        } else {
+          throw new Error('无法检查远端快照版本，已停止上传。');
+        }
         const backupResponse = await WebDavSyncService.putText(
-          appendWebDavPath(endpoint, ENCRYPTED_BACKUP_FILE),
-          encryptedBackupText,
-          config,
-          'application/json; charset=utf-8',
+          backupUrl, encryptedBackupText, config, 'application/json; charset=utf-8', condition,
         );
+        let etag = extractEtag(backupResponse);
+        if (!/^"[!#-~]*"$/.test(etag)) {
+          // 部分服务只在 GET 中返回版本，必须确认读回的密文仍属于本次上传。
+          const verified = await WebDavSyncService.getText(backupUrl, config);
+          if (verified.result !== encryptedBackupText) throw new WebDavVersionError();
+          etag = extractEtag(verified);
+          if (!/^"[!#-~]*"$/.test(etag)) {
+            throw new WebDavVersionError('无法确认上传后的强 ETag，请检查 WebDAV 服务的版本支持。');
+          }
+        }
         await WebDavSyncService.putText(
           appendWebDavPath(endpoint, MANIFEST_FILE),
           manifestText,
@@ -80,9 +110,10 @@ export class WebDavSyncService {
         return {
           endpointUrl: endpoint,
           message: 'WebDAV 上传成功。',
-          etag: extractEtag(backupResponse),
+          etag,
         };
       } catch (error) {
+        if (error instanceof WebDavVersionError) throw error;
         lastError = (error as Error).message;
       }
     }
@@ -268,8 +299,13 @@ export class WebDavSyncService {
     }
   }
 
-  private static async putText(url: string, text: string, config: WebDavConfig, contentType: string): Promise<http.HttpResponse> {
-    const response = await WebDavSyncService.request(url, http.RequestMethod.PUT, text, config, contentType);
+  private static async putText(url: string, text: string, config: WebDavConfig, contentType: string,
+    condition: WebDavHeader = {}): Promise<http.HttpResponse> {
+    const response = await WebDavSyncService.request(url, http.RequestMethod.PUT, text, config, contentType, condition);
+    if ((response.responseCode === 412 || response.responseCode === 409) &&
+      (condition.ifMatch !== undefined || condition.ifNoneMatch !== undefined)) {
+      throw new WebDavVersionError();
+    }
     if ([200, 201, 204].indexOf(response.responseCode as number) < 0) {
       if (response.responseCode === 404 || response.responseCode === 409) {
         throw new Error(`WebDAV 上传失败：HTTP ${response.responseCode}。`);
@@ -297,18 +333,17 @@ export class WebDavSyncService {
   ): Promise<http.HttpResponse> {
     const request = http.createHttp();
     try {
-      const header: WebDavHeader = contentType.length > 0 ? {
-        'Content-Type': contentType,
-        Accept: 'application/json,text/plain,*/*',
-      } : {
-        Accept: 'application/json,text/plain,*/*',
-      };
+      const header: Record<string, string> = {};
+      header['Accept'] = 'application/json,text/plain,*/*';
+      if (contentType.length > 0) header['Content-Type'] = contentType;
       if (config.username.trim().length > 0) {
-        header.Authorization = `Basic ${base64Encode(`${config.username}:${config.password}`)}`;
+        header['Authorization'] = `Basic ${base64Encode(`${config.username}:${config.password}`)}`;
       }
       if (extraHeader.Depth !== undefined) {
-        header.Depth = extraHeader.Depth;
+        header['Depth'] = extraHeader.Depth;
       }
+      if (extraHeader.ifMatch !== undefined) header['If-Match'] = extraHeader.ifMatch;
+      if (extraHeader.ifNoneMatch !== undefined) header['If-None-Match'] = extraHeader.ifNoneMatch;
       const options: http.HttpRequestOptions = {
         // PROPFIND/MKCOL 不是 RequestMethod 枚举值，API 23 必须通过 customMethod 发送。
         method: method === 'PROPFIND' || method === 'MKCOL' ? http.RequestMethod.GET : method as http.RequestMethod,
@@ -419,8 +454,10 @@ function normalizeEndpoint(value: string): string {
 }
 
 function extractEtag(response: http.HttpResponse): string {
-  const header = response.header as Record<string, Object>;
-  return `${header['ETag'] ?? header['etag'] ?? ''}`;
+  const header = (response.header ?? {}) as Record<string, Object>;
+  // HTTP 头名称不区分大小写，ETag 值必须保留引号和原始大小写。
+  const key = Object.keys(header).find((name: string): boolean => name.toLowerCase() === 'etag');
+  return key === undefined ? '' : String(header[key] ?? '').trim();
 }
 
 function formatThrownError(error: Object): string {

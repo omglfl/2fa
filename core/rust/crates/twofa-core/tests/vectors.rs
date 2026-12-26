@@ -160,6 +160,10 @@ fn encrypted_backup_format_vectors_round_trip_payloads() {
 
     for case in vector.full_sync_plaintext_cases {
         let json = serde_json::to_string(&case.input).unwrap();
+        assert_eq!(
+            detect_backup_import_format(&json).unwrap(),
+            BackupImportFormat::FullPlaintextJson
+        );
         let snapshot = decode_webdav_plaintext_backup(&json)
             .unwrap_or_else(|error| panic!("{} failed: {}", case.name, error.code()));
         assert_eq!(snapshot.accounts.len(), case.expected.account_count);

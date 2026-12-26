@@ -20,7 +20,9 @@ struct CameraQRCodeScannerView: View {
     let onError: (String) -> Void
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        VStack(spacing: 0) {
+            LibrarySheetHeader(title: "扫描二维码", symbol: "qrcode.viewfinder", subtitle: "将二维码放入取景框，识别后可预览并选择账号。") { dismiss() }
+            Divider()
             CameraPreviewRepresentable { code in
                 dismiss()
                 // 等摄像头 sheet 完成关闭后再展示导入预览，避免两个 sheet 竞争。
@@ -39,17 +41,10 @@ struct CameraQRCodeScannerView: View {
                     .frame(width: 260, height: 260)
             }
 
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 22))
-                    .symbolRenderingMode(.hierarchical)
-            }
-            .buttonStyle(.plain)
-            .padding(14)
+            .background(Color.black)
         }
-        .frame(width: 620, height: 460)
+        .frame(width: 600, height: 510)
+        .background(LibraryStyle.sheetBackground)
     }
 }
 

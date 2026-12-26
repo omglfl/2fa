@@ -37,6 +37,9 @@ object PlaintextBackupCodec {
         val root = parseJsonObjectOrNull(trimmed) ?: throw IllegalArgumentException("备份文件格式不受支持。")
         return when {
             root.optString("format") == ENCRYPTED_FORMAT -> BackupImportFormat.EncryptedJson
+            // 旧版 macOS 明文完整备份沿用 OTP 格式标识。
+            root.optString("format") == PLAINTEXT_FORMAT && root.optJSONObject("payload")?.has("vault") == true ->
+                BackupImportFormat.FullPlaintextJson
             root.optString("format") == PLAINTEXT_FORMAT -> BackupImportFormat.PlaintextJson
             root.optString("format") == WEBDAV_SYNC_FORMAT -> BackupImportFormat.FullEncryptedJson
             root.optString("format") == WEBDAV_SYNC_PLAINTEXT_FORMAT -> BackupImportFormat.FullPlaintextJson

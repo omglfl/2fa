@@ -15,68 +15,82 @@ struct PendingOtpImport: Identifiable {
 struct ImportPreviewView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedIDs: Set<UUID>
+    @State private var importing = false
+    @State private var errorMessage: String?
+    private let available: Set<UUID>
     let preview: OtpImportPreview
-    let onImport: ([CoreOtpAccount]) -> Void
+    let onImport: ([CoreOtpAccount]) async throws -> Void
 
-    init(preview: OtpImportPreview, onImport: @escaping ([CoreOtpAccount]) -> Void) {
+    init(preview: OtpImportPreview, onImport: @escaping ([CoreOtpAccount]) async throws -> Void) {
         self.preview = preview
         self.onImport = onImport
-        _selectedIDs = State(initialValue: Set(preview.accounts.filter { !$0.isDuplicate }.map(\.id)))
+        available = Set(preview.accounts.filter { !$0.isDuplicate }.map(\.id))
+        _selectedIDs = State(initialValue: available)
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            LibrarySheetHeader(title: "导入验证码", symbol: "square.and.arrow.down",
+                               subtitle: available.isEmpty ? "全部账号已存在，无需重复导入" : "确认选中的账号后再导入")
+            Divider()
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("导入二维码账号")
-                        .font(.system(size: 18, weight: .semibold))
-                    Text("已识别 \(preview.accounts.count) 个账号")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
+                Text("已识别 \(preview.accounts.count) 个账号").foregroundStyle(.secondary)
                 Spacer()
+                Button(!available.isEmpty && available == selectedIDs ? "取消全选" : "全选可导入账号") {
+                    selectedIDs = available == selectedIDs ? [] : available
+                }
+                .buttonStyle(.borderless)
+                .disabled(available.isEmpty)
             }
-            .padding(18)
-
+            .padding(.horizontal, 20)
+            .frame(height: 40)
             Divider()
             List(preview.accounts) { item in
                 Toggle(isOn: selectionBinding(for: item)) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.account.issuer)
-                                .font(.system(size: 13, weight: .medium))
-                            Text(item.account.accountName)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(item.isDuplicate ? "已存在" : item.account.tokenType.rawValue)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(item.isDuplicate ? .orange : .secondary)
-                    }
+                    LibraryAccountLabel(issuer: item.account.issuer, accountName: item.account.accountName,
+                                        badge: item.isDuplicate ? "重复" : item.account.tokenType.rawValue.uppercased(),
+                                        duplicate: item.isDuplicate)
                 }
+                .toggleStyle(.checkbox)
                 .disabled(item.isDuplicate)
             }
 
-            Divider()
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("导入 \(selectedIDs.count) 个账号") {
-                    let selected = preview.accounts
-                        .filter { selectedIDs.contains($0.id) }
-                        .map(\.account)
-                    onImport(selected)
-                    dismiss()
+            .listStyle(.inset)
+            LibraryFooter {
+                if let errorMessage {
+                    Text(errorMessage).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                } else if available.count < preview.accounts.count {
+                    Text("已跳过 \(preview.accounts.count - available.count) 个重复账号").foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedIDs.isEmpty)
-                .keyboardShortcut(.defaultAction)
+                Spacer()
+                Button(available.isEmpty ? "关闭" : "取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                if !available.isEmpty {
+                    Button(importing ? "正在导入…" : "导入 \(selectedIDs.count) 个账号") {
+                        guard !importing else { return }
+                        let selected = preview.accounts.filter { selectedIDs.contains($0.id) }.map(\.account)
+                        importing = true
+                        errorMessage = nil
+                        Task {
+                            do {
+                                try await onImport(selected)
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                                importing = false
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedIDs.isEmpty)
+                    .keyboardShortcut(.defaultAction)
+                }
             }
-            .padding(16)
         }
-        .frame(width: 500, height: 460)
+        .disabled(importing)
+        .interactiveDismissDisabled(importing)
+        .frame(width: 540, height: 500)
+        .background(LibraryStyle.sheetBackground)
     }
 
     private func selectionBinding(for item: PendingOtpImport) -> Binding<Bool> {

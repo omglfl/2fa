@@ -1,0 +1,16 @@
+{
+  "cases": [
+    {"name": "create", "get": 404, "condition": "*", "put": 201, "put_etag": "\"new\"", "accepted": "\"new\""},
+    {"name": "update", "get": 200, "etag": "\"v1\"", "confirmed": "\"v1\"", "condition": "\"v1\"", "put": 204, "put_etag": "\"v2\"", "accepted": "\"v2\""},
+    {"name": "unconfirmed", "get": 200, "etag": "\"v1\""},
+    {"name": "changed", "get": 200, "etag": "\"v2\"", "confirmed": "\"v1\""},
+    {"name": "weak", "get": 200, "etag": "W/\"v1\"", "confirmed": "W/\"v1\""},
+    {"name": "missing", "get": 200},
+    {"name": "wildcard", "get": 200, "etag": "*", "confirmed": "*"},
+    {"name": "create_race", "get": 404, "condition": "*", "put": 412},
+    {"name": "update_race", "get": 200, "etag": "\"v1\"", "confirmed": "\"v1\"", "condition": "\"v1\"", "put": 409},
+    {"name": "readback", "get": 404, "condition": "*", "put": 204, "readback": "encrypted", "readback_etag": "\"v2\"", "accepted": "\"v2\""},
+    {"name": "readback_changed", "get": 404, "condition": "*", "put": 204, "readback": "other", "readback_etag": "\"v2\""},
+    {"name": "readback_missing_tag", "get": 404, "condition": "*", "put": 204, "readback": "encrypted"}
+  ]
+}

@@ -134,6 +134,8 @@ public enum CoreVectorValidator {
         for testCase in backup.cases {
             let payloadJSON = try testCase.plaintextPayload.jsonText()
             let document = try bridge.encodeEncryptedBackup(payloadJSON: payloadJSON, password: testCase.password)
+            try expect(TwoFaCoreBridge.isEncryptedDocument(document), "encrypted file enters password flow")
+            assertionCount += 1
             let decoded = try bridge.decodeEncryptedBackup(documentJSON: document, password: testCase.password)
             let roundTrip = try JSONDecoder().decode(VectorJSONValue.self, from: Data(decoded.utf8))
             try expect(roundTrip == testCase.plaintextPayload, "\(testCase.name): encrypted backup round trip")
@@ -156,6 +158,12 @@ public enum CoreVectorValidator {
             try expect(decoded.snapshotJSON != nil, "\(testCase.name): normalized full snapshot")
             assertionCount += 2
         }
+
+        let fullPayload = #"{"schema_version":1,"accounts":[],"vault":{"groups":[],"urls":[],"logins":[]}}"#
+        let fullDocument = try bridge.encodeEncryptedBackup(payloadJSON: fullPayload, password: "test-password")
+        try expect(TwoFaCoreBridge.isEncryptedDocument(fullDocument), "full encrypted file enters password flow")
+        try expect(!TwoFaCoreBridge.isEncryptedDocument(fullPayload), "plaintext file skips password flow")
+        assertionCount += 2
 
         let webDAVRoot = try bridge.normalizeWebDAVRootURL(
             "https://example.com/dav/?token=ignored#fragment"
@@ -215,6 +223,10 @@ public enum CoreVectorValidator {
             "remote tombstone removes older local OTP"
         )
         assertionCount += 4
+
+        let backupLabel = try bridge.syncOperationLabel("BACKUP_IMPORT")
+        try expect(backupLabel == "导入本地备份", "WebDAV queue uses shared operation label")
+        assertionCount += 1
 
         return CoreVectorValidationSummary(assertionCount: assertionCount)
     }

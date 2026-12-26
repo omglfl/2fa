@@ -11,15 +11,44 @@ public enum TwoFaCoreError: Error, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case let .core(code):
-            return "Rust core error: \(code)"
+            // 保留结构化错误码供调用方判断，界面不展示原始输入或内部实现细节。
+            switch code {
+            case "empty_base32", "empty_secret", "missing_secret":
+                return "缺少验证码密钥，请检查导入内容。"
+            case "invalid_base32_character", "invalid_secret":
+                return "密钥格式不正确，请检查 Base32 字符。"
+            case "missing_counter", "invalid_counter":
+                return "请检查 HOTP 的计数器数值。"
+            case "invalid_digits", "invalid_period", "unsupported_type", "unsupported_algorithm":
+                return "不支持此验证码配置，请检查类型、位数、周期和算法。"
+            case "invalid_uri", "invalid_scheme", "missing_issuer", "missing_account":
+                return "验证码链接不完整，请检查服务名称、账号和链接格式。"
+            case "invalid_google_migration_uri", "unsupported_google_migration_host",
+                 "missing_google_migration_data", "invalid_google_migration_data",
+                 "empty_google_migration_payload", "invalid_protobuf":
+                return "无法读取 Google Authenticator 迁移数据，请重新生成并扫描二维码。"
+            case "backup_password_too_short":
+                return "加密密码至少需要 8 个 UTF-8 字节。"
+            case "invalid_backup_password_or_data":
+                return "无法解密，请检查加密密码是否正确、备份文件是否完整。"
+            case "invalid_backup_json", "invalid_backup_payload":
+                return "备份内容不完整或格式有误，请检查文件。"
+            case "unsupported_backup_format", "unsupported_backup_version", "unsupported_backup_kdf",
+                 "unsupported_backup_cipher", "unsupported_plaintext_format":
+                return "无法识别备份格式或版本，请选择受支持的备份文件。"
+            case "invalid_webdav_url":
+                return "WebDAV 地址无效，请填写包含 http:// 或 https:// 的完整地址。"
+            case "invalid_time":
+                return "系统时间无效，请检查日期和时间设置。"
+            default:
+                return "无法处理数据（\(code)）。"
+            }
         case .invalidEpochSeconds:
-            return "Epoch seconds are invalid."
+            return "系统时间无效，请检查日期和时间设置。"
         case .invalidInputEncoding:
-            return "The Swift input could not be encoded."
-        case .nullResult:
-            return "Rust core returned a null pointer."
-        case .invalidResponse:
-            return "Rust core returned an invalid response."
+            return "无法读取输入内容，请检查文本编码。"
+        case .nullResult, .invalidResponse:
+            return "数据处理失败，请检查内容后重试。"
         }
     }
 }
@@ -66,6 +95,13 @@ public struct TwoFaCoreBridge: Sendable {
         return result.accounts
     }
 
+    // 文件选择器必须识别普通加密备份和完整加密快照的实际容器标识。
+    public static func isEncryptedDocument(_ text: String) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let format = object["format"] as? String else { return false }
+        return format == "com.liaofl.2fa.backup" || format == "com.liaofl.2fa.webdav-sync"
+    }
+
     public func encodeEncryptedBackup(payloadJSON: String, password: String) throws -> String {
         let value: RawJSONValue = try payloadJSON.withCString { payload in
             try password.withCString { password in
@@ -88,6 +124,14 @@ public struct TwoFaCoreBridge: Sendable {
         try text.withCString {
             try decode(twofa_decode_plaintext_import_c($0))
         }
+    }
+
+    public func syncOperationLabel(_ operation: String) throws -> String {
+        struct OperationLabel: Decodable { let label: String }
+        let result: OperationLabel = try operation.withCString {
+            try decode(twofa_sync_operation_label_c($0))
+        }
+        return result.label
     }
 
     public func normalizeWebDAVRootURL(_ rawURL: String) throws -> String {

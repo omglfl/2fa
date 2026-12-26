@@ -90,6 +90,7 @@ pub fn sync_operation_label(operation: &str) -> &str {
         "VAULT_GROUP_PERMANENT_DELETE" => "彻底删除密码库分组",
         "VAULT_GROUP_PERMANENT_DELETE_WITH_LOGINS" => "彻底删除密码库分组和组内账号",
         "VAULT_URL_UPSERT" => "保存网站地址",
+        "VAULT_URL_DELETE" => "删除网站地址",
         "VAULT_LOGIN_UPSERT" => "保存账号密码",
         "VAULT_LOGIN_DELETE" => "删除账号密码",
         "VAULT_LOGIN_RESTORE" => "恢复账号密码",
